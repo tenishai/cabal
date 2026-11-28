@@ -1473,6 +1473,38 @@ def token_renew() -> None:
     typer.echo(f"Operator token renewed. Saved to {store.path}.")
 
 
+@token_app.command("liminal-operator")
+def token_liminal_operator(
+    persona: str = typer.Option("operator", help="Persona the gateway resolves the call under."),
+) -> None:
+    """Print a fifteen-minute token for liminal's operator-only tools.
+
+    `documents.refresh`, `code.refresh` and `patterns.record` need `operator`
+    and `dispatch` scope on a token aimed at liminal (cabal#453). This
+    exchanges the saved operator token for one; it can't be renewed, so ask
+    for another when it lapses. The token goes to stdout, the expiry to stderr.
+    """
+    store = api.TokenStore()
+    token = store.load()
+    if token is None:
+        typer.echo("no token; run `cbl login` first.", err=True)
+        raise typer.Exit(code=1)
+    try:
+        body = api.liminal_operator_token(token=token, persona=persona)
+    except httpx.HTTPStatusError as exc:
+        try:
+            detail = exc.response.json().get("detail", exc.response.text)
+        except Exception:  # noqa: BLE001
+            detail = exc.response.text
+        typer.echo(f"exchange failed: {_auth_hint(detail)}", err=True)
+        raise typer.Exit(code=1) from exc
+    except httpx.RequestError as exc:
+        typer.echo(f"could not reach daemon at {api.base_url()}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(body["access_token"])
+    typer.echo(f"aud={body['aud']} persona={body['persona']} expires {body['expires_at']}", err=True)
+
+
 @token_app.command("mint-service")
 def token_mint_service(
     sub: str = typer.Option(

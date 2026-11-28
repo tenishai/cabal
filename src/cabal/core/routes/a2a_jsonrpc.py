@@ -55,7 +55,7 @@ from cabal.core.broker.router import (
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.db import open_session
 from cabal.core.models import Conversation
-from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token
+from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token, is_operator_token
 
 router = APIRouter(prefix="/agents", tags=["a2a"])
 
@@ -479,7 +479,8 @@ async def _tasks_get(
         return make_error_response(id=rpc_req.id, code=ERROR_UNAUTHORIZED, message=why)
 
     caller_sub = claims.get("sub")
-    is_operator = "operator" in (claims.get("cabal_scope") or [])
+    # Operator scope counts only on a cabal-core token (cabal#453 review).
+    is_operator = is_operator_token(claims)
 
     sessionmaker = request.app.state.sessionmaker
     async with open_session(sessionmaker) as session:

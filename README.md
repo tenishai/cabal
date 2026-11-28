@@ -550,10 +550,17 @@ as dead. Reaping those rows is tracked in #70.
 
 liminal refuses these three tools unless the caller's token holds `operator`
 scope alongside `dispatch`. Persona tokens carry only `dispatch` and the
-`cbl login` token carries only `operator`. `cbl token mint-service` answers 400
-to any request for `operator` scope or an `operator` subject (#403), and no
-other cabal route mints a token holding both, so these tools cannot
-currently be reached with cabal-minted tokens (issue #453). In a sovereign liminal the policy grant must hold
+`cbl login` token carries only `operator`, so exchange the login token for a
+gateway token that holds both (issue #453):
+
+    cbl token liminal-operator            # prints the token; or --persona <name>
+
+It is aimed at the gateway audience (`[liminal] jwt_aud`, default `liminal`),
+lives fifteen minutes and can't be renewed: ask for another when it lapses. It
+opens nothing in cabal itself. A sovereign liminal ignores its scope: there the
+policy grant for the caller decides. Only an operator token is exchanged
+(`POST /auth/liminal-operator-token`). `cbl token mint-service` still refuses
+`operator` scope (#403). In a sovereign liminal the policy grant must hold
 `operator` instead, and with `LIMINAL_AUTH_DISABLED=1` these tools are refused
 outright. This needs a liminal release that has `requires_operator`.
 

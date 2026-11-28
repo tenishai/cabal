@@ -100,6 +100,7 @@ from cabal.core.models import Conversation, Event
 from cabal.core.routes._dispatch_auth import (
     DispatchRefusal,
     dispatch_token,
+    is_operator_token,
     task_reader,
     verify_caller,
 )
@@ -522,8 +523,9 @@ async def _send_message(
 def _owner_filter(claims: dict[str, Any]) -> tuple[bool, str | None]:
     """(is the caller the operator, the caller's sub). A non-operator token
     with no sub owns nothing, so it never matches a row whose caller is NULL."""
-    is_operator = "operator" in (claims.get("cabal_scope") or [])
-    return is_operator, claims.get("sub") or None
+    # Paired with the audience (cabal#453 review): task_reader runs first today,
+    # but this must not depend on that ordering.
+    return is_operator_token(claims), claims.get("sub") or None
 
 
 def _visible(

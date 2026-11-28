@@ -82,6 +82,18 @@ def verify_caller(request: Request, raw_token: str) -> dict[str, Any] | Dispatch
 #: mint operator tokens for it, and the room (kobo) mints colleague passes for it.
 _CORE_AUDIENCE = "cabal-core"
 
+def is_operator_token(claims: dict[str, Any]) -> bool:
+    """True for an operator token: `operator` scope ON a cabal-core token.
+
+    The pair, never the scope alone (cabal#453 review). An aud=liminal token with
+    operator scope exists now (/auth/liminal-operator-token, for liminal's
+    operator-only tools) and must open nothing here; every check that reads
+    "operator" out of cabal_scope on its own let it act as the operator."""
+    return claims.get("aud") == _CORE_AUDIENCE and "operator" in (
+        claims.get("cabal_scope") or []
+    )
+
+
 #: Scopes whose `cabal-core` token may read tasks on any persona's path (#296),
 #: and may be re-minted into a dispatch token for any target (#472).
 _CORE_READ_SCOPES = frozenset({"operator", "colleague"})
