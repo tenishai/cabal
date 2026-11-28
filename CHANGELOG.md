@@ -9,6 +9,7 @@ Pull requests and issues are in tenishai/cabal.
 ### Upgrading
 
 - **The delegation-edge guard's operator exemption needs the new `cabal_operator` claim** (#164). It used to exempt any caller whose `sub` started with `operator:`. A dispatch token minted by an older cabal, or by a federated peer that has not upgraded, has no such claim, so with `[guardrails] delegation_edges` on, an operator dispatch carried on one is refused until it is re-minted here. Dispatch tokens live five minutes. With edges off (the default) nothing changes.
+- **With delegation edges on, the review engine's dispatches now pass the edge guard** (#164). It dispatches as `cabal:reviews` (`[review]` config), a sub that is neither `operator:` nor `agent:`, so the guard used to refuse it; it now carries the operator claim through `review_dispatch_token`'s operator scope.
 
 ### Changed
 

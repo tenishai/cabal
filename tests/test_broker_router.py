@@ -1724,3 +1724,39 @@ async def test_the_router_reads_the_operator_claim_into_its_context(
     )
     ctx = await router._prepare("archivist", None, token)
     assert ctx.caller_is_operator is operator
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("operator", "allowed"), [(True, True), (False, False)])
+async def test_the_router_hands_the_operator_claim_to_the_edge_guard(
+    sessionmaker, signing_key, jwks_provider, archivist_row, operator, allowed
+) -> None:
+    """cabal#164, Prudence round 1 nit: the whole chain, not its parts. A dispatch
+    token carrying `cabal_operator` passes a guard with no edges at all; the same
+    `operator:` sub without the claim is refused."""
+    from cabal.core.guardrails_builtin import DelegationEdgeGuardrail
+
+    router = DispatchRouter(
+        sessionmaker=sessionmaker,
+        bookkeeper=Bookkeeper(sessionmaker),
+        jwks_provider=jwks_provider,
+        input_guardrails=[DelegationEdgeGuardrail(edges={})],
+    )
+    router.register_local(FakeArchivist())
+    token = mint(
+        signing_key=signing_key, sub="operator:richard", aud="archivist",
+        scope=["dispatch"], operator=operator,
+    )
+    if allowed:
+        result = await router.dispatch(
+            target_agent="archivist", target_generation=None, task=_sample_task(),
+            caller_jwt=token,
+        )
+        assert result is not None
+    else:
+        with pytest.raises(DispatchError):
+            await router.dispatch(
+                target_agent="archivist", target_generation=None, task=_sample_task(),
+                caller_jwt=token,
+            )
