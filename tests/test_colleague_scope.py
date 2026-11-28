@@ -23,13 +23,13 @@ from httpx import AsyncClient
 from sqlalchemy import select
 
 from cabal.core import dispatch_pairs
+from cabal.core.a2a.jsonrpc import ERROR_UNAUTHORIZED
 from cabal.core.auth.jwt import mint
 from cabal.core.auth.keys import load_active_signing_key
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.db import open_session
 from cabal.core.models import BootstrapCode, Conversation, Event, Persona
 from cabal.core.routes._dispatch_auth import DispatchRefusal, scheduled_dispatch_token
-from cabal.core.a2a.jsonrpc import ERROR_UNAUTHORIZED
 
 
 async def _operator_token(app: FastAPI, client: AsyncClient) -> str:
