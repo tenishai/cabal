@@ -23,7 +23,7 @@ from cabal.core.auth.jwt import OPERATOR_SUB_PREFIX, JWTError, extract_bearer, m
 from cabal.core.auth.keys import load_active_signing_key
 from cabal.core.auth.revocations import refusal
 from cabal.core.db import open_session
-from cabal.core.routes.admin import _require_secrets_fetch
+from cabal.core.routes.admin import _gateway_audience, _require_secrets_fetch
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -277,7 +277,10 @@ async def liminal_token(
 
 
 class LiminalOperatorTokenRequest(BaseModel):
-    #: The persona the gateway resolves this call's credentials and policy under.
+    #: The persona the gateway resolves this call's credentials under. Not "run as
+    #: that persona": the token carries no `cabal_tool_extras`, so the persona's
+    #: allowed_handlers and db-path overrides do not come with it (handlers use
+    #: their defaults), and in a sovereign gateway the grant decides.
     persona: str = Field(default="operator", min_length=1, max_length=64)
 
 
@@ -298,8 +301,10 @@ async def liminal_operator_token(
 
       - only an operator token gets one: aud cabal-core, `operator` scope and an
         `operator:` sub, the same gate as /auth/renew;
-      - it is aimed at the gateway (aud "liminal", as liminal_token's is), so no
-        door here accepts it as an operator token;
+      - it is aimed at the gateway (`[liminal] jwt_aud`, default "liminal"), so no
+        door here accepts it as an operator token: /admin wants aud cabal-core, and
+        /admin/secrets honours operator scope only on cabal-core
+        (`_require_secrets_fetch`), the hole this route's first review found;
       - it lives fifteen minutes and cannot be renewed: /auth/renew refuses any
         aud but cabal-core, so keeping operator reach means holding the
         operator's own token, which #403 kept the only standing operator credential.
@@ -338,19 +343,20 @@ async def liminal_operator_token(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="no active signing key",
         )
+    # The deployment's gateway audience (`[liminal] jwt_aud`, cabal#187), not the
+    # literal: a renamed gateway would refuse a token aimed at "liminal".
+    aud = _gateway_audience(request)
     token = mint(
         signing_key=stored,
         sub=sub,
-        aud="liminal",  # must match admin.py's _AUD_LIMINAL / the gateway registry
+        aud=aud,
         persona=persona,
         scope=["dispatch", "operator"],
         ttl_seconds=_LIMINAL_TTL_SECONDS,
     )
-    log.info("auth.liminal_operator_token", sub=sub, persona=persona)
+    log.info("auth.liminal_operator_token", sub=sub, persona=persona, aud=aud)
     expires_at = (datetime.now(UTC) + timedelta(seconds=_LIMINAL_TTL_SECONDS)).isoformat()
-    return LiminalTokenResponse(
-        access_token=token, aud="liminal", persona=persona, expires_at=expires_at
-    )
+    return LiminalTokenResponse(access_token=token, aud=aud, persona=persona, expires_at=expires_at)
 
 
 class RevocationsResponse(BaseModel):

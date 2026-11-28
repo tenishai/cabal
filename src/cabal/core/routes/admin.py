@@ -1096,12 +1096,24 @@ def _require_secrets_fetch(request: Request, raw_token: str) -> dict[str, Any]:
         gateway service token, secrets-fetch scope only
     A token minted for any other audience is rejected regardless of scope.
     """
-    return _require_scope(
+    claims = _require_scope(
         request,
         raw_token,
         audiences={_AUD_OPERATOR, _gateway_audience(request)},
         any_of={"operator", "secrets-fetch"},
     )
+    # THE PAIRING IS THE RULE, NOT EACH HALF (cabal#453 review, Critical). The two
+    # sets above were checked independently, so a gateway-audience token holding
+    # `operator` scope passed too. None existed until /auth/liminal-operator-token
+    # minted one for liminal's operator-only tools: a token made to be handed to
+    # another service, which then read every persona's secrets here. Operator scope
+    # counts only on a cabal-core token; on the gateway audience it takes
+    # secrets-fetch.
+    if claims.get("aud") != _AUD_OPERATOR and "secrets-fetch" not in (
+        claims.get("cabal_scope") or []
+    ):
+        raise HTTPException(403, detail="a gateway-audience token needs secrets-fetch scope")
+    return claims
 
 
 # ---- service token mint (Phase II) ------------------------------------

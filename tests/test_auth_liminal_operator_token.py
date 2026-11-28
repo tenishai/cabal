@@ -112,6 +112,34 @@ async def test_the_gateway_token_cannot_be_renewed_or_re_exchanged(
     assert (await client.post("/auth/renew", headers=_bearer(gateway))).status_code == 403
     assert (await client.post(ROUTE, headers=_bearer(gateway))).status_code == 403
     assert (await client.get("/admin/agents", headers=_bearer(gateway))).status_code == 403
+    # The door the first review found open: operator scope on the gateway audience
+    # read any persona's decrypted secrets.
+    r = await client.get("/admin/secrets/archivist/github", headers=_bearer(gateway))
+    assert r.status_code == 403, r.text
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_secrets_fetch_token_still_reads_secrets(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    """The pairing fix must not break liminal's own credential fetch."""
+    svc = await _signed(app, sub="service:liminal", aud="liminal", scope=["secrets-fetch"])
+    r = await client.get("/admin/secrets/archivist/github", headers=_bearer(svc))
+    assert r.status_code != 403, r.text
+
+
+@pytest.mark.asyncio
+async def test_the_token_is_aimed_at_the_configured_gateway_audience(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    from cabal.config.identity import IdentityConfig, LiminalConfig
+
+    app.state.identity = IdentityConfig(liminal=LiminalConfig(jwt_aud="my-gateway"))
+    op = await _signed(app, sub=OPERATOR, aud="cabal-core", scope=["operator"])
+    r = await client.post(ROUTE, headers=_bearer(op))
+    assert r.status_code == 200, r.text
+    assert r.json()["aud"] == "my-gateway"
+    assert _claims(app, r.json()["access_token"])["aud"] == "my-gateway"
 
 
 def test_cbl_prints_the_token_on_stdout(monkeypatch) -> None:
@@ -128,3 +156,11 @@ def test_cbl_prints_the_token_on_stdout(monkeypatch) -> None:
     assert result.exit_code == 0, result.output
     assert result.stdout.strip() == "gw-token"
     assert seen == {"token": "saved-operator-token", "persona": "archivist"}
+
+
+def test_cbl_exits_1_with_nothing_on_stdout_without_a_saved_token(monkeypatch) -> None:
+    """`$(cbl token liminal-operator)` callers rely on stdout holding only a token."""
+    monkeypatch.setattr(api.TokenStore, "load", lambda self, **kw: None)
+    result = CliRunner().invoke(cli_app, ["token", "liminal-operator"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
