@@ -29,6 +29,7 @@ from cabal.core.bulletin import store as bulletin_store
 from cabal.core.db import open_session
 from cabal.core.models import BootstrapCode, Conversation, Event, Persona
 from cabal.core.routes._dispatch_auth import DispatchRefusal, scheduled_dispatch_token
+from cabal.core.a2a.jsonrpc import ERROR_UNAUTHORIZED
 
 
 async def _operator_token(app: FastAPI, client: AsyncClient) -> str:
@@ -391,6 +392,8 @@ async def test_off_audience_colleague_refused_over_jsonrpc(
     body = r.json()
     assert body.get("result") is None, body
     assert body["error"] is not None and "cabal-core" in body["error"]["message"], body
+    # The legacy wire form: a policy refusal other than a pairs one is UNAUTHORIZED.
+    assert body["error"]["code"] == ERROR_UNAUTHORIZED, body
 
 
 @pytest.mark.asyncio
