@@ -5,7 +5,7 @@ anchor: src/cabal/core/routes/tasks.py sha=515fdcfda3a9e3e227d9e0a9376cdce06877b
 anchor: src/cabal/core/routes/a2a_jsonrpc.py sha=b413078ca6c8aaffad54f385473151e75432105b
 anchor: src/cabal/core/auth/jwt.py sha=8cbd68a906674ec1646bfefbf96af2d8bb56bb45
 anchor: src/cabal/core/dispatch_pairs.py sha=c580d7a9995a6e97fda673b030f5495cc056e366
-anchor: src/cabal/core/routes/auth.py sha=65d86dea1410aab833800246bbb5ad6bf0443e84
+anchor: src/cabal/core/routes/auth.py sha=a99e69b72bf97fd0e78ed547c07770a430d75674
 anchor: src/cabal/core/routes/_dispatch_auth.py sha=cfe87c1096af535c3005682b7fbeca5479f638f1
 ---
 # dispatch-auth — JWT realms, scopes, and the re-mint doors
@@ -15,6 +15,7 @@ TOKEN KINDS (who mints → aud / scope):
 - operator: POST /auth/bootstrap with the one-shot startup code → sub `operator:<operator_id>`, aud "cabal-core", scope [operator], `[cabal] operator_token_ttl_seconds` (default 1h) (`routes/auth.py` `bootstrap`). POST /auth/renew swaps a still-valid, unrevoked operator token for a fresh one with the same subject (`renew`); `cbl` renews a saved one with under 10 min left (`cli/client.py` `TokenStore.load`) (#395).
 - persona bootstrap: same route, persona code → aud=<persona>, scope [dispatch].
 - colleague: minted OUTSIDE cabal by the room (kobo), sub `agent:<name>`, aud "cabal-core", scope [colleague]. Grants GET /directory, dispatch re-mint, and POST /auth/liminal-token (15-min aud=gateway token).
+- operator gateway token (cabal#453): POST /auth/liminal-operator-token exchanges an operator token (aud cabal-core, `operator` scope, `operator:` sub, unrevoked: /auth/renew's gate) for a 15-minute aud="liminal" token with scope [dispatch, operator] and persona `operator` (or the body's `persona`), the shape liminal's operator-only tools require; `cbl token liminal-operator` prints one. /auth/renew refuses it (aud is not cabal-core), so it cannot be extended, and no door here treats it as an operator token.
 - service: POST /admin/token/mint-service (operator only; ≤ `[cabal] service_token_max_ttl_days`, default and max 365; refuses operator scope and an `operator:` sub, #403), e.g. scope secrets-fetch for liminal.
 - per-target dispatch: re-minted by the doors below, aud=<target> (or the federated peer's `federation_audience`), scope ["dispatch"].
 - persona→liminal: minted per call in persona_factory.py (aud `[liminal] jwt_aud`), see liminal-boundary.md.

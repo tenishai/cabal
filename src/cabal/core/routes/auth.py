@@ -14,6 +14,7 @@ import os
 import time
 from datetime import UTC, datetime, timedelta
 
+import structlog
 from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
@@ -25,6 +26,9 @@ from cabal.core.db import open_session
 from cabal.core.routes.admin import _require_secrets_fetch
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+log = structlog.get_logger(__name__)
 
 
 class BootstrapRequest(BaseModel):
@@ -269,6 +273,83 @@ async def liminal_token(
         aud="liminal",
         persona=persona,
         expires_at=expires_at,
+    )
+
+
+class LiminalOperatorTokenRequest(BaseModel):
+    #: The persona the gateway resolves this call's credentials and policy under.
+    persona: str = Field(default="operator", min_length=1, max_length=64)
+
+
+@router.post("/liminal-operator-token", response_model=LiminalTokenResponse)
+async def liminal_operator_token(
+    request: Request,
+    body: LiminalOperatorTokenRequest | None = None,
+    authorization: str | None = Header(default=None),
+) -> LiminalTokenResponse:
+    """Exchange the operator's own token for a fifteen-minute gateway token that
+    can reach liminal's operator-only tools (cabal#453).
+
+    liminal refuses `documents.refresh`, `code.refresh` and `patterns.record`
+    unless the token's `cabal_scope` holds `operator` beside `dispatch`, and no
+    cabal route minted such a token: `cbl login` mints `operator` only (aud
+    cabal-core), and mint-service refuses operator scope (#403). This is the
+    narrow path the issue chose (option 1):
+
+      - only an operator token gets one: aud cabal-core, `operator` scope and an
+        `operator:` sub, the same gate as /auth/renew;
+      - it is aimed at the gateway (aud "liminal", as liminal_token's is), so no
+        door here accepts it as an operator token;
+      - it lives fifteen minutes and cannot be renewed: /auth/renew refuses any
+        aud but cabal-core, so keeping operator reach means holding the
+        operator's own token, which #403 kept the only standing operator credential.
+
+    Gates in liminal_token's order: bearer, verify() and revocation are 401;
+    audience and scope are 403.
+    """
+    try:
+        claims = verify(
+            extract_bearer(authorization),
+            key_set=request.app.state.jwks_provider(),
+            expected_audience=None,  # checked by hand below: 403, not 401 (D-017)
+        )
+    except JWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+        ) from exc
+    if (why := refusal(getattr(request.app.state, "revocations", None), claims)) is not None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=why)
+    if claims.get("aud") != "cabal-core":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="invalid_audience")
+    sub = str(claims.get("sub") or "")
+    if "operator" not in (claims.get("cabal_scope") or []) or not sub.startswith(
+        OPERATOR_SUB_PREFIX
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="only an operator token is exchanged for an operator gateway token",
+        )
+    persona = (body or LiminalOperatorTokenRequest()).persona
+
+    async with open_session(request.app.state.sessionmaker) as session:
+        stored = await load_active_signing_key(session, master_key=request.app.state.master_key)
+    if stored is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="no active signing key",
+        )
+    token = mint(
+        signing_key=stored,
+        sub=sub,
+        aud="liminal",  # must match admin.py's _AUD_LIMINAL / the gateway registry
+        persona=persona,
+        scope=["dispatch", "operator"],
+        ttl_seconds=_LIMINAL_TTL_SECONDS,
+    )
+    log.info("auth.liminal_operator_token", sub=sub, persona=persona)
+    expires_at = (datetime.now(UTC) + timedelta(seconds=_LIMINAL_TTL_SECONDS)).isoformat()
+    return LiminalTokenResponse(
+        access_token=token, aud="liminal", persona=persona, expires_at=expires_at
     )
 
 

@@ -6,6 +6,10 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- **A way to reach liminal's operator-only tools** (#453). `documents.refresh`, `code.refresh` and `patterns.record` need a token holding `operator` and `dispatch` scope aimed at liminal, and no cabal route minted one. `POST /auth/liminal-operator-token` (and `cbl token liminal-operator`) exchanges the operator's own token for a fifteen-minute gateway token of that shape; it can't be renewed, and `mint-service` still refuses operator scope (#403).
+
 ### Upgrading
 
 - **The delegation-edge guard's operator exemption needs the new `cabal_operator` claim** (#164). It used to exempt any caller whose `sub` started with `operator:`. A dispatch token minted by an older cabal, or by a federated peer that has not upgraded, has no such claim, so with `[guardrails] delegation_edges` on, an operator dispatch carried on one is refused until it is re-minted here. Dispatch tokens live five minutes. With edges off (the default) nothing changes.
