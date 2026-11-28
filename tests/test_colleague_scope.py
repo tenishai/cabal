@@ -27,7 +27,8 @@ from cabal.core.auth.jwt import mint
 from cabal.core.auth.keys import load_active_signing_key
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.db import open_session
-from cabal.core.models import BootstrapCode, Conversation, Persona
+from cabal.core.models import BootstrapCode, Conversation, Event, Persona
+from cabal.core.routes._dispatch_auth import DispatchRefusal, scheduled_dispatch_token
 
 
 async def _operator_token(app: FastAPI, client: AsyncClient) -> str:
@@ -336,6 +337,72 @@ async def test_colleague_cannot_dispatch_without_scope_match(
         "/a2a/tasks", json=body, headers={"Authorization": f"Bearer {token}"}
     )
     assert resp.status_code == 403
+
+
+def _echo_body(task_id: str) -> dict:
+    return {
+        "target": "echo",
+        "task": {
+            "id": task_id,
+            "status": {
+                "state": "submitted",
+                "message": {"role": "user", "parts": [{"kind": "text", "text": "x"}]},
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [["colleague"], ["operator"]])
+async def test_scope_counts_only_on_a_cabal_core_token(
+    app: FastAPI, client: AsyncClient, scope: list[str]
+) -> None:
+    """cabal#472: operator or colleague scope on a token minted for another
+    audience (mint-service allows `--scope colleague --aud liminal`) is not a
+    pass to every persona. The refusal is audited with check="audience"."""
+    token = await _mint_token(app, sub="agent:room-service", aud="liminal", scope=scope)
+    resp = await client.post(
+        "/a2a/tasks", json=_echo_body("t-472-rest"), headers={"Authorization": f"Bearer {token}"}
+    )
+    assert resp.status_code == 403, resp.text
+    assert "cabal-core" in resp.json()["detail"]
+
+    async with app.state.sessionmaker() as s:
+        rows = (
+            await s.execute(select(Event).where(Event.event_type == "dispatch_refused"))
+        ).scalars().all()
+    assert [r.payload_json["check"] for r in rows] == ["audience"]
+
+
+@pytest.mark.asyncio
+async def test_off_audience_colleague_refused_over_jsonrpc(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    """cabal#472 on the door an external agent dials: the same token gets the
+    same answer as on POST /a2a/tasks."""
+    token = await _mint_token(app, sub="agent:room-service", aud="liminal", scope=["colleague"])
+    envelope = {
+        "jsonrpc": "2.0",
+        "id": "colleague-rpc-472",
+        "method": "message/send",
+        "params": {"message": {"role": "user", "parts": [{"kind": "text", "text": "x"}]}},
+    }
+    r = await client.post("/agents/echo", json=envelope, headers={"Authorization": f"Bearer {token}"})
+    body = r.json()
+    assert body.get("result") is None, body
+    assert body["error"] is not None and "cabal-core" in body["error"]["message"], body
+
+
+@pytest.mark.asyncio
+async def test_scheduled_start_needs_a_cabal_core_token(app: FastAPI) -> None:
+    """cabal#472 on a scheduled start: stored colleague claims for another
+    audience are refused, and the same claims for cabal-core still mint."""
+    claims = {"sub": "agent:room-service", "cabal_scope": ["colleague"], "aud": "liminal"}
+    refused = await scheduled_dispatch_token(app.state, "echo", claims)
+    assert isinstance(refused, DispatchRefusal) and refused.check == "audience"
+
+    claims["aud"] = "cabal-core"
+    assert isinstance(await scheduled_dispatch_token(app.state, "echo", claims), str)
 
 
 # ---- 4. colleague cannot admin ------------------------------------------
