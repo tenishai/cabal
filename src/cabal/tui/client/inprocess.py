@@ -192,6 +192,7 @@ class InProcessBrokerClient:
                     aud=audience,
                     persona=claims.get("cabal_persona"),
                     scope=["dispatch"],
+                    operator=True,  # only operator scope reaches here (cabal#164)
                 )
             except Exception as exc:  # noqa: BLE001
                 raise BrokerError(f"failed to mint dispatch token: {exc}") from exc

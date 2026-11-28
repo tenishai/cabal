@@ -271,6 +271,9 @@ async def _mint_for(
                 aud=audience,
                 persona=claims.get("cabal_persona"),
                 scope=["dispatch"],
+                # A scheduled start re-mints a stored token aimed at the target;
+                # keep the operator marker it was minted with (cabal#164).
+                operator=claims.get("cabal_operator") is True,
             )
 
         scope = claims.get("cabal_scope") or []
@@ -324,4 +327,7 @@ async def _mint_for(
         aud=audience,
         persona=claims.get("cabal_persona"),
         scope=["dispatch"],
+        # The scope is not carried (the token is for one target), but the fact
+        # that an operator asked is, so the router can tell (cabal#164).
+        operator="operator" in scope,
     )

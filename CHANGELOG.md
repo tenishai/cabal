@@ -6,6 +6,14 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Upgrading
+
+- **The delegation-edge guard's operator exemption needs the new `cabal_operator` claim** (#164). It used to exempt any caller whose `sub` started with `operator:`. A dispatch token minted by an older cabal, or by a federated peer that has not upgraded, has no such claim, so with `[guardrails] delegation_edges` on, an operator dispatch carried on one is refused until it is re-minted here. Dispatch tokens live five minutes. With edges off (the default) nothing changes.
+
+### Changed
+
+- **A re-minted dispatch token says whether an operator asked** (#164). It keeps `scope=["dispatch"]` and gains `cabal_operator: true` when the caller held operator scope (the REST, JSON-RPC and v1.0 doors, scheduled starts, the review engine, and the TUI's in-process client). The router passes it to guardrails as `caller_is_operator`, and the delegation-edge guard exempts on it instead of the `operator:` sub prefix. It is not a scope, so no scope check treats the token as an operator token.
+
 ### Security
 
 - **Operator and colleague scope count for dispatch only on a token with aud `cabal-core`** (#472). A colleague-scoped token minted for another service, such as `cbl token mint-service --scope colleague --aud liminal`, could start a task on any persona's path. It now gets a 403 (`check="audience"`) at every door and on a scheduled start, matching the read rule from #296. Tokens from bootstrap, `/auth/renew` and kobo's colleague passes already carry `cabal-core` and are unaffected.

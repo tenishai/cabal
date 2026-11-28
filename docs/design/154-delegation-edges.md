@@ -148,15 +148,19 @@ an enumeration. Third one I got wrong on this codebase in a day.
 
 The repair is not a better enumeration. **A default-deny control must not
 depend on a list of exceptions being complete**, so the exemption is now
-granted on a signal being *present* — an `OPERATOR_SUB_PREFIX` sub — and every
+granted on a signal being *present* — an `OPERATOR_SUB_PREFIX` sub at first, the `cabal_operator` claim since cabal#164 — and every
 other unidentified caller is refused. A mint site nobody thought of now fails
 closed.
 
-Known weakness, recorded rather than hidden: the system's own definition of an
+Known weakness, since closed (cabal#164): the system's own definition of an
 operator is `"operator" in cabal_scope` (`_require_operator_claims`), which is
-the signal this *should* use. `routes/_dispatch_auth.py` re-mints the dispatch token
-with `scope=["dispatch"]` (moved from `routes/tasks.py` in #234), so operator scope does not survive to the router and
-the sub prefix is all that reaches the guard.
+the signal this *should* use, but `routes/_dispatch_auth.py` re-mints the
+dispatch token with `scope=["dispatch"]`, so operator scope did not survive to
+the router and the sub prefix was all that reached the guard. The re-mint now
+records it as a `cabal_operator: true` claim (not a scope, so nothing else
+treats the token as an operator's), the router copies it to
+`GuardrailContext.caller_is_operator`, and the guard exempts on that claim. An
+`operator:` sub without it is refused like any unidentified caller.
 
 ## Callers that are not personas (cabal#189)
 

@@ -53,6 +53,11 @@ class JWTClaims:
     cabal_persona: str | None = None
     cabal_scope: list[str] | None = None
     cabal_tool_extras: dict[str, Any] | None = None
+    #: True on a dispatch token re-minted for a caller holding operator scope
+    #: (cabal#164). Not a scope: the token still carries only `dispatch`, so no
+    #: scope check anywhere treats it as an operator token. The router reads it
+    #: to tell the delegation-edge guardrail who the operator is.
+    cabal_operator: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -68,6 +73,8 @@ class JWTClaims:
             payload["cabal_scope"] = self.cabal_scope
         if self.cabal_tool_extras:
             payload["cabal_tool_extras"] = self.cabal_tool_extras
+        if self.cabal_operator:
+            payload["cabal_operator"] = True
         return payload
 
 
@@ -83,6 +90,7 @@ def mint(
     persona: str | None = None,
     scope: list[str] | None = None,
     tool_extras: dict[str, Any] | None = None,
+    operator: bool = False,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     issuer: str = DEFAULT_ISS,
     now: int | None = None,
@@ -103,6 +111,7 @@ def mint(
         cabal_persona=persona,
         cabal_scope=scope,
         cabal_tool_extras=tool_extras,
+        cabal_operator=operator,
     )
     private_jwk = RSAKey.import_key(signing_key.private_key)
     header = {"alg": "RS256", "kid": signing_key.kid, "typ": "JWT"}

@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from cabal.core.a2a.types import Task
-from cabal.core.auth.jwt import AGENT_SUB_PREFIX, OPERATOR_SUB_PREFIX
+from cabal.core.auth.jwt import AGENT_SUB_PREFIX
 from cabal.core.guardrails import GuardrailContext, Verdict
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -763,9 +763,9 @@ class DelegationEdgeGuardrail:
     **THE OPERATOR EXEMPTION IS POSITIVE, AND THAT CORRECTS AN EARLIER SHAPE
     OF THIS GUARD THAT WAS WRONG.** An operator is exempt -- edges govern
     agent-to-agent delegation and a human at the CLI is not delegating -- but
-    the exemption is granted only on a token whose ``sub`` carries
-    ``OPERATOR_SUB_PREFIX``. Anything else that is not an identified persona is
-    REFUSED.
+    the exemption is granted only on a token carrying the ``cabal_operator``
+    claim (``GuardrailContext.caller_is_operator``, see below). Anything else
+    that is not an identified persona is REFUSED.
 
     The first version inferred the exemption from an ABSENCE: no
     ``cabal_persona`` claim meant operator, justified by ``routes/auth.py``
@@ -778,15 +778,15 @@ class DelegationEdgeGuardrail:
     complete. It now depends on a signal being PRESENT, so a mint site nobody
     thought of fails closed instead of open.
 
-    KNOWN WEAKNESS, and it is the sub prefix rather than the scope. The
-    system's own definition of an operator is ``"operator" in cabal_scope``
-    (``admin.py:_require_operator_claims``), which is the signal this SHOULD
-    use -- but ``routes/tasks.py`` re-mints the dispatch token with
-    ``scope=["dispatch"]``, so operator scope does not survive to the router
-    and the prefix is all that reaches here. Tracked separately. mint-service
-    no longer mints an ``operator:`` sub (#403). Over HTTP only bootstrap and
-    /auth/renew produce one; the in-process TUI client also mints one from the
-    signing key (``tui/client/inprocess.py`` ``_self_minted_token``).
+    THE SIGNAL IS THE ``cabal_operator`` CLAIM (cabal#164). The system's own
+    definition of an operator is ``"operator" in cabal_scope``
+    (``admin.py:_require_operator_claims``). A dispatch token is re-minted
+    with ``scope=["dispatch"]``, so that scope does not reach the router; the
+    re-mint (``routes/_dispatch_auth._mint_for``, and the TUI's in-process
+    client) records it as ``cabal_operator: true`` instead, and the router
+    copies it to ``GuardrailContext.caller_is_operator``. This used to key on
+    the ``operator:`` sub prefix, which survived the re-mint but was a string,
+    not the claim that denotes authority.
 
     **AN ``agent:<name>`` SUB IS A CALLER IN ITS OWN RIGHT (cabal#189).** Room
     colleagues and outside agents normally carry no ``cabal_persona`` -- the
@@ -849,7 +849,11 @@ class DelegationEdgeGuardrail:
             # the exemption only on a positive signal, and refuse otherwise, so
             # that a token shape nobody enumerated fails CLOSED.
             sub = ctx.caller_agent or ""
-            if sub.startswith(OPERATOR_SUB_PREFIX):
+            # The operator signal is the dispatch token's `cabal_operator` claim,
+            # set only when cabal re-mints for a caller holding operator scope
+            # (cabal#164). It replaced the `operator:` sub prefix, a string any
+            # service token could once carry without operator power.
+            if ctx.caller_is_operator:
                 return Verdict.pass_()
             if sub.startswith(AGENT_SUB_PREFIX) and sub != AGENT_SUB_PREFIX:
                 caller, edges = sub, self._caller_edges

@@ -1682,3 +1682,45 @@ async def test_a_terminated_dispatch_records_one_failure_not_two(
     async with sessionmaker() as s:
         events = (await s.execute(select(Event).order_by(Event.id))).scalars().all()
     assert [e.event_type for e in events] == ["dispatch_start", "dispatch_failure"]
+
+
+# ---- the operator claim survives the re-mint (cabal#164) ---------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "expected"), [(["operator"], True), (["colleague"], False)]
+)
+async def test_the_re_mint_records_operator_scope_as_a_claim_not_a_scope(
+    sessionmaker, signing_key, master_key, jwks_provider, archivist_row, scope, expected
+) -> None:
+    """The re-minted token is for one target and keeps only `dispatch` scope, so
+    no scope check treats it as an operator token; whether an operator asked is
+    carried as `cabal_operator` for the router (cabal#164)."""
+    from cabal.core.routes._dispatch_auth import dispatch_token
+
+    request = _shim_request(sessionmaker, master_key, jwks_provider)
+    caller = mint(signing_key=signing_key, sub="operator:richard", aud="cabal-core", scope=scope)
+    minted = await dispatch_token(request, caller, "archivist")
+    assert isinstance(minted, str), minted
+    claims = verify(minted, key_set=jwks_provider(), expected_audience="archivist")
+    assert claims["cabal_scope"] == ["dispatch"]
+    assert claims.get("cabal_operator", False) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operator", [True, False])
+async def test_the_router_reads_the_operator_claim_into_its_context(
+    sessionmaker, signing_key, jwks_provider, archivist_row, operator
+) -> None:
+    router = DispatchRouter(
+        sessionmaker=sessionmaker,
+        bookkeeper=Bookkeeper(sessionmaker),
+        jwks_provider=jwks_provider,
+    )
+    token = mint(
+        signing_key=signing_key, sub="operator:richard", aud="archivist",
+        scope=["dispatch"], operator=operator,
+    )
+    ctx = await router._prepare("archivist", None, token)
+    assert ctx.caller_is_operator is operator
