@@ -913,7 +913,8 @@ async def test_shared_policy_passes_a_token_aimed_at_the_sovereign(
     """A token already aimed at the sovereign id is used as it is. One aimed
     at the bare name is not passed through: it is treated like any token
     aimed elsewhere, so with only dispatch scope it is refused, and with
-    operator scope it is re-minted for the sovereign id."""
+    operator scope it is refused too: scope counts only on a cabal-core
+    token (#472; the cabal-core case is the test above)."""
     from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token
 
     request = _shim_request(sessionmaker, master_key, jwks_provider)
@@ -928,10 +929,9 @@ async def test_shared_policy_passes_a_token_aimed_at_the_sovereign(
     bare_operator = mint(
         signing_key=signing_key, sub="operator", aud="archivist", scope=["operator"]
     )
-    reminted = await dispatch_token(request, bare_operator, "archivist")
-    assert isinstance(reminted, str) and reminted != bare_operator
-    claims = verify(reminted, key_set=jwks_provider(), expected_audience=None)
-    assert claims["aud"] == "archivist@example"
+    refused = await dispatch_token(request, bare_operator, "archivist")
+    assert isinstance(refused, DispatchRefusal)
+    assert (refused.kind, refused.check) == ("forbidden", "audience")
 
 
 @pytest.mark.asyncio

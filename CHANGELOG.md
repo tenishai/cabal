@@ -6,6 +6,10 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Security
+
+- **Operator and colleague scope count for dispatch only on a token with aud `cabal-core`** (#472). A colleague-scoped token minted for another service, such as `cbl token mint-service --scope colleague --aud liminal`, could start a task on any persona's path. It now gets a 403 (`check="audience"`) at every door and on a scheduled start, matching the read rule from #296. Tokens from bootstrap, `/auth/renew` and kobo's colleague passes already carry `cabal-core` and are unaffected.
+
 ## [0.5.2] — 2026-11-28
 
 ### Upgrading
