@@ -24,7 +24,7 @@ from cabal.core.auth.keys import StoredKey, load_active_signing_key
 from cabal.core.auth.revocations import refusal
 from cabal.core.broker.router import DispatchError, GuardrailBlocked
 from cabal.core.db import open_session
-from cabal.core.routes._dispatch_auth import dispatch_audience
+from cabal.core.routes._dispatch_auth import dispatch_audience, is_operator_token
 from cabal.tui.client.base import BrokerError
 
 log = structlog.get_logger(__name__)
@@ -170,11 +170,10 @@ class InProcessBrokerClient:
             # Already a correctly-scoped dispatch token.
             dispatch_token = operator_token
         else:
-            scope = claims.get("cabal_scope") or []
-            if "operator" not in scope:
+            if not is_operator_token(claims):  # scope AND aud cabal-core (cabal#453)
                 raise BrokerError(
                     f"token aud={claims.get('aud')!r} cannot dispatch to {persona!r}; "
-                    "token must have operator scope or be pre-scoped to the target"
+                    "token must be an operator token for cabal-core or be pre-scoped to the target"
                 )
             sub = claims.get("sub") or ""
             if not sub:

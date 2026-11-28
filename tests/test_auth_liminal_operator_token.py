@@ -164,3 +164,41 @@ def test_cbl_exits_1_with_nothing_on_stdout_without_a_saved_token(monkeypatch) -
     result = CliRunner().invoke(cli_app, ["token", "liminal-operator"])
     assert result.exit_code == 1
     assert result.stdout == ""
+
+
+async def _rpc(client: AsyncClient, token: str, method: str, params: dict) -> dict:
+    r = await client.post(
+        "/agents/echo",
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        headers=_bearer(token),
+    )
+    return r.json()
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_token_cannot_read_another_callers_task(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    """Prudence, #453 round 2: legacy tasks/get read operator status from the scope
+    alone, so the gateway token read any caller's task result. The real operator
+    token still can."""
+    other = await _signed(app, sub="agent:someone-else", aud="echo", scope=["dispatch"])
+    sent = await _rpc(client, other, "message/send",
+                      {"message": {"role": "user", "parts": [{"kind": "text", "text": "mine"}]}})
+    task_id = sent["result"]["id"]
+
+    op = await _signed(app, sub=OPERATOR, aud="cabal-core", scope=["operator"])
+    gateway = (await client.post(ROUTE, headers=_bearer(op))).json()["access_token"]
+    refused = await _rpc(client, gateway, "tasks/get", {"id": task_id})
+    assert refused.get("result") is None and refused["error"] is not None, refused
+
+    allowed = await _rpc(client, op, "tasks/get", {"id": task_id})
+    assert allowed.get("error") is None and allowed["result"]["id"] == task_id, allowed
+
+
+def test_is_operator_token_needs_both_halves() -> None:
+    from cabal.core.routes._dispatch_auth import is_operator_token
+
+    assert is_operator_token({"aud": "cabal-core", "cabal_scope": ["operator"]})
+    assert not is_operator_token({"aud": "liminal", "cabal_scope": ["dispatch", "operator"]})
+    assert not is_operator_token({"aud": "cabal-core", "cabal_scope": ["colleague"]})
