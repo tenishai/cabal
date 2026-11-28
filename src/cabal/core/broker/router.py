@@ -96,6 +96,9 @@ class DispatchContext:
     target: AgentRow
     caller_agent: str | None
     caller_persona: str | None
+    #: The verified token's `cabal_operator` claim: an operator asked for this
+    #: dispatch (cabal#164). Read by the delegation-edge guardrail.
+    caller_is_operator: bool = False
 
 
 class JWKSProvider(Protocol):
@@ -495,6 +498,7 @@ class DispatchRouter:
                     phase="router",
                     caller_persona=ctx.caller_persona,
                     caller_agent=ctx.caller_agent,
+                    caller_is_operator=ctx.caller_is_operator,
                 )
                 # cabal#42 — expose the target agent name to router-level
                 # guardrails (e.g. DoomLoopGuardrail) via task metadata.
@@ -708,6 +712,7 @@ class DispatchRouter:
                 phase="router",
                 caller_persona=ctx.caller_persona,
                 caller_agent=ctx.caller_agent,
+                caller_is_operator=ctx.caller_is_operator,
             )
             # Same metadata contract as dispatch(): DoomLoopGuardrail keys its
             # delegation hash on this and would otherwise hash an empty target.
@@ -924,6 +929,7 @@ class DispatchRouter:
             target=row,
             caller_agent=payload.get("sub"),
             caller_persona=payload.get("cabal_persona"),
+            caller_is_operator=payload.get("cabal_operator") is True,
         )
 
     async def _dispatch_local(self, handler: LocalHandler, task: Task) -> Task:

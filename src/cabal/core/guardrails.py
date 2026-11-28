@@ -207,6 +207,9 @@ class GuardrailContext:
     tool_arguments: dict[str, Any] | None = None
     caller_persona: str | None = None
     caller_agent: str | None = None
+    #: An operator asked for this dispatch: the verified dispatch token's
+    #: `cabal_operator` claim (cabal#164). Router phase only.
+    caller_is_operator: bool = False
 
 
 @runtime_checkable

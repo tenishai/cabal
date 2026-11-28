@@ -412,7 +412,11 @@ async def _send_message(
     if isinstance(verified, DispatchRefusal):  # pragma: no cover - dispatch_token verified it
         return _refuse(verified, request_id)
     schedule_claims: dict[str, Any] = {
-        k: verified[k] for k in ("sub", "cabal_persona", "cabal_scope", "aud", "iat", "exp") if k in verified
+        k: verified[k]
+        # cabal_operator (cabal#164): a token already aimed at the target is
+        # re-minted from these claims at start, and must keep its operator marker.
+        for k in ("sub", "cabal_persona", "cabal_scope", "cabal_operator", "aud", "iat", "exp")
+        if k in verified
     }
     if not_before is not None:
         exp = verified.get("exp")

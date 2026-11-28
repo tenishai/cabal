@@ -88,14 +88,15 @@ refuses a delegation that has no operator-declared edge, but only when
 `[guardrails] delegation_edges = true`; it is off by default. Size a
 persona's grant as the union of everything it may delegate to.
 
-**The re-minted dispatch token drops the caller's scope** (issue #164). Every
-door re-mints with `scope=["dispatch"]`, so operator scope does not reach the
-router, and the delegation-edge guardrail exempts the operator by the
-`operator:` prefix of `sub` instead of by scope. A token with an `operator:`
-sub is exempt from edges without holding operator scope. Minting one takes
-operator power already: `/auth/bootstrap` and `/auth/renew` mint it,
-`mint-service` refuses an `operator:` sub (#403), and otherwise it takes the
-signing key. With edges off, nothing depends on it.
+**Closed: the delegation-edge exemption rested on the `operator:` sub prefix**
+(issue #164). Every door re-mints with `scope=["dispatch"]`, so operator scope
+does not reach the router, and the guardrail used to exempt the operator by
+the prefix of `sub`. The re-mint now records operator scope as a
+`cabal_operator: true` claim, which is not a scope, and the guardrail exempts
+on that alone; an `operator:` sub without it is refused. A dispatch token
+minted by an older cabal or an un-upgraded federated peer carries no claim, so
+with edges on its operator dispatches are refused until re-minted here
+(dispatch tokens live five minutes). With edges off, nothing depends on it.
 
 **A dispatched token names the caller, not the agent acting for it** (issue
 #184). The re-mint keeps the caller's `sub` and carries no `act` claim. When
