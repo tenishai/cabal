@@ -744,3 +744,20 @@ async def test_push_notif_command_runs_once_per_settle_and_again_after_a_restart
         await again.deliver_due()
     assert commands.calls[2:] == [["wake", failing, "completed", "agent:alice"]]
     assert await _subs(papp) == []
+
+
+@pytest.mark.asyncio
+async def test_push_notif_fail_interrupted_announces_each_task_it_ends(papp: FastAPI) -> None:
+    """In the app the Notifier is attached after this sweep runs, so the
+    startup sweep is what settles these tasks; the announcement is checked
+    here, on a Bookkeeper of its own, after its write has committed."""
+    from cabal.core.broker.bookkeeping import Bookkeeper
+
+    async with open_session(papp.state.sessionmaker) as session:
+        session.add(Conversation(task_id="cut-off", target_agent="echo", target_generation=1, state="working"))
+    bookkeeper = Bookkeeper(papp.state.sessionmaker)
+    seen: list[str] = []
+    bookkeeper.on_end.append(seen.append)
+    assert await bookkeeper.fail_interrupted() == 1
+    row = await _row(papp, "cut-off")
+    assert seen == ["cut-off"] and row is not None and row.state == "failed"
