@@ -8,6 +8,7 @@ Pull requests and issues are in tenishai/cabal.
 
 ### Added
 
+- **The merge gate can update an approved branch that is behind its base** (#499). Before, when the base had changed a file the PR changes, the gate ended an approved run `unmerged`. With `update_branch = true` under `[review.repos."owner/name"]` (off by default; it needs `merge`), it instead asks GitHub once to merge the base into the PR branch, pinned to the approved head. It then checks that the PR's own diff is unchanged at the new head, waits for CI there, and merges that head, pinned to it. If the diff changed, it queues an ordinary review of the new head. A conflict, red CI, a moved head, or a base that moves again ends the run with a comment on the PR. See `docs/review-base-update.md`.
 - **A way to reach liminal's operator-only tools** (#453). `documents.refresh`, `code.refresh` and `patterns.record` need a token holding `operator` and `dispatch` scope aimed at liminal, and no cabal route minted one. `POST /auth/liminal-operator-token` (and `cbl token liminal-operator`) exchanges the operator's own token for a fifteen-minute gateway token of that shape; it can't be renewed, and `mint-service` still refuses operator scope (#403). It is aimed at the configured gateway audience (`[liminal] jwt_aud`).
 
 ### Security

@@ -401,6 +401,10 @@ max_tokens = 16384
 #                                # from one that isn't coming. Branch protection's required checks
 #                                # are the backstop; set them on any repo with merge = true.
 # merge_method = "squash"
+# update_branch = false          # on: when merge refuses because the base moved, ask GitHub once
+#                                # to merge the base into the PR branch, wait for CI on the new
+#                                # head, and merge it if the PR's own diff is unchanged; else queue
+#                                # a review of it. Needs merge = true. docs/review-base-update.md
 # allow_forks = false           # review fork PRs; never with merge = true
 # [review.repos."tenishai/cabal"]
 # seats = ["prudence"]           # this repo's seats; unset: seats_default
