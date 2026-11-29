@@ -130,13 +130,22 @@ litellm is pinned exactly in `pyproject.toml`, and the LiteLLM Proxy image by di
 LiteLLM shipped a credential stealer in 1.107.0 (2026-10-21), so a move is a supply-chain
 review, in its own PR:
 
-- Use a release from LiteLLM's post-incident workflow that has been out for a few days. Check
-  that its wheel has a PyPI attestation from `BerriAI/project-releaser`:
-  `curl -s https://pypi.org/integrity/litellm/<v>/litellm-<v>-cp310-abi3-manylinux_2_28_x86_64.whl/provenance`
-- Verify the image's keyless signature before taking its digest:
-  `cosign verify --certificate-identity https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com ghcr.io/berriai/litellm:v<v>`
-- Take the digest with `docker buildx imagetools inspect ghcr.io/berriai/litellm:v<v>`, and
-  move all three lines together.
+- Use a release from LiteLLM's post-incident workflow that has been out for a few days.
+- Run `scripts/check-litellm-release.sh <v>` (it needs curl, jq and cosign), and put its output
+  in the PR body. It fails unless all of these hold:
+  - Every file PyPI lists for `<v>`, each wheel and the sdist, has a PyPI attestation whose
+    publisher is `BerriAI/project-releaser`'s `release.yml`, and whose subject is that file's
+    name and sha256. Each is fetched from
+    `https://pypi.org/integrity/litellm/<v>/<file>/provenance` with `curl -fsS`, so a 404
+    fails. Plain `curl -s` exits 0 on a 404, so don't check by hand with it.
+  - The digest is read from the registry for `ghcr.io/berriai/litellm:v<v>`. Once
+    `docker-compose.yml` and `k8s/litellm.yaml` name `v<v>`, both must pin that digest.
+  - `cosign verify` passes on the digest itself (`ghcr.io/berriai/litellm@sha256:…`), not the
+    tag, with certificate identity
+    `https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main`
+    and issuer `https://token.actions.githubusercontent.com`.
+- Run it once before you edit anything, to get the digest it prints. Then move all three lines
+  together, and run it again, so that it checks the pins.
 
 ## After
 
