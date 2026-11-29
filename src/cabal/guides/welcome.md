@@ -144,7 +144,9 @@ started it.
 request head) through its seats in order, reading each seat's outcome itself. A watch loop
 queues a run for every open PR carrying `[review] label` in a repo listed under
 `[review.repos."owner/name"]`. A repo with `merge = true` also has approved runs merged, pinned
-to the reviewed commit, once CI is green. Its keys, and the checks made on a label, are in
+to the reviewed commit, once CI is green. With `update_branch = true`, a branch the base
+has overtaken is updated first and merged at that update, if the PR's diff is unchanged
+(`docs/review-base-update.md`). Its keys, and the checks made on a label, are in
 `identity.toml.example`.
 
 ### Singleton vs primus

@@ -608,6 +608,12 @@ class ReviewRepoConfig(_Open):
     # "none": no CI wait (for a repo without any).
     ci: Literal["github", "none"] = "github"
     merge_method: Literal["squash", "merge", "rebase"] = "squash"
+    # The merge gate's base update (issue 499). On: when the gate refuses an approved
+    # run because the base changed the PR's files, it asks GitHub to merge the base
+    # into the PR branch once, waits for CI on the new head, and merges it if the
+    # PR's own diff is unchanged (else it queues a review of the new head). Off (the
+    # default): the run ends unmerged. Needs `merge`.
+    update_branch: bool = False
     # Review PRs whose head branch is in another repo (issue 431). Off: such a PR's
     # label is removed with a comment saying why. The code under review can read the
     # reviewer's token, and its author can push to the branch, so it's opt-in and
@@ -618,6 +624,8 @@ class ReviewRepoConfig(_Open):
     def _no_fork_merges(self) -> ReviewRepoConfig:
         if self.allow_forks and self.merge:
             raise ValueError("allow_forks and merge can't both be on: a fork PR is never merged by cabal")
+        if self.update_branch and not self.merge:
+            raise ValueError("update_branch needs merge: the base update is a step of the merge gate")
         return self
 
 

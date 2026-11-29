@@ -29,6 +29,15 @@ such a failure; an outage (5xx, 429, network) is waited out for at most
 `step_timeout_s`, then is one too. A timed-out seat's task is aborted before
 the retry. When a run ends, `cleanup_command` and `notify_command` run.
 
+The merge gate (step 5) merges an approved run once CI is green at its sha,
+pinned to it, and refuses when the base changed one of the PR's files. With the
+repo's `update_branch` on (issue 499), that refusal instead asks GitHub to merge
+the base into the PR branch, once per approval. The gate then follows the merge
+commit GitHub makes: if the PR's own diff is the same there (diff_change), it
+waits for CI on it and merges it, pinned to it; if not, it queues an ordinary
+review of it. A conflict, red CI, a moved head or a second refusal ends the run
+unmerged, with a comment on the PR.
+
 The watch loop (step 4) runs in the same tick, every `watch_poll_seconds`: in each
 repo under `[review.repos]`, an open, non-draft PR carrying `label` (default
 `ready-for-review`) gets a run at its head, and the label is removed.
@@ -139,6 +148,31 @@ class GitHub(Protocol):
     async def pr_files(self, repo: str, pr: int) -> tuple[frozenset[str], bool]: ...
     async def mergeable(self, repo: str, pr: int) -> bool | None: ...
     async def base_changes(self, repo: str, pr: int, sha: str) -> BaseChanges: ...
+    async def update_branch(self, repo: str, pr: int, sha: str) -> None: ...
+    async def commit_parents(self, repo: str, sha: str) -> list[str]: ...
+    async def branch_head(self, repo: str, ref: str) -> str: ...
+    async def on_branch(self, repo: str, ref: str, sha: str) -> bool: ...
+    async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff: ...
+
+
+@dataclass(frozen=True)
+class FileDiff:
+    status: str  # added, modified, removed, renamed, ...
+    previous: str  # a rename's old path, else ""
+    # The unified diff, or None when GitHub sent none: a binary file, one too
+    # large to show, a pure rename or a mode change.
+    patch: str | None
+    # The file's blob sha at the head ("" when GitHub sent none). It is what
+    # diff_change compares for a file without a patch.
+    blob: str = ""
+
+
+@dataclass(frozen=True)
+class PrDiff:
+    """A PR head's own diff: from its merge-base with the base branch to the head."""
+
+    files: dict[str, FileDiff]
+    complete: bool  # False when GitHub cut the file list short
 
 
 class GitHubREST:
@@ -302,6 +336,53 @@ class GitHubREST:
             files=frozenset(_paths(files)),
             complete=len(files) < COMPARE_FILE_CAP,
         )
+
+    async def update_branch(self, repo: str, pr: int, sha: str) -> None:
+        """Ask GitHub to merge the base into the PR branch, only if its head is
+        still `sha`. GitHub answers 202 and makes the merge commit afterwards; a
+        conflict, or a head that is no longer `sha`, is a 422."""
+        resp = await self._client.put(f"/repos/{repo}/pulls/{pr}/update-branch", json={"expected_head_sha": sha})
+        resp.raise_for_status()
+
+    async def commit_parents(self, repo: str, sha: str) -> list[str]:
+        resp = await self._client.get(f"/repos/{repo}/git/commits/{sha}")
+        resp.raise_for_status()
+        return [str(p.get("sha", "")) for p in resp.json().get("parents") or []]
+
+    async def branch_head(self, repo: str, ref: str) -> str:
+        """The sha at the tip of branch `ref`."""
+        resp = await self._client.get(f"/repos/{repo}/git/ref/heads/{quote(ref, safe='/')}")
+        resp.raise_for_status()
+        return str(resp.json()["object"]["sha"])
+
+    async def on_branch(self, repo: str, ref: str, sha: str) -> bool:
+        """Whether `sha` is reachable from the tip of branch `ref`: the compare
+        from `sha` to the branch is ahead or identical, never behind or diverged."""
+        resp = await self._client.get(f"/repos/{repo}/compare/{sha}...{quote(ref, safe='/')}")
+        resp.raise_for_status()
+        return resp.json().get("status") in ("ahead", "identical")
+
+    async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff:
+        """The diff from the merge-base of `sha` and the PR's base branch to `sha`."""
+        resp = await self._client.get(f"/repos/{repo}/pulls/{pr}")
+        resp.raise_for_status()
+        ref = str(resp.json()["base"]["ref"])
+        resp = await self._client.get(f"/repos/{repo}/compare/{quote(ref, safe='/')}...{sha}")
+        resp.raise_for_status()
+        files = resp.json().get("files") or []
+        out: dict[str, FileDiff] = {}
+        for f in files:
+            # GitHub sends a binary file with changes 0 and no patch, the same
+            # shape as a pure rename, so `changes` can't tell them apart; the
+            # blob sha can (diff_change).
+            patch = f.get("patch")
+            out[str(f.get("filename", ""))] = FileDiff(
+                status=str(f.get("status", "")),
+                previous=str(f.get("previous_filename") or ""),
+                patch=None if patch is None else str(patch),
+                blob=str(f.get("sha") or ""),
+            )
+        return PrDiff(files=out, complete=len(files) < COMPARE_FILE_CAP)
 
     async def reviews(self, repo: str, pr: int) -> list[Review]:
         out: list[Review] = []
@@ -472,12 +553,68 @@ def approval_blocked(reviews: Sequence[Review], approvers: Sequence[str], sha: s
     for login in approvers:
         if review_at(reviews, login, sha) is None:  # dismissed, so it dropped out
             return f"{login or '?'}'s approval at {sha[:12]} no longer stands"
+    return changes_requested(reviews, sha)
+
+
+def changes_requested(reviews: Sequence[Review], sha: str) -> str | None:
+    """Who stands against `sha`: anyone whose latest verdict there is CHANGES_REQUESTED."""
     against = sorted(
         {r.login for r in reviews if (found := review_at(reviews, r.login, sha)) and found.state == "CHANGES_REQUESTED"}
     )
     if against:
         return f"changes requested at {sha[:12]} by {', '.join(against)}"
     return None
+
+
+def _hunks(patch: str) -> list[str]:
+    """A patch with each hunk header reduced to a bare ``@@``: a base change above a
+    hunk moves it, and that alone isn't a change to the PR's own diff. The header's
+    counts and trailing function context go too; the hunk body still pins both."""
+    return ["@@" if line.startswith("@@") else line for line in patch.split("\n")]
+
+
+def diff_change(before: PrDiff, after: PrDiff) -> str | None:
+    """How the PR's own diff differs between two heads, or None if it doesn't.
+
+    Equal means: the same files, each with the same status and the same old
+    path, and then the same hunk bodies (added, removed and context lines), with
+    hunk headers not compared at all. A file without a patch on either side (a
+    binary, a file too large to show, a pure rename or a mode change) is equal
+    only if its blob sha is the same on both sides; a differing blob is a change.
+    Whatever can't be compared counts as a difference: a file list GitHub cut
+    short, or a file without a patch whose blob sha GitHub didn't send."""
+    if not (before.complete and after.complete):
+        return f"GitHub lists only {COMPARE_FILE_CAP} files of the diff, so it can't be compared"
+    gone = sorted(before.files.keys() - after.files.keys())
+    new = sorted(after.files.keys() - before.files.keys())
+    both = before.files.keys() & after.files.keys()
+    unseen: list[str] = []
+    changed: list[str] = []
+    for path in sorted(both):
+        b, a = before.files[path], after.files[path]
+        if b.patch is None or a.patch is None:
+            if not (b.blob and a.blob):
+                unseen.append(path)
+            elif (b.status, b.previous, b.blob) != (a.status, a.previous, a.blob):
+                changed.append(path)
+        elif (b.status, b.previous) != (a.status, a.previous) or _hunks(b.patch) != _hunks(a.patch):
+            changed.append(path)
+    if not (gone or new or changed or unseen):
+        return None
+    parts = []
+    if new:
+        parts.append("now also changes " + _shown(new))
+    if gone:
+        parts.append("no longer changes " + _shown(gone))
+    if changed:
+        parts.append("changes differently " + _shown(changed))
+    if unseen:
+        parts.append("GitHub sent no patch for " + _shown(unseen))
+    return "; ".join(parts)
+
+
+def _shown(paths: list[str]) -> str:
+    return ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
 
 
 def prior_rounds(reviews: Sequence[Review], login: str, sha: str) -> tuple[int, dict[str, Any] | None]:
@@ -1087,34 +1224,27 @@ class ReviewEngine:
             if run is None or run.state != "merging":
                 return
             repo, pr, sha, since = run.repo, run.pr, run.sha, _aware(run.updated_at)
-            approvers = [
-                self._cfg.review_logins.get(s.seat, "")
-                for s in run.steps
-                if s.state == "passed" and (s.outcome or {}).get("verdict") == "APPROVED"
+            approving = [
+                s for s in run.steps if s.state == "passed" and (s.outcome or {}).get("verdict") == "APPROVED"
             ]
+            approvers = [self._cfg.review_logins.get(s.seat, "") for s in approving]
+            # Where the base update (issue 499) is recorded: the last approving step.
+            update_idx = approving[-1].idx if approving else None
+            record = dict((approving[-1].outcome or {}).get("base_update") or {}) if approving else {}
+            seats = list(run.seats)
         repo_cfg = self._cfg.repos.get(repo)
         if repo_cfg is None or not repo_cfg.merge:
             await self._end_merge(run_id, "unmerged", "merge turned off for the repo before the gate ran")
             return
         waited = (now - since).total_seconds() if since is not None else 0.0
         late = waited > self._cfg.ci_timeout_s
-        if repo_cfg.ci == "github":
-            try:
-                state, names = ci_state(*await self._gh.ci(repo, sha))
-            except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
-                await self._gate_unreadable(run_id, exc, "CI", waited, late)
-                return
-            if state == "failure":
-                await self._end_merge(run_id, "unmerged", f"CI failed at {sha[:12]}: {names}"[:300])
-                return
-            if state == "pending":
-                if late:
-                    await self._end_merge(
-                        run_id, "unmerged", f"CI not green within {self._cfg.ci_timeout_s:.0f}s: {names}"[:300]
-                    )
-                else:
-                    log.info("review.ci_waiting", run_id=run_id, waiting=names)
-                return
+        if record:
+            await self._gate_updated(
+                run_id, repo, pr, sha, record, update_idx, seats, repo_cfg, now, waited, late
+            )
+            return
+        if not await self._ci_green(run_id, repo, sha, waited, late, None):
+            return
         # The approval was read when the run entered the gate, up to ci_timeout_s
         # ago. Read it again: a dismissal or a CHANGES_REQUESTED since then stops it.
         try:
@@ -1131,15 +1261,268 @@ class ReviewEngine:
         # (agents issue 167). The base can still move between this read and the
         # merge call: GitHub's merge takes no base sha, so that window stays open.
         try:
-            moved = base_overlap(await self._gh.base_changes(repo, pr, sha), *await self._gh.pr_files(repo, pr))
+            changes = await self._gh.base_changes(repo, pr, sha)
+            moved = base_overlap(changes, *await self._gh.pr_files(repo, pr))
         except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
             await self._gate_unreadable(run_id, exc, "the base's changes", waited, late)
             return
         if moved is not None:
-            await self._end_merge(run_id, "unmerged", moved[:300])
+            if repo_cfg.update_branch and update_idx is not None:
+                await self._update_branch(
+                    run_id, repo, pr, sha, changes.ref, moved, update_idx, now, waited, late
+                )
+            else:
+                await self._end_merge(run_id, "unmerged", moved[:300])
             return
-        # Claim the run before merging: a cancel that landed during the reads
-        # has moved it off `merging`, and wins. (updated_at stays: it times the wait.)
+        await self._merge_pinned(run_id, repo, pr, sha, repo_cfg.merge_method, waited, late)
+
+    async def _ci_green(
+        self, run_id: str, repo: str, sha: str, waited: float, late: bool, say: int | None
+    ) -> bool:
+        """Whether CI is green at `sha` for the gate to go on. A red run, or one not
+        done within ci_timeout_s, ends the run; pending or unreadable waits. `say`:
+        the PR to comment on when it ends the run, if any."""
+        repo_cfg = self._cfg.repos.get(repo)
+        if repo_cfg is None or repo_cfg.ci != "github":
+            return True
+        try:
+            state, names = ci_state(*await self._gh.ci(repo, sha))
+        except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+            await self._gate_unreadable(run_id, exc, "CI", waited, late, say)
+            return False
+        if state == "failure":
+            await self._end_merge(run_id, "unmerged", f"CI failed at {sha[:12]}: {names}"[:300], say)
+            return False
+        if state == "pending":
+            if late:
+                await self._end_merge(
+                    run_id, "unmerged", f"CI not green within {self._cfg.ci_timeout_s:.0f}s: {names}"[:300], say
+                )
+            else:
+                log.info("review.ci_waiting", run_id=run_id, waiting=names)
+            return False
+        return True
+
+    # -- the base update (issue 499)
+
+    async def _update_branch(
+        self, run_id: str, repo: str, pr: int, sha: str, ref: str, moved: str, idx: int, now: datetime,
+        waited: float, late: bool,
+    ) -> None:
+        """The gate refused `sha` because the base `ref` moved under it: ask GitHub
+        to merge the base into the PR branch, pinned to `sha`, and record that the
+        run did, with the base tip it updated against. The gate then follows the
+        new head (_gate_updated)."""
+        try:
+            base = await self._gh.branch_head(repo, ref)
+        except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+            await self._gate_unreadable(run_id, exc, "the base's head", waited, late, pr)
+            return
+        if not await self._claim(run_id):
+            return
+        try:
+            await self._gh.update_branch(repo, pr, sha)
+        except Exception as exc:  # noqa: BLE001 -- sorted below
+            status = _hard_status(exc)
+            if status is None and not late:
+                log.warning("review.update_branch_failed", run_id=run_id, error=repr(exc))
+                return
+            if status is None:
+                # An outage, not a refusal: the update may even have landed with
+                # its reply lost. The run ends; it never merges what it didn't follow.
+                why = (
+                    f"{moved}; the call to update the branch failed for {waited:.0f}s ({exc!r}), so cabal "
+                    "can't tell whether GitHub updated it, and stopped"
+                )
+            else:
+                why = (
+                    f"{moved}; GitHub refused to update the branch (HTTP {status} {_message(exc)}".rstrip()
+                    + "): a conflict with the base, or a head that moved. cabal doesn't resolve conflicts"
+                )
+            await self._end_merge(run_id, "unmerged", why[:500], pr)
+            return
+        record = {"from": sha, "ref": ref, "base": base, "requested_at": now.isoformat(), "refused": moved[:300]}
+        if not await self._write_update(run_id, idx, record, restart_clock=now):
+            return
+        log.info("review.branch_updated", run_id=run_id, repo=repo, pr=pr, sha=sha)
+
+    async def _gate_updated(
+        self, run_id: str, repo: str, pr: int, sha: str, record: dict[str, Any], idx: int | None,
+        seats: list[str], repo_cfg: ReviewRepoConfig, now: datetime, waited: float, late: bool,
+    ) -> None:
+        """The gate after a base update: find the head GitHub made, decide whether
+        the approval at `sha` covers it, wait for CI there, then merge it pinned to
+        it. Every wait is bounded by ci_timeout_s from the update request."""
+        assert idx is not None
+        try:
+            head = await self._gh.head_sha(repo, pr)
+        except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+            await self._gate_unreadable(run_id, exc, "the PR's head", waited, late, pr)
+            return
+        new = record.get("to")
+        if new is None:
+            if head == sha:  # GitHub makes the merge commit after its 202
+                if late:
+                    await self._end_merge(
+                        run_id, "unmerged",
+                        f"asked GitHub to update the branch, and the head was still {sha[:12]} after "
+                        f"{self._cfg.ci_timeout_s:.0f}s",
+                        pr,
+                    )
+                else:
+                    log.info("review.update_waiting", run_id=run_id)
+                return
+            try:
+                parents = await self._gh.commit_parents(repo, head)
+            except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+                await self._gate_unreadable(run_id, exc, "the new head's parents", waited, late, pr)
+                return
+            # The update is a merge commit whose first parent is the approved head.
+            if len(parents) != 2 or parents[0] != sha:
+                await self._end_merge(
+                    run_id, "unmerged",
+                    f"the head moved to {head[:12]} after the base update, and it isn't the update's merge "
+                    f"of the base into {sha[:12]}",
+                    pr,
+                )
+                return
+            # And its second parent is the base: the tip the update was asked
+            # against, or a later one, reachable from the base branch. A merge
+            # someone made by hand of anything else is refused.
+            if parents[1] != record.get("base"):
+                ref = str(record.get("ref") or "")
+                try:
+                    on_base = bool(ref) and await self._gh.on_branch(repo, ref, parents[1])
+                except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+                    await self._gate_unreadable(run_id, exc, "the new head's second parent", waited, late, pr)
+                    return
+                if not on_base:
+                    await self._end_merge(
+                        run_id, "unmerged",
+                        f"the head moved to {head[:12]} after the base update, a merge into {sha[:12]} of "
+                        f"{parents[1][:12]}, which isn't on {ref or 'the base branch'}",
+                        pr,
+                    )
+                    return
+            new = head
+            record["to"] = new
+            if not await self._write_update(run_id, idx, record):
+                return
+        elif head != new:
+            await self._end_merge(
+                run_id, "unmerged", f"the head moved from {new[:12]} to {head[:12]} after the base update", pr
+            )
+            return
+        # Does the approval at `sha` cover `new`? Once per update: it can't change.
+        if record.get("diff") is None:
+            try:
+                why = diff_change(await self._gh.pr_diff(repo, pr, sha), await self._gh.pr_diff(repo, pr, new))
+            except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+                await self._gate_unreadable(run_id, exc, "the PR's diff", waited, late, pr)
+                return
+            if why is not None:
+                await self._requeue(run_id, repo, pr, sha, new, seats, why)
+                return
+            record["diff"] = "same"
+            if not await self._write_update(run_id, idx, record):
+                return
+        if not await self._ci_green(run_id, repo, new, waited, late, pr):
+            return
+        # The approval is cabal's record of a review at `sha`. A branch rule that
+        # dismisses stale approvals dismisses it on the update, so a dismissal
+        # doesn't stop the merge here; a change request at either head does.
+        try:
+            reviews = await self._gh.reviews(repo, pr)
+        except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+            await self._gate_unreadable(run_id, exc, "reviews", waited, late, pr)
+            return
+        blocked = changes_requested(reviews, sha) or changes_requested(reviews, new)
+        if blocked is not None:
+            await self._end_merge(run_id, "unmerged", blocked[:300], pr)
+            return
+        # One update per approval: a base that moved again since stops the run.
+        try:
+            moved = base_overlap(await self._gh.base_changes(repo, pr, new), *await self._gh.pr_files(repo, pr))
+        except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+            await self._gate_unreadable(run_id, exc, "the base's changes", waited, late, pr)
+            return
+        if moved is not None:
+            await self._end_merge(
+                run_id, "unmerged",
+                f"{moved} (the base moved again after cabal updated the branch once, to {new[:12]}; "
+                "it updates a branch at most once per approval)"[:500],
+                pr,
+            )
+            return
+        await self._merge_pinned(
+            run_id, repo, pr, new, repo_cfg.merge_method, waited, late,
+            note=f" after a base update to {new[:12]}, approval at {sha[:12]}",
+        )
+
+    async def _requeue(
+        self, run_id: str, repo: str, pr: int, sha: str, new: str, seats: list[str], why: str
+    ) -> None:
+        """The base update changed the PR's own diff: the approval at `sha` doesn't
+        cover `new`. Queue an ordinary review of `new` and end this run. The run is
+        claimed in the same transaction as the insert, so a cancel that landed
+        during the diff reads wins and nothing is queued."""
+        try:
+            async with open_session(self._state.sessionmaker) as session:
+                claimed = await session.execute(
+                    update(ReviewRun)
+                    .where(ReviewRun.id == run_id, ReviewRun.state == "merging")
+                    .values(version=ReviewRun.version + 1)
+                )
+                if claimed.rowcount != 1:  # type: ignore[attr-defined]
+                    log.info("review.requeue_dropped", run_id=run_id)
+                    return
+                queued, _ = await create_run(
+                    session, repo=repo, pr=pr, sha=new, seats=seats,
+                    requested_by=f"base-update:{run_id}", trigger="base_update",
+                )
+                queued_id = queued.id
+        except InvalidRun as exc:
+            await self._end_merge(
+                run_id, "unmerged",
+                f"the base update to {new[:12]} changed the PR's diff ({why}), and a review of it couldn't "
+                f"be queued: {exc}"[:500],
+                pr,
+            )
+            return
+        await self._end_merge(
+            run_id, "unmerged",
+            f"the base update to {new[:12]} changed the PR's diff ({why}); queued review run {queued_id} "
+            f"of {new[:12]}"[:500],
+            pr,
+        )
+
+    async def _write_update(
+        self, run_id: str, idx: int, record: dict[str, Any], *, restart_clock: datetime | None = None
+    ) -> bool:
+        """Save the base-update record on the approving step, if the run is still
+        merging. `restart_clock` restarts the gate's wait there, so the new head
+        gets a full ci_timeout_s."""
+        values: dict[str, Any] = {"version": ReviewRun.version + 1}
+        if restart_clock is not None:
+            values["updated_at"] = restart_clock
+        async with open_session(self._state.sessionmaker) as session:
+            done = await session.execute(
+                update(ReviewRun).where(ReviewRun.id == run_id, ReviewRun.state == "merging").values(**values)
+            )
+            if done.rowcount != 1:  # type: ignore[attr-defined]
+                log.info("review.update_dropped", run_id=run_id)
+                return False
+            step = (
+                await session.execute(
+                    select(ReviewStep).where(ReviewStep.run_id == run_id, ReviewStep.idx == idx)
+                )
+            ).scalar_one()
+            step.outcome = {**(step.outcome or {}), "base_update": dict(record)}
+        return True
+
+    async def _claim(self, run_id: str) -> bool:
+        """Claim the run before a write to GitHub: a cancel that landed during the
+        reads has moved it off `merging`, and wins. (updated_at stays: it times the wait.)"""
         async with open_session(self._state.sessionmaker) as session:
             claimed = await session.execute(
                 update(ReviewRun)
@@ -1148,9 +1531,21 @@ class ReviewEngine:
             )
         if claimed.rowcount != 1:  # type: ignore[attr-defined]
             log.info("review.merge_dropped", run_id=run_id)
+            return False
+        return True
+
+    async def _merge_pinned(
+        self, run_id: str, repo: str, pr: int, sha: str, method: str, waited: float, late: bool, note: str = ""
+    ) -> None:
+        """Merge the PR pinned to `sha`, and end the run with the result. `note`
+        is said after "merged as <sha>"."""
+        # A comment goes on the PR only on the base-update path, where the run
+        # did something to the branch that its author should hear about.
+        said = pr if note else None
+        if not await self._claim(run_id):
             return
         try:
-            merged = await self._gh.merge(repo, pr, sha, repo_cfg.merge_method)
+            merged = await self._gh.merge(repo, pr, sha, method)
         except Exception as exc:  # noqa: BLE001 -- sorted below
             status = _hard_status(exc)
             if status is not None or late:
@@ -1160,24 +1555,30 @@ class ReviewEngine:
                 done = await self._merged_already(repo, pr, sha)
                 if done is not None:
                     seen = f"HTTP {status}" if status is not None else repr(exc)
-                    await self._end_merge(run_id, "merged", f"merged as {done[:12]} (found after {seen})"[:300])
+                    await self._end_merge(
+                        run_id, "merged", f"merged as {done[:12]}{note} (found after {seen})"[:300], said
+                    )
                 elif status is not None:
                     await self._end_merge(
-                        run_id, "unmerged", f"GitHub refused the merge: HTTP {status} {_message(exc)}"[:300]
+                        run_id, "unmerged", f"GitHub refused the merge: HTTP {status} {_message(exc)}"[:300], said
                     )
                 else:
-                    await self._end_merge(run_id, "unmerged", f"merge failed for {waited:.0f}s: {exc!r}"[:300])
+                    await self._end_merge(
+                        run_id, "unmerged", f"merge failed for {waited:.0f}s: {exc!r}"[:300], said
+                    )
             else:
                 log.warning("review.merge_failed", run_id=run_id, error=repr(exc))
             return
-        await self._end_merge(run_id, "merged", f"merged as {merged[:12]}")
+        await self._end_merge(run_id, "merged", f"merged as {merged[:12]}{note}"[:300], said)
 
-    async def _gate_unreadable(self, run_id: str, exc: Exception, what: str, waited: float, late: bool) -> None:
+    async def _gate_unreadable(
+        self, run_id: str, exc: Exception, what: str, waited: float, late: bool, say: int | None = None
+    ) -> None:
         status = _hard_status(exc)
         if status is not None:
-            await self._end_merge(run_id, "unmerged", f"{what} unreadable: HTTP {status}")
+            await self._end_merge(run_id, "unmerged", f"{what} unreadable: HTTP {status}", say)
         elif late:
-            await self._end_merge(run_id, "unmerged", f"{what} unreadable for {waited:.0f}s: {exc!r}"[:300])
+            await self._end_merge(run_id, "unmerged", f"{what} unreadable for {waited:.0f}s: {exc!r}"[:300], say)
         else:
             log.warning("review.gate_unreadable", run_id=run_id, what=what, error=repr(exc))
 
@@ -1188,9 +1589,11 @@ class ReviewEngine:
             log.warning("review.merged_check_failed", repo=repo, pr=pr, error=repr(exc))
             return None
 
-    async def _end_merge(self, run_id: str, state: str, reason: str) -> None:
+    async def _end_merge(self, run_id: str, state: str, reason: str, say: int | None = None) -> None:
         """End a `merging` run. `merged` is recorded even over a cancel that came
-        in during the merge call: the PR is merged, and the run must say so."""
+        in during the merge call: the PR is merged, and the run must say so.
+        With `say`, the reason is also left as a comment on that PR (the base
+        update's path, issue 499)."""
         allowed = ("merging", "canceled") if state == "merged" else ("merging",)
         async with open_session(self._state.sessionmaker) as session:
             done = await session.execute(
@@ -1198,9 +1601,16 @@ class ReviewEngine:
                 .where(ReviewRun.id == run_id, ReviewRun.state.in_(allowed))
                 .values(state=state, reason=reason, version=ReviewRun.version + 1, updated_at=datetime.now(UTC))
             )
+            repo = (await session.execute(select(ReviewRun.repo).where(ReviewRun.id == run_id))).scalar_one_or_none()
         if done.rowcount != 1:  # type: ignore[attr-defined]
             return  # canceled meanwhile, before anything was merged
         log.info("review.merge_gate", run_id=run_id, state=state, reason=reason)
+        if say is not None and repo is not None:
+            verb = "merged this PR" if state == "merged" else "didn't merge this PR"
+            try:
+                await self._gh.comment(repo, say, f"cabal {verb} (review run {run_id}): {reason}.")
+            except Exception as exc:  # noqa: BLE001 -- the run and the log line still have it
+                log.warning("review.gate_comment_failed", run_id=run_id, error=repr(exc))
         await self._notify(run_id)
 
     async def _cleanup(self, workspace: str | None) -> None:

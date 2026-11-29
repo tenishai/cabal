@@ -33,7 +33,8 @@ RUN_STATES = frozenset(
 )
 # A run in one of these can still be canceled; the rest have ended.
 OPEN_STATES = frozenset({"queued", "running", "merging"})
-TRIGGERS = frozenset({"cli", "label"})
+# base_update: the merge gate queued it after a base update changed the PR's diff (issue 499).
+TRIGGERS = frozenset({"cli", "label", "base_update"})
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
