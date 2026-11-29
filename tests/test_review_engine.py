@@ -515,3 +515,165 @@ async def test_a_step_that_ends_after_an_outage_keeps_no_error_timestamp(app: Fa
     body = await _run(app, run_id)
     assert body["state"] == "approved" and body["steps"][0]["state"] == "passed"
     assert "github_error_since" not in body["steps"][0]["outcome"]
+
+
+# ---- issue 500: a timed-out github_review seat reads the review she posted ---------
+
+
+def _late_engine(
+    app: FastAPI, gh: FakeGitHub, kind: str = "github_review"
+) -> tuple[ReviewEngine, list[list[str]]]:
+    return _engine(
+        app, gh, prepare_command=_prepare("review it"), step_timeout_s=1,
+        seat_kinds={"echo": kind}, review_logins={"echo": "prudence-tenishai"},
+    )
+
+
+async def _time_out(app: FastAPI, engine: ReviewEngine, run_id: str) -> str:
+    """Start the seat, pin its task as still working, and tick past the bound."""
+    await engine.tick()
+    task_id = (await _run(app, run_id))["steps"][0]["task_id"]
+    await _time_out_started(app, engine, task_id)
+    return task_id
+
+
+def _aborts(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    aborted: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        app.state.dispatch_router.abort_coordinator, "abort",
+        lambda task_id, reason: aborted.append((task_id, reason)) or 1,
+    )
+    return aborted
+
+
+async def test_a_timed_out_seat_with_an_approval_at_the_sha_passes(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FakeGitHub()
+    engine, calls = _late_engine(app, gh)
+    aborted = _aborts(app, monkeypatch)
+    run_id = await _queue(app)
+    await engine.tick()
+    task_id = (await _run(app, run_id))["steps"][0]["task_id"]
+    gh.review_list = [_r("APPROVED", SHA, 81, "2026-11-29T10:00:00Z")]  # posted, task still winding down
+    await _time_out_started(app, engine, task_id)
+    body = await _run(app, run_id)
+    assert body["state"] == "approved", body
+    step = body["steps"][0]
+    assert step["state"] == "passed" and step["outcome"]["verdict"] == "APPROVED"
+    assert step["outcome"]["review_id"] == 81 and step["outcome"]["read_after"] == "timeout"
+    assert step["outcome"]["attempts"] == 1 and "last_error" not in step["outcome"]
+    assert aborted == [(task_id, "review posted")]  # the still-running task is stopped
+    assert len(calls) == 1  # and no second review is prepared
+
+
+async def _time_out_started(app: FastAPI, engine: ReviewEngine, task_id: str) -> None:
+    """Pin an already-started seat's task as working, and tick past the bound."""
+    from sqlalchemy import update
+
+    await _until_task_ends(app, task_id)
+    async with open_session(app.state.sessionmaker) as session:
+        await session.execute(update(Conversation).where(Conversation.task_id == task_id).values(state="working"))
+    await engine.tick(now=datetime.now(UTC) + timedelta(seconds=5))
+
+
+async def test_a_timed_out_seat_with_changes_requested_ends_as_changes(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FakeGitHub()
+    engine, _ = _late_engine(app, gh)
+    _aborts(app, monkeypatch)
+    run_id = await _queue(app, ["echo", "prudence"])
+    await engine.tick()
+    task_id = (await _run(app, run_id))["steps"][0]["task_id"]
+    gh.review_list = [_r("CHANGES_REQUESTED", SHA, 82, "2026-11-29T10:00:00Z")]
+    await _time_out_started(app, engine, task_id)
+    body = await _run(app, run_id)
+    assert body["state"] == "changes", body
+    assert [s["state"] for s in body["steps"]] == ["passed", "skipped"]
+    assert body["steps"][0]["outcome"]["verdict"] == "CHANGES_REQUESTED"
+
+
+async def test_a_timed_out_seat_with_no_review_retries_as_today(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, _ = _late_engine(app, FakeGitHub())
+    aborted = _aborts(app, monkeypatch)
+    run_id = await _queue(app)
+    task_id = await _time_out(app, engine, run_id)
+    step = (await _run(app, run_id))["steps"][0]
+    assert step["state"] == "pending" and step["outcome"]["attempts"] == 1
+    assert step["outcome"]["last_error"].startswith("no outcome within 1s")
+    assert aborted == [(task_id, "review step timed out")]
+
+
+async def test_a_review_at_another_sha_is_ignored_on_timeout_and_retry(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FakeGitHub(reviews=[_r("APPROVED", OTHER, 83, "2026-11-29T10:00:00Z")])
+    engine, calls = _late_engine(app, gh)
+    _aborts(app, monkeypatch)
+    run_id = await _queue(app)
+    await _time_out(app, engine, run_id)
+    step = (await _run(app, run_id))["steps"][0]
+    assert step["state"] == "pending" and step["outcome"]["last_error"].startswith("no outcome within")
+    await engine.tick()  # the retry: her review is at another sha, so she is dispatched again
+    step = (await _run(app, run_id))["steps"][0]
+    assert step["state"] == "running" and step["outcome"]["attempts"] == 2
+    assert len(calls) == 2
+
+
+async def test_a_retry_takes_a_review_posted_since_the_first_attempt(app: FastAPI) -> None:
+    gh = FakeGitHub()
+    engine, calls = _late_engine(app, gh)
+    run_id = await _queue(app)
+    await engine.tick()
+    await _until_task_ends(app, (await _run(app, run_id))["steps"][0]["task_id"])
+    await engine.tick()  # her task ended with no review visible yet: retried
+    step = (await _run(app, run_id))["steps"][0]
+    assert step["state"] == "pending" and step["outcome"]["attempts"] == 1
+    gh.review_list = [_r("APPROVED", SHA, 84, "2026-11-29T10:00:00Z")]  # it lands late
+    await engine.tick()
+    body = await _run(app, run_id)
+    assert body["state"] == "approved", body
+    step = body["steps"][0]
+    assert step["outcome"]["review_id"] == 84 and step["outcome"]["read_after"] == "retry"
+    assert len(calls) == 1  # no second full review was prepared
+
+
+async def test_a_first_attempt_dispatches_even_with_a_review_at_the_sha(app: FastAPI) -> None:
+    """Only a retry is spared: a run queued for a sha she already reviewed still
+    gets a fresh review."""
+    gh = FakeGitHub(reviews=[_r("APPROVED", SHA, 85, "2026-11-29T10:00:00Z")])
+    engine, calls = _late_engine(app, gh)
+    run_id = await _queue(app)
+    await engine.tick()
+    step = (await _run(app, run_id))["steps"][0]
+    assert step["state"] == "running" and step["task_id"] and len(calls) == 1
+
+
+async def test_an_unreadable_review_list_on_timeout_retries_as_today(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FlakyGitHub(502, on="none")
+    engine, _ = _late_engine(app, gh)
+    _aborts(app, monkeypatch)
+    run_id = await _queue(app)
+    await engine.tick()
+    task_id = (await _run(app, run_id))["steps"][0]["task_id"]
+    gh.review_list = [_r("APPROVED", SHA, 86, "2026-11-29T10:00:00Z")]
+    gh.on = "reviews"  # posted, but GitHub is down when the bound passes
+    await _time_out_started(app, engine, task_id)
+    step = (await _run(app, run_id))["steps"][0]
+    assert step["state"] == "pending" and step["outcome"]["last_error"].startswith("no outcome within")
+    assert "github_error_since" not in step["outcome"]
+
+
+async def test_a_timed_out_prepass_seat_reads_no_review(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    gh = FakeGitHub(reviews=[_r("APPROVED", SHA, 87, "2026-11-29T10:00:00Z")])
+    engine, _ = _late_engine(app, gh, kind="prepass")
+    _aborts(app, monkeypatch)
+    run_id = await _queue(app)
+    await _time_out(app, engine, run_id)
+    step = (await _run(app, run_id))["steps"][0]
+    assert step["state"] == "pending" and step["outcome"]["last_error"].startswith("no outcome within")

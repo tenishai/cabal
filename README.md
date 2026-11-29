@@ -53,10 +53,10 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   checks audience and scope, and every dispatch checks the caller token's
   audience. Some paths check less. `/healthz`, the agent cards,
   `/.well-known/jwks.json` and `/auth/bootstrap` (which takes a one-time code)
-  take no token. A2A v1.0 GetTask, ListTasks, CancelTask and an answer to a
-  task need a token aimed at the persona in the path, or an operator or
-  colleague token aimed at `cabal-core` (a new SendMessage is looser, issue
-  #472), then show only the
+  take no token. A2A v1.0 GetTask, ListTasks, CancelTask, an answer to a
+  task and the four push notification config methods (issue #482) need a token aimed at the persona in the path, or an operator or
+  colleague token aimed at `cabal-core`, the same rule a new SendMessage
+  follows (issue #472), then show only the
   caller's own tasks unless it holds `operator` scope (issue #296). The legacy
   `tasks/get` still checks only that the caller owns the task, not the token's
   audience. A token whose `aud` already matches the dispatch target is passed on as
@@ -80,7 +80,9 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   reviews correctness). Off unless `[review] enabled`. A watch loop queues a
   run for each PR that carries the `ready-for-review` label in a repo listed under
   `[review.repos."owner/name"]`, and a repo that sets `merge = true` has approved runs
-  merged, pinned to the reviewed commit, once CI is green. `identity.toml.example`
+  merged, pinned to the reviewed commit, once CI is green (or, with
+  `update_branch = true`, to the merge of the base into it, when the PR's diff is
+  unchanged; see `docs/review-base-update.md`). `identity.toml.example`
   describes every key; the CHANGELOG lists the checks the gate makes.
 - **Group dispatch and answers** — `[groups]` in identity.toml names agents in order;
   `cbl dispatch --detach group:<name> "<brief>"` starts the task on the first member with
@@ -95,7 +97,14 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   release pass did not measure how often it passes.
 - **A2A v1.0 interface** — `POST /agents/{name}/a2a` (with `A2A-Version: 1.0`)
   serves SendMessage, GetTask, ListTasks and CancelTask, including
-  `returnImmediately` and conversations by `contextId`. Each persona has a signed
+  `returnImmediately` and conversations by `contextId`. It also serves push
+  notifications (issue #482): a SendMessage may carry
+  `configuration.taskPushNotificationConfig`, and
+  `CreateTaskPushNotificationConfig` subscribes to a task that has not settled
+  yet. Get, List and Delete read and remove a task's subscriptions. The url
+  names a cabal agent (`cabal:agent/<name>`) or a command the operator names
+  under `[notify.commands]` in identity.toml (`cabal:command/<name>`). An outside
+  webhook gets `-32003`. Each persona has a signed
   v1.0 card at `/agents/{name}/.well-known/agent-card.json` once `public_url` is
   set. The legacy routes (`/agents/{name}`, its `/stream`, `/a2a/tasks`) still
   serve clients that send no `A2A-Version`; a request that sends one gets `-32009`
@@ -550,10 +559,17 @@ as dead. Reaping those rows is tracked in #70.
 
 liminal refuses these three tools unless the caller's token holds `operator`
 scope alongside `dispatch`. Persona tokens carry only `dispatch` and the
-`cbl login` token carries only `operator`. `cbl token mint-service` answers 400
-to any request for `operator` scope or an `operator` subject (#403), and no
-other cabal route mints a token holding both, so these tools cannot
-currently be reached with cabal-minted tokens (issue #453). In a sovereign liminal the policy grant must hold
+`cbl login` token carries only `operator`, so exchange the login token for a
+gateway token that holds both (issue #453):
+
+    cbl token liminal-operator            # prints the token; or --persona <name>
+
+It is aimed at the gateway audience (`[liminal] jwt_aud`, default `liminal`),
+lives fifteen minutes and can't be renewed: ask for another when it lapses. It
+opens nothing in cabal itself. A sovereign liminal ignores its scope: there the
+policy grant for the caller decides. Only an operator token is exchanged
+(`POST /auth/liminal-operator-token`). `cbl token mint-service` still refuses
+`operator` scope (#403). In a sovereign liminal the policy grant must hold
 `operator` instead, and with `LIMINAL_AUTH_DISABLED=1` these tools are refused
 outright. This needs a liminal release that has `requires_operator`.
 

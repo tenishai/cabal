@@ -6,12 +6,47 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- **Push notifications: a dispatcher can be told when its task settles, without polling `GetTask`** (#482). A v1.0 `SendMessage` may carry `configuration.taskPushNotificationConfig`, and `CreateTaskPushNotificationConfig` subscribes to a task that has not settled yet; Create on a settled task gets UnsupportedOperationError (-32004). Get, List and Delete are implemented, and the agent card says `pushNotifications: true`. Subscriptions are stored in a new `task_subscriptions` table, written in the same transaction as the task's row, so they survive a restart, and a startup sweep delivers what a restart cut off. A task counts as settled when it reaches an end state or `input-required` and every task under it has ended. The target is a cabal agent (`cabal:agent/<name>`), which gets a new task in its context once it has nothing running, or a command the operator names under `[notify.commands]` in `identity.toml` (`cabal:command/<name>`), run with `{task_id}`, `{state}` and `{subscriber}` filled in. An outside webhook is refused (-32003). To find a task's children, `conversations` gains a nullable, indexed `parent_task_id` column, which the v1 route fills for a dispatch sent from inside a running task. Migration `e8a2c5d71f40` adds the table and the column.
+- **The merge gate can update an approved branch that is behind its base** (#499). Before, when the base had changed a file the PR changes, the gate ended an approved run `unmerged`. With `update_branch = true` under `[review.repos."owner/name"]` (off by default; it needs `merge`), it instead asks GitHub once to merge the base into the PR branch, pinned to the approved head. It then checks that the PR's own diff is unchanged at the new head, waits for CI there, and merges that head, pinned to it. If the diff changed, it queues an ordinary review of the new head. A conflict, red CI, a moved head, or a base that moves again ends the run with a comment on the PR. See `docs/review-base-update.md`.
+- **A way to reach liminal's operator-only tools** (#453). `documents.refresh`, `code.refresh` and `patterns.record` need a token holding `operator` and `dispatch` scope aimed at liminal, and no cabal route minted one. `POST /auth/liminal-operator-token` (and `cbl token liminal-operator`) exchanges the operator's own token for a fifteen-minute gateway token of that shape; it can't be renewed, and `mint-service` still refuses operator scope (#403). It is aimed at the configured gateway audience (`[liminal] jwt_aud`).
+
+### Fixed
+
+- **A timed-out `github_review` seat reads the review she already posted** (#500). Her outcome was read only once her task ended, so a seat that posted her review and then ran past `step_timeout_s` was retried and, on a second timeout, failed the run although her approval was on GitHub. Before such a seat times out, and before its retry dispatches, the engine now reads the PR's reviews once: a review by `review_logins[seat]` at the run's sha is her outcome (APPROVED passes, CHANGES_REQUESTED ends the run as `changes`), and the step's outcome records `read_after: timeout` or `retry`. The still-running task is aborted. A review at another sha, or a GitHub error on this read, leaves today's retry and failure path unchanged. A first attempt still dispatches when a review at the sha already exists.
+
+### Security
+
+- **`GET /admin/secrets` pairs scope with audience** (#453). It accepted any token whose audience was `cabal-core` or the gateway's and whose scope held `operator` or `secrets-fetch`, each checked on its own, so a gateway-audience token with operator scope could read every persona's secrets. Operator scope now counts only on a `cabal-core` token; a gateway-audience token needs `secrets-fetch`.
+
 ### Upgrading
 
 - **litellm moves from 1.104.2 to 1.106.12, in the Python pin and in the LiteLLM Proxy image** (issue #481). Reinstall to pick it up. The proxy image in `docker-compose.yml` and `k8s/litellm.yaml` is now `ghcr.io/berriai/litellm:v1.106.12`, pinned by digest. 1.106.12 was published on 2026-11-20 through the release workflow LiteLLM moved to after the 1.107.0 compromise. Its PyPI wheel carries an attestation from `BerriAI/project-releaser`, and its image has a keyless cosign signature from that workflow, which was checked before pinning. It allows filelock 4, so the image gets the fix for GHSA-v4x8-3wr5-3wq8, and the `.grype.yaml` entry that skipped that advisory is removed.
+- **The delegation-edge guard's operator exemption needs the new `cabal_operator` claim** (#164). It used to exempt any caller whose `sub` started with `operator:`. A dispatch token minted by an older cabal, or by a federated peer that has not upgraded, has no such claim, so with `[guardrails] delegation_edges` on, an operator dispatch carried on one is refused until it is re-minted here. Dispatch tokens live five minutes. With edges off (the default) nothing changes.
+- **With delegation edges on, the review engine's dispatches now pass the edge guard** (#164). It dispatches as `cabal:reviews` (`[review]` config), a sub that is neither `operator:` nor `agent:`, so the guard used to refuse it; it now carries the operator claim through `review_dispatch_token`'s operator scope.
 
 ### Changed
 
+- **A re-minted dispatch token says whether an operator asked** (#164). It keeps `scope=["dispatch"]` and gains `cabal_operator: true` when the caller held operator scope (the REST, JSON-RPC and v1.0 doors, scheduled starts, the review engine, and the TUI's in-process client). The router passes it to guardrails as `caller_is_operator`, and the delegation-edge guard exempts on it instead of the `operator:` sub prefix. It is not a scope, so no scope check treats the token as an operator token.
+
+### Security
+
+- **Operator and colleague scope count for dispatch only on a token with aud `cabal-core`** (#472). A colleague-scoped token minted for another service, such as `cbl token mint-service --scope colleague --aud liminal`, could start a task on any persona's path. It now gets a 403 (`check="audience"`) at every door and on a scheduled start, matching the read rule from #296. Tokens from bootstrap, `/auth/renew` and kobo's colleague passes already carry `cabal-core` and are unaffected.
+
+## [0.5.2] — 2026-11-28
+
+### Upgrading
+
+- **No database migrations.**
+- **The published image carries liminal 0.12.0.** An identity that sets `[liminal] url` now starts on `ghcr.io/tenishai/cabal:v0.5.2`; on 0.5.1's image it failed with "the liminal package is not installed". An identity with no `[liminal]` block is unaffected: cabal never imports liminal for it.
+- **liminal 0.12.0 changes its tools' behaviour** for agents reaching them through cabal: `web` and `notify` ignore environment proxy and CA settings, and `files.write` refuses more developer-tool config paths. See liminal's 0.12.0 Upgrading notes.
+- **`k8s/` names `ghcr.io/tenishai/cabal:v0.5.2`.**
+
+### Changed
+
+- **liminal moves to 0.12.0** in the image and `requirements-sources.txt`: `LIMINAL_VERSION=0.12.0`, with `LIMINAL_WHEEL_SHA256` the reproducible build of the v0.12.0 tag (`537dee06...`, the wheel on the index and on the GitHub release). liminal 0.11.0 pinned techne 0.18.2; 0.12.0 pins techne 0.20.0, the version this image carries. See liminal's 0.12.0 Upgrading notes: `web` and `notify` ignore environment proxy and CA settings, and `files.write` refuses more dev-tool config paths.
+- **The release image carries liminal**, so an identity that sets `[liminal] url` starts on the published `ghcr.io/tenishai/cabal` image instead of failing with "the liminal package is not installed". `release.yml` checks out tenishai/liminal at the Dockerfile's `LIMINAL_VERSION` tag and passes it as the `liminal` build context, as it does techne; both the arm64 job and the release job check that the image reports that liminal version. An identity with no `[liminal]` block never imports it. Before this, tools through liminal needed a local build with `--build-context liminal=…` or `WITH_MCP=1` and a private index.
 - **`release.yml` builds and runs the arm64 image on a native arm64 runner, dry runs included** (issue #485). A new `arm64` job on `ubuntu-24.04-arm` builds the image for linux/arm64 without pushing and runs it: it must report `aarch64`, the checkout's version, and a working `cbl --help`. The `release` job needs it, so nothing is published until arm64 is proved, and a dry run from a branch now proves arm64 before a tag. Before this, arm64 was first built on the tag, under QEMU, where a failure could only be fixed by a new version. The multi-arch publish still builds both platforms under QEMU. The runner is free only while the repository is public.
 
 ## [0.5.1] — 2026-11-27

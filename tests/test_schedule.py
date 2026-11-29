@@ -94,7 +94,9 @@ async def test_a_future_time_is_recorded_scheduled_with_no_token(app: FastAPI, c
     assert datetime.fromisoformat(task["metadata"]["cabalNotBefore"]) == when
     row = await _row(app, task["id"])
     assert row.state == "scheduled" and row.caller_agent == "agent:alice"
-    assert set(row.schedule_json) <= {"sub", "cabal_persona", "cabal_scope", "aud", "iat", "exp"}
+    assert set(row.schedule_json) <= {
+        "sub", "cabal_persona", "cabal_scope", "cabal_operator", "aud", "iat", "exp"
+    }
     assert token not in str(row.schedule_json) and token not in str(row.result_json)
     assert app.state.dispatch_router.running.list() == []  # nothing runs yet
     got = (
@@ -456,3 +458,27 @@ async def test_a_target_aimed_token_past_its_exp_is_refused_at_the_start(
     row = await _row(app, task_id)
     assert row.state == "failed"
     assert "expired before the task started" in row.result_json["status"]["message"]["parts"][0]["text"]
+
+
+
+@pytest.mark.asyncio
+async def test_an_operator_marker_survives_scheduling_on_a_token_aimed_at_the_target(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    """cabal#164, Prudence round 1: the stored claims dropped `cabal_operator`, so a
+    scheduled start re-minted a token aimed at the target without it, and with
+    delegation edges on the operator's scheduled dispatch was refused at start."""
+    from cabal.core.auth.jwt import verify
+    from cabal.core.routes._dispatch_auth import scheduled_dispatch_token
+
+    token = await _token(app, sub="operator:richard", aud="echo", operator=True)
+    when = datetime.now(UTC) + SOON
+    body = (await _send(client, token, when=when.isoformat())).json()
+    assert "result" in body, body
+    row = await _row(app, body["result"]["task"]["id"])
+    assert row.schedule_json.get("cabal_operator") is True
+
+    minted = await scheduled_dispatch_token(app.state, "echo", row.schedule_json)
+    assert isinstance(minted, str), minted
+    claims = verify(minted, key_set=app.state.jwks_provider(), expected_audience="echo")
+    assert claims.get("cabal_operator") is True and claims["cabal_scope"] == ["dispatch"]

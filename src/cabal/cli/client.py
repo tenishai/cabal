@@ -157,6 +157,19 @@ def renew_token(*, token: str, timeout: httpx.Timeout | None = None) -> dict[str
     return resp.json()
 
 
+def liminal_operator_token(*, token: str, persona: str = "operator") -> dict[str, Any]:
+    """A fifteen-minute gateway token for liminal's operator-only tools
+    (`POST /auth/liminal-operator-token`, cabal#453)."""
+    with make_client() as c:
+        resp = c.post(
+            "/auth/liminal-operator-token",
+            json={"persona": persona},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    resp.raise_for_status()
+    return resp.json()
+
+
 def list_agents(*, token: str) -> dict[str, Any]:
     with make_client() as c:
         resp = c.get("/admin/agents", headers={"Authorization": f"Bearer {token}"})

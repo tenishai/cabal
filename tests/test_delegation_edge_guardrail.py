@@ -52,7 +52,10 @@ def _task(target_agent: str | None = "archivist") -> Task:
 
 
 def _ctx(
-    caller_persona: str | None, caller_agent: str | None = "operator:richard"
+    caller_persona: str | None,
+    caller_agent: str | None = "operator:richard",
+    *,
+    is_operator: bool = False,
 ) -> GuardrailContext:
     return GuardrailContext(
         persona_name=caller_persona or (caller_agent or ""),
@@ -60,6 +63,7 @@ def _ctx(
         phase="router",
         caller_persona=caller_persona,
         caller_agent=caller_agent,
+        caller_is_operator=is_operator,
     )
 
 
@@ -93,11 +97,22 @@ async def test_a_room_with_no_declared_edges_permits_no_delegation() -> None:
 @pytest.mark.asyncio
 async def test_the_operator_is_not_subject_to_edges() -> None:
     """Edges govern agent-to-agent delegation; a human at the CLI is not
-    delegating. The exemption is granted on a POSITIVE signal -- an
-    `operator:` sub -- never on the absence of a persona claim."""
+    delegating. The exemption is granted on a POSITIVE signal -- the dispatch
+    token's `cabal_operator` claim (cabal#164) -- never on the absence of a
+    persona claim."""
+    g = DelegationEdgeGuardrail(edges={})
+    v = await g.check(_task("archivist"), _ctx(None, "operator:richard", is_operator=True))
+    assert v.type is VerdictType.PASS
+
+
+@pytest.mark.asyncio
+async def test_an_operator_sub_prefix_alone_is_no_longer_an_exemption() -> None:
+    """cabal#164: the `operator:` prefix is a string, not the claim that denotes
+    authority. Without the `cabal_operator` claim it is refused like any
+    unidentified caller."""
     g = DelegationEdgeGuardrail(edges={})
     v = await g.check(_task("archivist"), _ctx(None, "operator:richard"))
-    assert v.type is VerdictType.PASS
+    assert v.type is VerdictType.TERMINATE
 
 
 @pytest.mark.asyncio

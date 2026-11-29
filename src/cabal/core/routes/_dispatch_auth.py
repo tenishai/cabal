@@ -78,7 +78,24 @@ def verify_caller(request: Request, raw_token: str) -> dict[str, Any] | Dispatch
     return claims
 
 
-#: Scopes whose `cabal-core` token may read tasks on any persona's path (#296).
+#: The audience of operator and colleague tokens: bootstrap and /auth/renew
+#: mint operator tokens for it, and the room (kobo) mints colleague passes for it.
+_CORE_AUDIENCE = "cabal-core"
+
+def is_operator_token(claims: dict[str, Any]) -> bool:
+    """True for an operator token: `operator` scope ON a cabal-core token.
+
+    The pair, never the scope alone (cabal#453 review). An aud=liminal token with
+    operator scope exists now (/auth/liminal-operator-token, for liminal's
+    operator-only tools) and must open nothing here; every check that reads
+    "operator" out of cabal_scope on its own let it act as the operator."""
+    return claims.get("aud") == _CORE_AUDIENCE and "operator" in (
+        claims.get("cabal_scope") or []
+    )
+
+
+#: Scopes whose `cabal-core` token may read tasks on any persona's path (#296),
+#: and may be re-minted into a dispatch token for any target (#472).
 _CORE_READ_SCOPES = frozenset({"operator", "colleague"})
 
 
@@ -88,16 +105,16 @@ async def task_reader(request: Request, raw_token: str, target: str) -> dict[str
 
     A token aimed at the target's dispatch audience (an outside agent's
     per-persona token, `docs/outside-agents.md`), or an operator or colleague
-    token aimed at `cabal-core`. This is stricter than a new SendMessage, whose
-    `_mint_for` takes operator or colleague scope with any `aud`. A per-persona token therefore reaches one persona for every
-    method. Which tasks the caller then sees is still decided by `sub` (the
+    token aimed at `cabal-core`, the same rule a new SendMessage follows in
+    `_mint_for` (#472). A per-persona token therefore reaches one persona for
+    every method. Which tasks the caller then sees is still decided by `sub` (the
     route's `_visible` and `_owner_filter`). Colleague tokens need no
     dispatch pair to read, as before."""
     claims = verify_caller(request, raw_token)
     if isinstance(claims, DispatchRefusal):
         return claims
     aud = claims.get("aud")
-    if aud == "cabal-core" and _CORE_READ_SCOPES & set(claims.get("cabal_scope") or []):
+    if aud == _CORE_AUDIENCE and _CORE_READ_SCOPES & set(claims.get("cabal_scope") or []):
         return claims
     async with open_session(request.app.state.sessionmaker) as session:
         audience = await dispatch_audience(session, target)
@@ -135,7 +152,8 @@ async def dispatch_token(request: Request, raw_token: str, target: str) -> str |
     """A token that may dispatch to `target`, or why there is none.
 
     A token already aimed at the target's audience is used as it is.
-    Otherwise the caller needs operator or colleague scope, a `sub`, and
+    Otherwise the caller needs operator or colleague scope on a token aimed at
+    `cabal-core` (#472), a `sub`, and
     (unless operator) an allowed caller-to-target pair, and gets a fresh
     dispatch token minted for that audience.
 
@@ -265,15 +283,28 @@ async def _mint_for(
                 aud=audience,
                 persona=claims.get("cabal_persona"),
                 scope=["dispatch"],
+                # A scheduled start re-mints a stored token aimed at the target;
+                # keep the operator marker it was minted with (cabal#164).
+                operator=claims.get("cabal_operator") is True,
             )
 
         scope = claims.get("cabal_scope") or []
-        if not ({"operator", "colleague"} & set(scope)):
+        if not (_CORE_READ_SCOPES & set(scope)):
             return DispatchRefusal(
                 "forbidden",
                 f"token aud={claims.get('aud')!r} cannot dispatch to {target!r} "
                 "(requires operator or colleague scope)",
                 check="scope",
+            )
+        # Scope is honoured only on a token minted for cabal itself (#472).
+        # mint-service will mint a colleague-scoped token for any audience
+        # (say liminal); that token is for liminal, not a pass to every persona.
+        if claims.get("aud") != _CORE_AUDIENCE:
+            return DispatchRefusal(
+                "forbidden",
+                f"token aud={claims.get('aud')!r} cannot dispatch to {target!r} "
+                f"(operator or colleague scope counts only with aud {_CORE_AUDIENCE!r})",
+                check="audience",
             )
 
         sub = claims.get("sub") or ""
@@ -308,4 +339,7 @@ async def _mint_for(
         aud=audience,
         persona=claims.get("cabal_persona"),
         scope=["dispatch"],
+        # The scope is not carried (the token is for one target), but the fact
+        # that an operator asked is, so the router can tell (cabal#164).
+        operator="operator" in scope,
     )

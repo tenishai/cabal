@@ -32,6 +32,7 @@ KNOWN_TOP_LEVEL = {
     "cabal",
     "groups",
     "meter",
+    "notify",
     "review",
     "personas",
     "litellm",
@@ -608,6 +609,12 @@ class ReviewRepoConfig(_Open):
     # "none": no CI wait (for a repo without any).
     ci: Literal["github", "none"] = "github"
     merge_method: Literal["squash", "merge", "rebase"] = "squash"
+    # The merge gate's base update (issue 499). On: when the gate refuses an approved
+    # run because the base changed the PR's files, it asks GitHub to merge the base
+    # into the PR branch once, waits for CI on the new head, and merges it if the
+    # PR's own diff is unchanged (else it queues a review of the new head). Off (the
+    # default): the run ends unmerged. Needs `merge`.
+    update_branch: bool = False
     # Review PRs whose head branch is in another repo (issue 431). Off: such a PR's
     # label is removed with a comment saying why. The code under review can read the
     # reviewer's token, and its author can push to the branch, so it's opt-in and
@@ -618,6 +625,8 @@ class ReviewRepoConfig(_Open):
     def _no_fork_merges(self) -> ReviewRepoConfig:
         if self.allow_forks and self.merge:
             raise ValueError("allow_forks and merge can't both be on: a fork PR is never merged by cabal")
+        if self.update_branch and not self.merge:
+            raise ValueError("update_branch needs merge: the base update is a step of the merge gate")
         return self
 
 
@@ -715,6 +724,28 @@ class MeterConfig(_Open):
         return self
 
 
+class NotifyConfig(_Open):
+    """Local commands a push notification may name (cabal issue 482): `[notify]`.
+
+    `commands` maps a name to an argv. A dispatch picks one by name, as
+    `taskPushNotificationConfig.url = "cabal:command/<name>"`, and can never
+    pass an argv of its own. Each element may use `{task_id}`, `{state}` and
+    `{subscriber}`; cabal runs the command when the task settles, the way the
+    review engine runs `notify_command`, and counts the notice delivered only
+    when it exits 0. One that doesn't is run again after the next restart.
+    """
+
+    commands: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("commands")
+    @classmethod
+    def _non_empty_argv(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        for name, argv in value.items():
+            if not argv or not all(isinstance(a, str) for a in argv):
+                raise ValueError(f"[notify.commands] {name!r} must be a non-empty list of strings")
+        return value
+
+
 class IdentityConfig(_Open):
     cabal: CabalConfig = Field(default_factory=CabalConfig)
     personas: dict[str, PersonaConfig] = Field(default_factory=dict)
@@ -730,6 +761,7 @@ class IdentityConfig(_Open):
     # the first member with nothing running.
     groups: dict[str, list[str]] = Field(default_factory=dict)
     meter: MeterConfig = Field(default_factory=MeterConfig)
+    notify: NotifyConfig = Field(default_factory=NotifyConfig)
 
 
 def load_identity(path: str | Path) -> IdentityConfig:

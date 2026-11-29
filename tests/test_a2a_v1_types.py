@@ -313,7 +313,8 @@ def test_push_notification_config_is_kept_not_dropped() -> None:
     cfg = SendMessageConfigurationV1.model_validate(
         {"taskPushNotificationConfig": {"url": "https://x"}, "historyLength": 1}
     )
-    assert cfg.task_push_notification_config == {"url": "https://x"}
+    assert cfg.task_push_notification_config is not None
+    assert cfg.task_push_notification_config.url == "https://x"
     assert cfg.to_wire()["taskPushNotificationConfig"] == {"url": "https://x"}
 
 
