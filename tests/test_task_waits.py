@@ -7,6 +7,10 @@ lifespan's, woken by `poke` when a wait fires. A wait is booked by calling
 `waits.book` as the 705 reply path does, then `Bookkeeper.on_dispatch_success`
 with the stored reply, as the router does next.
 
+The tests under "through the router" drive the whole path instead: a SendMessage
+to echo, whose 705 reply `DispatchRouter.dispatch` passes to
+`broker/waiting.handle_waiting`, which books the wait.
+
 The waiting agent is `echo`. The tasks it waits on are rows it dispatched
 (`caller_agent` `agent:echo`); each is ended through
 `Bookkeeper.on_dispatch_success`, the end-state write a real task's run makes.
@@ -26,6 +30,7 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from httpx import AsyncClient
 from sqlalchemy import func, select, update
 
 from cabal.core import subscriptions, waits
@@ -530,3 +535,113 @@ async def test_push_subscription_to_an_unknown_agent_is_refused(app: FastAPI) ->
     command = await subscriptions.requested_checked(cfg("cabal:command/wake"), commands=commands, sessionmaker=sm)
     assert (agent.kind, agent.target) == ("agent", "echo")
     assert (command.kind, command.target) == ("command", "wake")
+
+
+# ---- through the router -------------------------------------------------------------
+
+
+class _WaitsOnce:
+    """Stands in for echo: its first reply is 705 with `waiting`, every later one completes."""
+
+    name = "echo"
+
+    def __init__(self, waiting: dict[str, Any]) -> None:
+        self.waiting = waiting
+        self.seen: list[Task] = []
+
+    async def handle_task(self, task: Task) -> Task:
+        self.seen.append(task)
+        assert task.status.message is not None
+        metadata = dict(task.metadata)
+        state = "completed"
+        if len(self.seen) == 1:
+            metadata |= {"cabal_reason_code": CODE_WAITING, "cabal_waiting": self.waiting}
+            state = "input-required"
+        return Task(
+            id=task.id,
+            contextId=task.context_id,
+            status=TaskStatus(state=state, message=Message(role="agent", parts=[TextPart(text="ok")])),  # type: ignore[arg-type]
+            history=[*task.history, task.status.message],
+            metadata=metadata,
+        )
+
+
+async def _send_as_alice(app: FastAPI, client: AsyncClient) -> str:
+    """A detached SendMessage to echo from alice; the task's id."""
+    async with open_session(app.state.sessionmaker) as session:
+        stored = await load_active_signing_key(session, master_key=app.state.master_key)
+    assert stored is not None
+    token = mint(signing_key=stored, sub="agent:alice", aud="cabal-core", scope=["colleague"], ttl_seconds=86400)
+    params = {
+        "message": {"messageId": "m-1", "role": "ROLE_USER", "parts": [{"text": "port it"}]},
+        "configuration": {"returnImmediately": True},
+    }
+    body = (
+        await client.post(
+            "/agents/echo/a2a",
+            json={"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": params},
+            headers={"A2A-Version": "1.0", "Authorization": f"Bearer {token}"},
+        )
+    ).json()
+    assert "result" in body, body
+    return str(body["result"]["task"]["id"])
+
+
+@pytest.mark.asyncio
+async def test_on_tasks_reply_books_a_wait_and_wakes_on_the_outcome(app: FastAPI, client: AsyncClient) -> None:
+    a = await _task_row(app)
+    until = datetime.now(UTC) + UNTIL
+    echo = _WaitsOnce({"condition": "the build", "until": until.isoformat(), "on_tasks": {"ids": [a], "event": "completed"}})
+    app.state.dispatch_router.register_local(echo)
+
+    waiting_id = await _send_as_alice(app, client)
+    row = await _until_ended(app, waiting_id)
+    assert row.state == "completed"
+    follow_id = row.result_json["metadata"]["cabal_continued_by"]
+    [wait] = await _waits(app)
+    assert wait.state == "pending" and wait.task_ids == [a]
+    follow = await _row(app, follow_id)
+    assert follow.state == "scheduled" and not _due_now(follow)  # at the ceiling until the outcome
+
+    await _end(app, a)
+    fired = await _wait(app, wait.id)
+    assert fired.state == "fired" and fired.woke_by == "event"
+    assert (await _until_ended(app, follow_id)).state == "completed"  # woken by the poke, no tick
+    assert [t.id for t in echo.seen] == [waiting_id, follow_id]
+    told = _said(echo.seen[1])
+    assert "You woke because every task waited on was completed" in told and f"{a} completed" in told
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("on_tasks", "until", "why"),
+    [
+        ({"ids": ["SEEN"]}, False, "needs `until`"),
+        ({"ids": ["UNSEEN"]}, True, "that echo can see"),
+        ({"ids": ["SEEN"], "mode": "most"}, True, "mode must be"),
+    ],
+)
+async def test_on_tasks_reply_refused_pauses_the_task(
+    app: FastAPI, client: AsyncClient, on_tasks: dict[str, Any], until: bool, why: str
+) -> None:
+    seen, unseen = await _task_row(app), await _task_row(app, caller="agent:alice")
+    ids = [{"SEEN": seen, "UNSEEN": unseen}[i] for i in on_tasks["ids"]]
+    waiting: dict[str, Any] = {"condition": "the build", "on_tasks": {**on_tasks, "ids": ids}}
+    if until:
+        waiting["until"] = (datetime.now(UTC) + UNTIL).isoformat()
+    app.state.dispatch_router.register_local(_WaitsOnce(waiting))
+
+    waiting_id = await _send_as_alice(app, client)
+    row = await _until_ended(app, waiting_id)
+    assert row.state == "input-required"
+    meta = row.result_json["metadata"]
+    assert meta["cabal_reason_code"] == CODE_WAITING and "cabal_continued_by" not in meta
+    assert meta["cabal_reason_message"].startswith("cabal can't book this wait: ")
+    assert why in meta["cabal_reason_message"]
+    assert await _waits(app) == []
+    assert await _count(app, Conversation, Conversation.state == "scheduled") == 0
+
+
+async def _waits(app: FastAPI) -> list[TaskWait]:
+    async with open_session(app.state.sessionmaker) as session:
+        return list((await session.execute(select(TaskWait))).scalars())

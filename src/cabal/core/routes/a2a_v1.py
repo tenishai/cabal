@@ -356,7 +356,7 @@ async def _send_message(
     cfg = req.configuration
     push: subscriptions.Requested | None = None
     if cfg is not None and cfg.task_push_notification_config is not None:
-        asked = _push_requested(request, cfg.task_push_notification_config, request_id)
+        asked = await _push_requested(request, cfg.task_push_notification_config, request_id)
         if isinstance(asked, JSONResponse):
             return asked
         push = asked
@@ -551,17 +551,22 @@ async def _send_message(
     return _result(request_id, SendMessageResponseV1(task=v1_task).to_wire())
 
 
-def _push_requested(
+async def _push_requested(
     request: Request, cfg: TaskPushNotificationConfigV1, request_id: Any
 ) -> subscriptions.Requested | JSONResponse:
-    """The push config as a delivery target, or the error that refuses it."""
+    """The push config as a delivery target, or the error that refuses it.
+    An agent target must be registered (`subscriptions.requested_checked`)."""
     if getattr(request.app.state, "notifier", None) is None:
         return _error(
             request_id,
             a2a_error(PUSH_NOTIFICATION_NOT_SUPPORTED, message="this cabal is not sending push notifications"),
         )
     try:
-        return subscriptions.requested(cfg, commands=request.app.state.notifier.commands)
+        return await subscriptions.requested_checked(
+            cfg,
+            commands=request.app.state.notifier.commands,
+            sessionmaker=request.app.state.sessionmaker,
+        )
     except subscriptions.Unsupported as exc:
         return _error(request_id, a2a_error(PUSH_NOTIFICATION_NOT_SUPPORTED, message=str(exc)))
     except subscriptions.Invalid as exc:
@@ -1134,7 +1139,7 @@ async def _create_push_config(
                     message=f"the task is {fresh.state} and has settled; there is nothing left to notify",
                 ),
             )
-    asked = _push_requested(request, cfg, request_id)
+    asked = await _push_requested(request, cfg, request_id)
     if isinstance(asked, JSONResponse):
         return asked
     async with open_session(request.app.state.sessionmaker) as session:

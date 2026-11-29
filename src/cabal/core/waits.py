@@ -16,7 +16,9 @@ on as well as a time:
 - **One transaction.** `book` ends the waiting task (`completed`, with
   `cabal_continued_by`), writes its follow-up as a `scheduled` task at
   `until`, and writes the `task_waits` row, together. A task that has already
-  ended, or a wait on a task the agent can't see, writes none of them.
+  ended, or a wait on a task the agent can't see, writes none of them, and
+  `broker/waiting.handle_waiting`, which calls `book`, pauses the task
+  (`input-required`) with the reason.
 - **Seeing a task.** The waiting agent may wait on a task it can see as a
   caller: one it dispatched itself (`conversations.caller_agent` is its name or
   `agent:<name>`), the rule GetTask applies (`routes/a2a_v1._visible`). Any
