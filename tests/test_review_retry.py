@@ -6,16 +6,20 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI
+from httpx import AsyncClient
 from sqlalchemy import update
+from typer.testing import CliRunner
 
 from cabal.config.identity import ReviewConfig, ReviewRepoConfig
 from cabal.core import reviews as store
 from cabal.core.db import open_session
-from cabal.core.models import ReviewStep
+from cabal.core.models import ReviewRun, ReviewStep
 from cabal.core.review_engine import ReviewEngine, _Snapshot
 from tests.test_review_watch import LABEL, REPO, SHA, SHA2, WatchGitHub, _pull, _runs
+from tests.test_reviews import _operator
 
 
 class Notified:
@@ -294,3 +298,132 @@ async def test_retry_round_survives_the_seat_reading_prior_rounds(app: FastAPI) 
     async with open_session(app.state.sessionmaker) as session:
         run = await store.get_run(session, run_id)
         assert run is not None and run.round == 2
+
+
+# ---- POST /reviews/retry and cbl review retry ----------------------------------------
+
+
+async def test_retry_route_queues_a_failed_run_at_its_next_round(app: FastAPI, client: AsyncClient) -> None:
+    auth = await _operator(app, client)
+    run_id = await _queue(app)
+    await _end(app, run_id, "failed", reason="echo: timed out")
+    r = await client.post("/reviews/retry", json={"repo": REPO, "pr": 139}, headers=auth)
+    assert r.status_code == 200, r.text
+    run = r.json()["run"]
+    assert (run["id"], run["state"], run["round"], run["reason"], run["trigger"]) == (
+        run_id, "queued", 2, None, "cli"
+    )
+    assert run["requested_by"]
+    assert [s["state"] for s in run["steps"]] == ["pending"]
+    assert run["steps"][0]["outcome"]["earlier"][0]["round"] == 1
+
+
+async def test_retry_route_is_404_for_a_pr_with_no_run(app: FastAPI, client: AsyncClient) -> None:
+    auth = await _operator(app, client)
+    await _queue(app)
+    r = await client.post("/reviews/retry", json={"repo": REPO, "pr": 140}, headers=auth)
+    assert r.status_code == 404
+    assert "no review run" in r.json()["detail"]
+
+
+async def test_retry_route_is_409_for_an_open_run(app: FastAPI, client: AsyncClient) -> None:
+    auth = await _operator(app, client)
+    run_id = await _queue(app)
+    r = await client.post("/reviews/retry", json={"repo": REPO, "pr": 139}, headers=auth)
+    assert r.status_code == 409
+    assert "still queued" in r.json()["detail"]
+    async with open_session(app.state.sessionmaker) as session:
+        run = await store.get_run(session, run_id)
+        assert run is not None and (run.state, run.round) == ("queued", 1)
+
+
+@pytest.mark.parametrize("state", ["approved", "changes"])
+async def test_retry_route_is_409_for_a_run_with_a_verdict(app: FastAPI, client: AsyncClient, state: str) -> None:
+    auth = await _operator(app, client)
+    run_id = await _queue(app)
+    await _end(app, run_id, state)
+    r = await client.post("/reviews/retry", json={"repo": REPO, "pr": 139}, headers=auth)
+    assert r.status_code == 409
+    assert f"ended {state}, which is final" in r.json()["detail"]
+    async with open_session(app.state.sessionmaker) as session:
+        run = await store.get_run(session, run_id)
+        assert run is not None and (run.state, run.round) == (state, 1)
+
+
+async def test_retry_route_is_409_when_the_run_moved_underneath(
+    app: FastAPI, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth = await _operator(app, client)
+    run_id = await _queue(app)
+    await _end(app, run_id, "failed")
+    real_latest = store.latest_run
+
+    async def latest_then_moved(session: Any, repo: str, pr: int) -> Any:
+        run = await real_latest(session, repo, pr)
+        # Another writer bumps the run after the route read it.
+        await session.execute(
+            update(ReviewRun).where(ReviewRun.id == run.id).values(version=run.version + 1)
+            .execution_options(synchronize_session=False)
+        )
+        return run
+
+    monkeypatch.setattr(store, "latest_run", latest_then_moved)
+    r = await client.post("/reviews/retry", json={"repo": REPO, "pr": 139}, headers=auth)
+    assert r.status_code == 409
+    assert "moved since version" in r.json()["detail"]
+    async with open_session(app.state.sessionmaker) as session:
+        run = await store.get_run(session, run_id)
+        assert run is not None and (run.state, run.round) == ("failed", 1)
+
+
+async def test_retry_route_needs_the_operator(app: FastAPI, client: AsyncClient) -> None:
+    run_id = await _queue(app)
+    await _end(app, run_id, "failed")
+    r = await client.post("/reviews/retry", json={"repo": REPO, "pr": 139})
+    assert r.status_code == 401
+    async with open_session(app.state.sessionmaker) as session:
+        run = await store.get_run(session, run_id)
+        assert run is not None and run.state == "failed"
+
+
+_RETRIED = {
+    "run": {
+        "id": "run-1", "repo": REPO, "pr": 139, "sha": SHA, "round": 2, "state": "queued", "reason": None,
+        "steps": [{"idx": 0, "seat": "prudence", "state": "pending", "task_id": None, "outcome": None}],
+    }
+}
+
+
+def test_cbl_review_retry_prints_the_run_as_start_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cabal.cli.main import app as cbl
+
+    calls: list[dict[str, Any]] = []
+
+    def retry(**kw: Any) -> dict[str, Any]:
+        calls.append(kw)
+        return _RETRIED
+
+    monkeypatch.setattr("cabal.cli.main.api.TokenStore.load", lambda self: "tok")
+    monkeypatch.setattr("cabal.cli.main.api.review_retry", retry)
+    out = CliRunner().invoke(cbl, ["review", "retry", REPO, "139"])
+    assert out.exit_code == 0, out.output
+    assert calls == [{"token": "tok", "repo": REPO, "pr": 139}]
+    assert out.output.splitlines() == [
+        f"run-1  {REPO}#139 at {SHA[:12]}  round 2  queued",
+        "  0. prudence       pending",
+    ]
+
+
+def test_cbl_review_retry_reports_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cabal.cli.main import app as cbl
+
+    def refused(**kw: Any) -> dict[str, Any]:
+        request = httpx.Request("POST", "http://cabal/reviews/retry")
+        response = httpx.Response(409, json={"detail": "ended approved, which is final"}, request=request)
+        raise httpx.HTTPStatusError("409", request=request, response=response)
+
+    monkeypatch.setattr("cabal.cli.main.api.TokenStore.load", lambda self: "tok")
+    monkeypatch.setattr("cabal.cli.main.api.review_retry", refused)
+    out = CliRunner().invoke(cbl, ["review", "retry", REPO, "139"])
+    assert out.exit_code == 1
+    assert "failed: 409" in out.output and "which is final" in out.output

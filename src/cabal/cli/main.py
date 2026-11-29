@@ -1057,6 +1057,21 @@ def review_start_cmd(
     _print_run(body["run"])
 
 
+@review_app.command("retry")
+def review_retry_cmd(
+    repo: str = typer.Argument(..., help="owner/name"),
+    pr: int = typer.Argument(..., help="Pull request number."),
+    as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
+) -> None:
+    """Queue the newest run of REPO#PR again, at its next round, if it failed.
+    A run with a verdict, or one still open, is refused."""
+    body = _call_admin(api.review_retry, token=_operator_token(), repo=repo, pr=pr)
+    if as_json:
+        typer.echo(json.dumps(body, indent=2))
+        return
+    _print_run(body["run"])
+
+
 @review_app.command("list")
 def review_list_cmd(
     state: str = typer.Option("", "--state", help="Only runs in this state."),

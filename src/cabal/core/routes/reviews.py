@@ -4,6 +4,7 @@ POST /reviews              queue a review of one PR head; returns the run at onc
 GET  /reviews              list runs, newest first (?state=, ?limit=)
 GET  /reviews/{id}         one run and its steps
 POST /reviews/{id}/cancel  cancel a run that hasn't ended
+POST /reviews/retry        queue a PR's newest run again if it failed (issue 505)
 
 Queuing the same (repo, pr, sha) twice returns the first run with
 `created: false`; a head is reviewed once. Nothing here dispatches a seat:
@@ -31,6 +32,11 @@ class ReviewRequest(BaseModel):
     sha: str
     seats: list[str] | None = None
     trigger: str = "cli"
+
+
+class RetryRequest(BaseModel):
+    repo: str
+    pr: int
 
 
 class CancelRequest(BaseModel):
@@ -65,6 +71,31 @@ async def queue_review(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         body = store.to_dict(run)
     return {"created": created, "run": body}
+
+
+@router.post("/retry")
+async def retry_review(
+    request: Request,
+    req: RetryRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Queue the newest run of `repo#pr` again at its next round (issue 505).
+
+    404 if the PR has no run. 409 if that run is still open, ended with
+    anything but `failed` (a verdict is final for its head), or moved
+    between the read and the update."""
+    claims = _require_operator_claims(request, extract_bearer(authorization))
+    async with open_session(request.app.state.sessionmaker) as session:
+        run = await store.latest_run(session, req.repo, req.pr)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"no review run for {req.repo}#{req.pr}")
+        try:
+            retried = await store.retry_run(session, run, requested_by=claims.get("sub"), trigger="cli")
+        except store.InvalidRun as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except store.StaleRun as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"run": store.to_dict(retried)}
 
 
 @router.get("")
