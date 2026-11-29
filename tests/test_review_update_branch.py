@@ -40,6 +40,7 @@ from tests.test_review_merge import (
 NEW = "e1f0c2a7b3d94e5f8a6b1c0d2e3f4a5b6c7d8e9f"  # the merge commit the update makes
 BASE_TIP = "b0b1b2b3b4b5b6b7b8b9c0c1c2c3c4c5c6c7c8c9"
 OTHER = "0123456789abcdef0123456789abcdef01234567"
+LATER_TIP = "c0c1c2c3c4c5c6c7c8c9d0d1d2d3d4d5d6d7d8d9"  # the base moved again before GitHub merged it in
 OVERLAP = BaseChanges("main", 2, frozenset({"src/app.py"}), True)
 CURRENT = BaseChanges("main", 0, frozenset(), True)
 PENDING = ([CheckRun("unit", "in_progress", None)], [])
@@ -66,6 +67,10 @@ class UpdateGitHub(MergeGitHub):
         self.update_error: Exception | None = None
         self.lands = True  # a 202 is followed by the merge commit NEW
         self.parents = {NEW: [SHA, BASE_TIP]}
+        self.base_tip = BASE_TIP  # the base's head when the gate asks for the update
+        self.on_base = {BASE_TIP, LATER_TIP}  # the commits reachable from the base branch
+        self.on_base_reads: list[str] = []
+        self.on_base_error: Exception | None = None
         # The base moved under SHA; NEW is current with it.
         self.changes = OVERLAP
         self.changes_at: dict[str, BaseChanges] = {NEW: CURRENT}
@@ -100,6 +105,17 @@ class UpdateGitHub(MergeGitHub):
 
     async def commit_parents(self, repo: str, sha: str) -> list[str]:
         return list(self.parents.get(sha, []))
+
+    async def branch_head(self, repo: str, ref: str) -> str:
+        assert ref == "main"
+        return self.base_tip
+
+    async def on_branch(self, repo: str, ref: str, sha: str) -> bool:
+        assert ref == "main"
+        self.on_base_reads.append(sha)
+        if self.on_base_error is not None:
+            raise self.on_base_error
+        return sha in self.on_base
 
     async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff:
         self.diff_reads.append(sha)
@@ -157,6 +173,8 @@ async def test_an_update_with_green_ci_and_the_same_diff_merges_the_new_head(app
     assert NEW in gh.ci_shas and sorted(gh.diff_reads) == sorted([SHA, NEW])
     record = (await _step_outcome(app, run_id))["base_update"]
     assert record["from"] == SHA and record["to"] == NEW and record["diff"] == "same"
+    assert record["ref"] == "main" and record["base"] == BASE_TIP
+    assert gh.on_base_reads == []  # the second parent is the recorded base tip: no reachability read
     assert "touches src/app.py" in record["refused"]
     assert len(gh.comments) == 1 and gh.comments[0].startswith("cabal merged this PR")
 
@@ -187,6 +205,36 @@ async def test_an_outage_on_the_update_is_retried(app: FastAPI) -> None:
     assert gh.updates == [SHA]
     await engine.tick()
     assert (await _run(app, run_id))["state"] == "merged"
+
+
+async def test_an_outage_past_the_timeout_on_the_update_says_so(app: FastAPI) -> None:
+    gh = UpdateGitHub()
+    gh.update_error = httpx.ConnectError("down")
+    engine = _engine(app, gh, _on(), ci_timeout_s=600)
+    run_id = await _merging(app)
+    await engine.tick(now=datetime.now(UTC) + timedelta(seconds=700))
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged"
+    assert "the call to update the branch failed for 7" in body["reason"]
+    assert "ConnectError('down')" in body["reason"]
+    assert "can't tell whether GitHub updated it" in body["reason"]
+    assert "refused" not in body["reason"]
+    assert gh.merges == [] and len(gh.comments) == 1 and "refused" not in gh.comments[0]
+    assert "base_update" not in await _step_outcome(app, run_id)
+
+
+async def test_an_unreadable_base_head_waits_then_stops_without_updating(app: FastAPI) -> None:
+    class NoTip(UpdateGitHub):
+        async def branch_head(self, repo: str, ref: str) -> str:
+            raise _error(404, "Not Found")
+
+    gh = NoTip()
+    engine = _engine(app, gh, _on())
+    run_id = await _merging(app)
+    await engine.tick()
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged" and body["reason"] == "the base's head unreadable: HTTP 404"
+    assert gh.updates == [] and gh.merges == []
 
 
 async def test_red_ci_on_the_new_head_stops_with_a_comment(app: FastAPI) -> None:
@@ -266,6 +314,48 @@ async def test_a_head_that_isnt_the_updates_merge_stops(app: FastAPI) -> None:
     assert gh.merges == [] and gh.diff_reads == []
 
 
+async def test_a_hand_made_merge_of_something_off_the_base_stops(app: FastAPI) -> None:
+    gh = UpdateGitHub()
+    # First parent A, so the old check passed it; its second parent isn't the base.
+    gh.parents[NEW] = [SHA, OTHER]
+    engine = _engine(app, gh, _on())
+    run_id = await _merging(app)
+    await engine.tick()
+    await engine.tick()
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged"
+    assert body["reason"] == (
+        f"the head moved to {NEW[:12]} after the base update, a merge into {SHA[:12]} of {OTHER[:12]}, "
+        "which isn't on main"
+    )
+    assert gh.on_base_reads == [OTHER]
+    assert gh.merges == [] and gh.diff_reads == [] and len(gh.comments) == 1
+
+
+async def test_a_merge_of_a_later_base_tip_is_followed(app: FastAPI) -> None:
+    gh = UpdateGitHub()
+    gh.parents[NEW] = [SHA, LATER_TIP]  # the base moved between the tip read and GitHub's merge
+    engine = _engine(app, gh, _on())
+    run_id = await _merging(app)
+    await engine.tick()
+    await engine.tick()
+    assert (await _run(app, run_id))["state"] == "merged"
+    assert gh.on_base_reads == [LATER_TIP] and gh.merges == [(REPO, 139, NEW, "squash")]
+
+
+async def test_an_unreadable_second_parent_stops_with_a_comment(app: FastAPI) -> None:
+    gh = UpdateGitHub()
+    gh.parents[NEW] = [SHA, LATER_TIP]
+    gh.on_base_error = _error(404, "Not Found")
+    engine = _engine(app, gh, _on())
+    run_id = await _merging(app)
+    await engine.tick()
+    await engine.tick()
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged" and body["reason"] == "the new head's second parent unreadable: HTTP 404"
+    assert gh.merges == [] and gh.diff_reads == [] and len(gh.comments) == 1
+
+
 async def test_a_head_that_moves_after_the_update_stops(app: FastAPI) -> None:
     gh = UpdateGitHub()
     gh.ci_at[NEW] = PENDING
@@ -333,6 +423,25 @@ async def test_a_cancel_before_the_update_call_wins(app: FastAPI) -> None:
     assert gh.updates == []
 
 
+async def test_a_cancel_during_the_diff_reads_queues_nothing(app: FastAPI) -> None:
+    class Canceling(UpdateGitHub):
+        async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff:
+            if sha == NEW:
+                await _cancel(app, self.run_id)
+            return await super().pr_diff(repo, pr, sha)
+
+    gh = Canceling()
+    gh.diffs[NEW] = _diff("@@ -14,3 +14,4 @@ def run():\n a\n+b\n d")  # would requeue
+    engine = _engine(app, gh, _on())
+    gh.run_id = await _merging(app)
+    await engine.tick()
+    await engine.tick()
+    assert (await _run(app, gh.run_id))["state"] == "canceled"
+    async with open_session(app.state.sessionmaker) as session:
+        assert await store.find_run(session, REPO, 139, NEW) is None
+    assert gh.merges == [] and gh.comments == []
+
+
 # ---- the diff rule ------------------------------------------------------------------------
 
 
@@ -347,11 +456,35 @@ def test_diff_change() -> None:
     assert diff_change(more, a) == "no longer changes src/new.py"
     renamed = PrDiff({**a.files, "src/app.py": FileDiff("renamed", "src/old.py", a.files["src/app.py"].patch)}, True)
     assert diff_change(a, renamed) == "changes differently src/app.py"
-    # A file GitHub sent no patch for can't be compared, even against itself.
+    # A file GitHub sent no patch or blob sha for can't be compared, even against itself.
     blob = PrDiff({"logo.png": FileDiff("modified", "", None)}, True)
     assert diff_change(blob, blob) == "GitHub sent no patch for logo.png"
+    half = PrDiff({"logo.png": FileDiff("modified", "", None, "aa" * 20)}, True)
+    assert diff_change(half, blob) == "GitHub sent no patch for logo.png"
+    assert diff_change(blob, half) == "GitHub sent no patch for logo.png"
     assert "can't be compared" in (diff_change(a, PrDiff(a.files, False)) or "")
     assert "can't be compared" in (diff_change(PrDiff(a.files, False), a) or "")
+
+
+def test_diff_change_compares_files_without_a_patch_by_blob() -> None:
+    def one(f: FileDiff) -> PrDiff:
+        return PrDiff({"logo.png": f}, True)
+
+    # Two binaries with different content: the shape GitHub sends, no patch either side.
+    old, new = FileDiff("modified", "", None, "aa" * 20), FileDiff("modified", "", None, "bb" * 20)
+    assert diff_change(one(old), one(new)) == "changes differently logo.png"
+    assert diff_change(one(old), one(old)) is None
+    # A pure rename or mode change keeps its blob, and stays equal.
+    moved = FileDiff("renamed", "img/logo.png", None, "aa" * 20)
+    assert diff_change(one(moved), one(moved)) is None
+    assert diff_change(one(moved), one(FileDiff("renamed", "logo.old", None, "aa" * 20))) == (
+        "changes differently logo.png"
+    )
+    assert diff_change(one(old), one(FileDiff("added", "", None, "aa" * 20))) == "changes differently logo.png"
+    # A patch on one side only is compared by blob too.
+    text = FileDiff("modified", "", "@@ -1 +1 @@\n-x\n+y", "aa" * 20)
+    assert diff_change(one(text), one(old)) is None
+    assert diff_change(one(text), one(new)) == "changes differently logo.png"
 
 
 # ---- the REST client ----------------------------------------------------------------------
@@ -371,9 +504,13 @@ async def test_rest_update_branch_parents_and_diff() -> None:
             return httpx.Response(200, json={"base": {"ref": "release/1.x"}})
         if path == f"/repos/o/r/compare/release/1.x...{NEW}":
             files = [
-                {"filename": "a.py", "status": "modified", "changes": 2, "patch": "@@ -1 +1 @@\n-x\n+y"},
-                {"filename": "b.py", "status": "renamed", "previous_filename": "old_b.py", "changes": 0},
-                {"filename": "c.png", "status": "modified", "changes": 4},
+                # The shapes GitHub sends: a binary has changes 0 and no patch, like a pure rename.
+                {"filename": "a.py", "status": "modified", "sha": "a1" * 20, "changes": 2,
+                 "additions": 1, "deletions": 1, "patch": "@@ -1 +1 @@\n-x\n+y"},
+                {"filename": "b.py", "status": "renamed", "previous_filename": "old_b.py", "sha": "b1" * 20,
+                 "changes": 0, "additions": 0, "deletions": 0},
+                {"filename": "c.png", "status": "modified", "sha": "c1" * 20, "changes": 0,
+                 "additions": 0, "deletions": 0},
             ]
             return httpx.Response(200, json={"files": files})
         return httpx.Response(500)
@@ -389,12 +526,40 @@ async def test_rest_update_branch_parents_and_diff() -> None:
     assert parents == [SHA, BASE_TIP]
     assert diff == PrDiff(
         files={
-            "a.py": FileDiff("modified", "", "@@ -1 +1 @@\n-x\n+y"),
-            "b.py": FileDiff("renamed", "old_b.py", ""),  # a pure rename has nothing to show
-            "c.png": FileDiff("modified", "", None),  # a binary has changes and no patch
+            "a.py": FileDiff("modified", "", "@@ -1 +1 @@\n-x\n+y", "a1" * 20),
+            "b.py": FileDiff("renamed", "old_b.py", None, "b1" * 20),  # compared by blob
+            "c.png": FileDiff("modified", "", None, "c1" * 20),  # compared by blob
         },
         complete=True,
     )
+
+
+async def test_rest_branch_head_and_on_branch() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/o/r/git/ref/heads/release/1.x":
+            return httpx.Response(200, json={"ref": "refs/heads/release/1.x", "object": {"sha": BASE_TIP}})
+        status = {
+            f"/repos/o/r/compare/{BASE_TIP}...release/1.x": "identical",
+            f"/repos/o/r/compare/{LATER_TIP}...release/1.x": "ahead",
+            f"/repos/o/r/compare/{OTHER}...release/1.x": "diverged",
+            f"/repos/o/r/compare/{NEW}...release/1.x": "behind",
+        }.get(path)
+        if status is not None:
+            return httpx.Response(200, json={"status": status})
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    gh = GitHubREST("https://api.example/", "t0k", transport=httpx.MockTransport(handler))
+    try:
+        assert await gh.branch_head("o/r", "release/1.x") == BASE_TIP
+        assert await gh.on_branch("o/r", "release/1.x", BASE_TIP) is True
+        assert await gh.on_branch("o/r", "release/1.x", LATER_TIP) is True
+        assert await gh.on_branch("o/r", "release/1.x", OTHER) is False
+        assert await gh.on_branch("o/r", "release/1.x", NEW) is False
+        with pytest.raises(httpx.HTTPStatusError):
+            await gh.on_branch("o/r", "gone", OTHER)
+    finally:
+        await gh.aclose()
 
 
 async def test_rest_update_branch_raises_on_a_conflict() -> None:

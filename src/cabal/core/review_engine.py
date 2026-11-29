@@ -148,6 +148,8 @@ class GitHub(Protocol):
     async def base_changes(self, repo: str, pr: int, sha: str) -> BaseChanges: ...
     async def update_branch(self, repo: str, pr: int, sha: str) -> None: ...
     async def commit_parents(self, repo: str, sha: str) -> list[str]: ...
+    async def branch_head(self, repo: str, ref: str) -> str: ...
+    async def on_branch(self, repo: str, ref: str, sha: str) -> bool: ...
     async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff: ...
 
 
@@ -155,9 +157,12 @@ class GitHub(Protocol):
 class FileDiff:
     status: str  # added, modified, removed, renamed, ...
     previous: str  # a rename's old path, else ""
-    # The unified diff, or None when GitHub sent none for a file with changes
-    # (a binary file, or one too large to show).
+    # The unified diff, or None when GitHub sent none: a binary file, one too
+    # large to show, a pure rename or a mode change.
     patch: str | None
+    # The file's blob sha at the head ("" when GitHub sent none). It is what
+    # diff_change compares for a file without a patch.
+    blob: str = ""
 
 
 @dataclass(frozen=True)
@@ -342,6 +347,19 @@ class GitHubREST:
         resp.raise_for_status()
         return [str(p.get("sha", "")) for p in resp.json().get("parents") or []]
 
+    async def branch_head(self, repo: str, ref: str) -> str:
+        """The sha at the tip of branch `ref`."""
+        resp = await self._client.get(f"/repos/{repo}/git/ref/heads/{quote(ref, safe='/')}")
+        resp.raise_for_status()
+        return str(resp.json()["object"]["sha"])
+
+    async def on_branch(self, repo: str, ref: str, sha: str) -> bool:
+        """Whether `sha` is reachable from the tip of branch `ref`: the compare
+        from `sha` to the branch is ahead or identical, never behind or diverged."""
+        resp = await self._client.get(f"/repos/{repo}/compare/{sha}...{quote(ref, safe='/')}")
+        resp.raise_for_status()
+        return resp.json().get("status") in ("ahead", "identical")
+
     async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff:
         """The diff from the merge-base of `sha` and the PR's base branch to `sha`."""
         resp = await self._client.get(f"/repos/{repo}/pulls/{pr}")
@@ -352,13 +370,15 @@ class GitHubREST:
         files = resp.json().get("files") or []
         out: dict[str, FileDiff] = {}
         for f in files:
+            # GitHub sends a binary file with changes 0 and no patch, the same
+            # shape as a pure rename, so `changes` can't tell them apart; the
+            # blob sha can (diff_change).
             patch = f.get("patch")
-            if patch is None and not f.get("changes"):
-                patch = ""  # a pure rename or mode change: nothing to show, and nothing missing
             out[str(f.get("filename", ""))] = FileDiff(
                 status=str(f.get("status", "")),
                 previous=str(f.get("previous_filename") or ""),
                 patch=None if patch is None else str(patch),
+                blob=str(f.get("sha") or ""),
             )
         return PrDiff(files=out, complete=len(files) < COMPARE_FILE_CAP)
 
@@ -554,26 +574,29 @@ def _hunks(patch: str) -> list[str]:
 def diff_change(before: PrDiff, after: PrDiff) -> str | None:
     """How the PR's own diff differs between two heads, or None if it doesn't.
 
-    Equal means: the same files, each with the same status, the same old path,
-    and the same hunk bodies (added, removed and context lines). Hunk headers
-    aren't compared at all. Whatever can't be compared counts as a difference: a
-    file list GitHub cut short, or a file it sent no patch for."""
+    Equal means: the same files, each with the same status and the same old
+    path, and then the same hunk bodies (added, removed and context lines), with
+    hunk headers not compared at all. A file without a patch on either side (a
+    binary, a file too large to show, a pure rename or a mode change) is equal
+    only if its blob sha is the same on both sides; a differing blob is a change.
+    Whatever can't be compared counts as a difference: a file list GitHub cut
+    short, or a file without a patch whose blob sha GitHub didn't send."""
     if not (before.complete and after.complete):
         return f"GitHub lists only {COMPARE_FILE_CAP} files of the diff, so it can't be compared"
     gone = sorted(before.files.keys() - after.files.keys())
     new = sorted(after.files.keys() - before.files.keys())
     both = before.files.keys() & after.files.keys()
-    unseen = sorted(p for p in both if before.files[p].patch is None or after.files[p].patch is None)
-    changed = sorted(
-        path
-        for path in both
-        if path not in unseen
-        and (
-            (before.files[path].status, before.files[path].previous)
-            != (after.files[path].status, after.files[path].previous)
-            or _hunks(before.files[path].patch or "") != _hunks(after.files[path].patch or "")
-        )
-    )
+    unseen: list[str] = []
+    changed: list[str] = []
+    for path in sorted(both):
+        b, a = before.files[path], after.files[path]
+        if b.patch is None or a.patch is None:
+            if not (b.blob and a.blob):
+                unseen.append(path)
+            elif (b.status, b.previous, b.blob) != (a.status, a.previous, a.blob):
+                changed.append(path)
+        elif (b.status, b.previous) != (a.status, a.previous) or _hunks(b.patch) != _hunks(a.patch):
+            changed.append(path)
     if not (gone or new or changed or unseen):
         return None
     parts = []
@@ -1190,13 +1213,16 @@ class ReviewEngine:
         # (agents issue 167). The base can still move between this read and the
         # merge call: GitHub's merge takes no base sha, so that window stays open.
         try:
-            moved = base_overlap(await self._gh.base_changes(repo, pr, sha), *await self._gh.pr_files(repo, pr))
+            changes = await self._gh.base_changes(repo, pr, sha)
+            moved = base_overlap(changes, *await self._gh.pr_files(repo, pr))
         except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
             await self._gate_unreadable(run_id, exc, "the base's changes", waited, late)
             return
         if moved is not None:
             if repo_cfg.update_branch and update_idx is not None:
-                await self._update_branch(run_id, repo, pr, sha, moved, update_idx, now, waited, late)
+                await self._update_branch(
+                    run_id, repo, pr, sha, changes.ref, moved, update_idx, now, waited, late
+                )
             else:
                 await self._end_merge(run_id, "unmerged", moved[:300])
             return
@@ -1232,12 +1258,18 @@ class ReviewEngine:
     # -- the base update (issue 499)
 
     async def _update_branch(
-        self, run_id: str, repo: str, pr: int, sha: str, moved: str, idx: int, now: datetime,
+        self, run_id: str, repo: str, pr: int, sha: str, ref: str, moved: str, idx: int, now: datetime,
         waited: float, late: bool,
     ) -> None:
-        """The gate refused `sha` because the base moved under it: ask GitHub to
-        merge the base into the PR branch, pinned to `sha`, and record that the
-        run did. The gate then follows the new head (_gate_updated)."""
+        """The gate refused `sha` because the base `ref` moved under it: ask GitHub
+        to merge the base into the PR branch, pinned to `sha`, and record that the
+        run did, with the base tip it updated against. The gate then follows the
+        new head (_gate_updated)."""
+        try:
+            base = await self._gh.branch_head(repo, ref)
+        except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+            await self._gate_unreadable(run_id, exc, "the base's head", waited, late)
+            return
         if not await self._claim(run_id):
             return
         try:
@@ -1247,15 +1279,21 @@ class ReviewEngine:
             if status is None and not late:
                 log.warning("review.update_branch_failed", run_id=run_id, error=repr(exc))
                 return
-            seen = f"HTTP {status} {_message(exc)}".strip() if status is not None else repr(exc)
-            await self._end_merge(
-                run_id, "unmerged",
-                f"{moved}; GitHub refused to update the branch ({seen}): a conflict with the base, or a head "
-                "that moved. cabal doesn't resolve conflicts"[:500],
-                pr,
-            )
+            if status is None:
+                # An outage, not a refusal: the update may even have landed with
+                # its reply lost. The run ends; it never merges what it didn't follow.
+                why = (
+                    f"{moved}; the call to update the branch failed for {waited:.0f}s ({exc!r}), so cabal "
+                    "can't tell whether GitHub updated it, and stopped"
+                )
+            else:
+                why = (
+                    f"{moved}; GitHub refused to update the branch (HTTP {status} {_message(exc)}".rstrip()
+                    + "): a conflict with the base, or a head that moved. cabal doesn't resolve conflicts"
+                )
+            await self._end_merge(run_id, "unmerged", why[:500], pr)
             return
-        record = {"from": sha, "requested_at": now.isoformat(), "refused": moved[:300]}
+        record = {"from": sha, "ref": ref, "base": base, "requested_at": now.isoformat(), "refused": moved[:300]}
         if not await self._write_update(run_id, idx, record, restart_clock=now):
             return
         log.info("review.branch_updated", run_id=run_id, repo=repo, pr=pr, sha=sha)
@@ -1300,6 +1338,24 @@ class ReviewEngine:
                     pr,
                 )
                 return
+            # And its second parent is the base: the tip the update was asked
+            # against, or a later one, reachable from the base branch. A merge
+            # someone made by hand of anything else is refused.
+            if parents[1] != record.get("base"):
+                ref = str(record.get("ref") or "")
+                try:
+                    on_base = bool(ref) and await self._gh.on_branch(repo, ref, parents[1])
+                except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+                    await self._gate_unreadable(run_id, exc, "the new head's second parent", waited, late, pr)
+                    return
+                if not on_base:
+                    await self._end_merge(
+                        run_id, "unmerged",
+                        f"the head moved to {head[:12]} after the base update, a merge into {sha[:12]} of "
+                        f"{parents[1][:12]}, which isn't on {ref or 'the base branch'}",
+                        pr,
+                    )
+                    return
             new = head
             record["to"] = new
             if not await self._write_update(run_id, idx, record):
@@ -1359,9 +1415,19 @@ class ReviewEngine:
         self, run_id: str, repo: str, pr: int, sha: str, new: str, seats: list[str], why: str
     ) -> None:
         """The base update changed the PR's own diff: the approval at `sha` doesn't
-        cover `new`. Queue an ordinary review of `new` and end this run."""
+        cover `new`. Queue an ordinary review of `new` and end this run. The run is
+        claimed in the same transaction as the insert, so a cancel that landed
+        during the diff reads wins and nothing is queued."""
         try:
             async with open_session(self._state.sessionmaker) as session:
+                claimed = await session.execute(
+                    update(ReviewRun)
+                    .where(ReviewRun.id == run_id, ReviewRun.state == "merging")
+                    .values(version=ReviewRun.version + 1)
+                )
+                if claimed.rowcount != 1:  # type: ignore[attr-defined]
+                    log.info("review.requeue_dropped", run_id=run_id)
+                    return
                 queued, _ = await create_run(
                     session, repo=repo, pr=pr, sha=new, seats=seats,
                     requested_by=f"base-update:{run_id}", trigger="base_update",
