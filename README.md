@@ -53,8 +53,8 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   checks audience and scope, and every dispatch checks the caller token's
   audience. Some paths check less. `/healthz`, the agent cards,
   `/.well-known/jwks.json` and `/auth/bootstrap` (which takes a one-time code)
-  take no token. A2A v1.0 GetTask, ListTasks, CancelTask and an answer to a
-  task need a token aimed at the persona in the path, or an operator or
+  take no token. A2A v1.0 GetTask, ListTasks, CancelTask, an answer to a
+  task and the four push notification config methods (issue #482) need a token aimed at the persona in the path, or an operator or
   colleague token aimed at `cabal-core`, the same rule a new SendMessage
   follows (issue #472), then show only the
   caller's own tasks unless it holds `operator` scope (issue #296). The legacy
@@ -97,7 +97,14 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   release pass did not measure how often it passes.
 - **A2A v1.0 interface** — `POST /agents/{name}/a2a` (with `A2A-Version: 1.0`)
   serves SendMessage, GetTask, ListTasks and CancelTask, including
-  `returnImmediately` and conversations by `contextId`. Each persona has a signed
+  `returnImmediately` and conversations by `contextId`. It also serves push
+  notifications (issue #482): a SendMessage may carry
+  `configuration.taskPushNotificationConfig`, and
+  `CreateTaskPushNotificationConfig` subscribes to a task that has not settled
+  yet. Get, List and Delete read and remove a task's subscriptions. The url
+  names a cabal agent (`cabal:agent/<name>`) or a command the operator names
+  under `[notify.commands]` in identity.toml (`cabal:command/<name>`). An outside
+  webhook gets `-32003`. Each persona has a signed
   v1.0 card at `/agents/{name}/.well-known/agent-card.json` once `public_url` is
   set. The legacy routes (`/agents/{name}`, its `/stream`, `/a2a/tasks`) still
   serve clients that send no `A2A-Version`; a request that sends one gets `-32009`

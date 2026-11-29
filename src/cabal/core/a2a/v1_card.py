@@ -409,9 +409,11 @@ def persona_card(
 ) -> AgentCardV1:
     """The v1.0 card for the bulletin agent `name`, built from its legacy card.
 
-    The one interface is the agent's own v1.0 endpoint under `base_url`. The
-    capabilities are all off, matching the operations the endpoint declines
-    (#267, #268). The card requires a cabal-issued bearer JWT (#271). A v1.0 skill needs a description and at least one tag; a
+    The one interface is the agent's own v1.0 endpoint under `base_url`.
+    Streaming and the extended card are off, matching the operations the
+    endpoint declines (#267, #268). Push notifications are on: a SendMessage
+    may subscribe a cabal agent or a named local command to the task's settle
+    (issue 482; `core/subscriptions.py`). The card requires a cabal-issued bearer JWT (#271). A v1.0 skill needs a description and at least one tag; a
     legacy skill without them takes the card's description (or its name) and
     the persona's name.
     """
@@ -447,7 +449,7 @@ def persona_card(
         ],
         version=str(legacy.get("version") or ""),
         capabilities=AgentCapabilitiesV1(
-            streaming=False, push_notifications=False, extended_agent_card=False
+            streaming=False, push_notifications=True, extended_agent_card=False
         ),
         default_input_modes=list(INPUT_MODES),
         default_output_modes=list(OUTPUT_MODES),

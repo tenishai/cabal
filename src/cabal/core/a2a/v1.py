@@ -174,12 +174,56 @@ class TaskArtifactUpdateEventV1(_V1):
     metadata: dict[str, Any] | None = None
 
 
+class TaskPushNotificationConfigV1(_V1):
+    """`TaskPushNotificationConfig` (a2a.proto at 1736957): where to tell a
+    caller that a task settled (cabal issue 482).
+
+    cabal delivers to its own agents and to operator-named local commands,
+    never to an outside webhook, so `url` is one of
+    `cabal:agent/<name>` and `cabal:command/<name>` (`push_target`).
+    `contextId` is cabal's own field: the subscriber's conversation the
+    notice task joins (a fresh one when unset). `token` is echoed on every
+    notice so the subscriber can tell it is one of its own. `authentication`
+    is accepted and ignored: delivery goes through cabal's dispatch tokens.
+    """
+
+    tenant: str | None = None
+    id: str | None = None
+    task_id: str | None = None
+    url: str = Field(min_length=1)
+    token: str | None = None
+    authentication: dict[str, Any] | None = None
+    context_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _flatten_nested(cls, value: Any) -> Any:
+        """Accept the pre-1.0 nesting, `{"pushNotificationConfig": {"url": ...}}`."""
+        if isinstance(value, dict) and isinstance(value.get("pushNotificationConfig"), dict):
+            nested = value["pushNotificationConfig"]
+            value = {**{k: v for k, v in value.items() if k != "pushNotificationConfig"}, **nested}
+        return value
+
+
+#: The `url` prefixes cabal delivers to, and the kind each one names.
+PUSH_URL_PREFIXES = {"cabal:agent/": "agent", "cabal:command/": "command"}
+
+
+def push_target(url: str) -> tuple[str, str] | None:
+    """(kind, name) for a `cabal:agent/<name>` or `cabal:command/<name>` url,
+    or None for any other url (an outside webhook, which cabal doesn't call)."""
+    for prefix, kind in PUSH_URL_PREFIXES.items():
+        if url.startswith(prefix):
+            name = url[len(prefix) :]
+            if name and "/" not in name and len(name) <= 64:
+                return kind, name
+            return None
+    return None
+
+
 class SendMessageConfigurationV1(_V1):
     accepted_output_modes: list[str] | None = None
-    # Kept, not modelled: cabal declares push notifications unsupported, and
-    # the v1.0 route is to answer a request carrying this with
-    # PushNotificationNotSupportedError (#268) rather than drop it.
-    task_push_notification_config: dict[str, Any] | None = None
+    task_push_notification_config: TaskPushNotificationConfigV1 | None = None
     history_length: int | None = Field(default=None, ge=0)
     return_immediately: bool | None = None
 
@@ -221,6 +265,33 @@ class CancelTaskRequestV1(_V1):
     tenant: str | None = None
     id: str
     metadata: dict[str, Any] | None = None
+
+
+class GetTaskPushNotificationConfigRequestV1(_V1):
+    tenant: str | None = None
+    task_id: str
+    id: str
+
+
+class DeleteTaskPushNotificationConfigRequestV1(_V1):
+    tenant: str | None = None
+    task_id: str
+    id: str
+
+
+class ListTaskPushNotificationConfigsRequestV1(_V1):
+    tenant: str | None = None
+    task_id: str
+    page_size: int | None = Field(default=None, ge=0, le=100)
+    page_token: str | None = None
+
+
+class ListTaskPushNotificationConfigsResponseV1(_V1):
+    configs: list[TaskPushNotificationConfigV1]
+    # "" on the final page. List returns every subscription on the task at
+    # once (a task has at most one per subscriber), so there is only ever one
+    # page: pageSize and pageToken are accepted and not applied.
+    next_page_token: str = ""
 
 
 class SendMessageResponseV1(_V1):

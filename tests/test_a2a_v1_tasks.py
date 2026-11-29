@@ -411,10 +411,12 @@ async def test_cancel_task_malformed_params(app: FastAPI, client: AsyncClient, p
 @pytest.mark.parametrize(
     "method, code",
     [
-        ("CreateTaskPushNotificationConfig", -32003),
-        ("GetTaskPushNotificationConfig", -32003),
-        ("ListTaskPushNotificationConfigs", -32003),
-        ("DeleteTaskPushNotificationConfig", -32003),
+        # Push notification configs (issue 482): each needs a taskId (Create
+        # a url too, Get and Delete an id).
+        ("CreateTaskPushNotificationConfig", -32602),
+        ("GetTaskPushNotificationConfig", -32602),
+        ("ListTaskPushNotificationConfigs", -32602),
+        ("DeleteTaskPushNotificationConfig", -32602),
         ("GetExtendedAgentCard", -32004),
         ("SubscribeToTask", -32004),
     ],

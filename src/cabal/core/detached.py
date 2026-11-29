@@ -23,7 +23,7 @@ Declared background work, in the shape cabal issue 260 asks for:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 import structlog
@@ -45,6 +45,11 @@ class DetachedTasks:
         self._tasks_running = running
         self._running: dict[str, asyncio.Task[Any]] = {}
         self._reserved = 0
+        #: Called with each run's task id once the run has ended, however it
+        #: ended, and its slot is free: the push notifier runs a delivery pass
+        #: here, for a notice that waited for a slot (cabal issue 482). A
+        #: listener that raises is logged and skipped.
+        self.on_finished: list[Callable[[str], None]] = []
 
     def __len__(self) -> int:
         return len(self._running)
@@ -83,6 +88,11 @@ class DetachedTasks:
             # row by the run phase. One raised after it, in the success
             # bookkeeping, is not; that row is left to the startup sweep.
             log.warning("detached.failed", task_id=task_id, error=repr(exc))
+        for listener in self.on_finished:
+            try:
+                listener(task_id)
+            except Exception:
+                log.exception("detached.on_finished_failed", task_id=task_id)
 
     async def drain(self, grace_seconds: float) -> None:
         """Ask every run to stop, wait up to `grace_seconds`, then cancel the

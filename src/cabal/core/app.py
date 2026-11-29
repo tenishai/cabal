@@ -829,6 +829,7 @@ def create_app(
             registered_persona_names.extend(registered)
 
         _app.state.dispatch_router = dispatch_router
+        _app.state.bookkeeper = bookkeeper  # its on_end hook announces every end state (issue 482)
         _app.state.http_client = http_client
 
         # Detached dispatches (#277): nothing runs yet in this process, so a
@@ -847,6 +848,23 @@ def create_app(
         scheduler = Scheduler(app_state=_app.state, interval_seconds=cabal_cfg.schedule_poll_seconds)
         _app.state.scheduler = scheduler
         await scheduler.start()
+
+        # Push notifications (issue 482): every end-state write announces the
+        # task through the Bookkeeper's on_end, and a task leaving the running
+        # list may free a busy subscriber. The sweep, after fail_interrupted
+        # above, settles what the last process didn't.
+        from cabal.core.subscriptions import Notifier
+
+        notifier = Notifier(
+            app_state=_app.state,
+            commands=identity.notify.commands if identity is not None else {},
+        )
+        _app.state.notifier = notifier
+        bookkeeper.on_end.append(notifier.settle_soon)
+        dispatch_router.running.on_remove.append(notifier.deliver_soon)
+        _app.state.detached.on_finished.append(notifier.deliver_soon)  # a detached slot is free
+        await notifier.sweep()
+        await notifier.start()
 
         # The review engine (issue 399): only when [review] enabled is set.
         review_cfg = identity.review if identity is not None else None
@@ -896,6 +914,8 @@ def create_app(
                 await _app.state.review_engine.stop()
             if review_github is not None:
                 await review_github.aclose()
+            # Before the drain: a run the drain cuts off is settled by the next sweep.
+            await notifier.stop()
             await _app.state.detached.drain(cabal_cfg.detached_drain_seconds)
             if _app.state.meter is not None:
                 await _app.state.meter.aclose()
