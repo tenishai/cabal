@@ -348,6 +348,8 @@ async def test_push_notif_input_required_is_told_and_the_subscription_stays(
     await notifier.tick()  # the same settle is not told twice
     await _quiet(papp, notifier)
     assert len(recorder.seen) == 1
+    assert len(await _events(papp, "push_notice_delivered")) == 1  # not even queued again
+    assert [s.state for s in await _subs(papp, task_id)] == ["pending"]
 
     # The answer, with a subscription of its own, replaces the earlier one.
     answer = {
