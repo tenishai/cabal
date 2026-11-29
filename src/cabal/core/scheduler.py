@@ -18,9 +18,15 @@ once it runs.
 - A time missed while cabal was down starts on the first tick after; the task
   carries `cabal_started_late_s`. Rows survive restarts: the startup sweep only
   touches `submitted` and `working`.
+- A wait's follow-up (cabal issue 483, `core/waits.py`) is a scheduled row at
+  the wait's ceiling. A wait that fires on its tasks' outcomes moves the row's
+  time to now and `poke`s the loop; one still pending when its row starts is
+  claimed at the start (`waits.on_start`), whatever its tasks' state. Either
+  way the follow-up's message says why it woke.
 
 Declared background work, in the shape cabal issue 260 asks for:
-    what: one asyncio loop, every `cabal.schedule_poll_seconds`
+    what: one asyncio loop, every `cabal.schedule_poll_seconds`, or at once
+          when a fired wait pokes it
     started by: the app lifespan, after the detached-task registry
     reason: start work later without a caller or a sleeping worker
 """
@@ -160,6 +166,7 @@ class Scheduler:
         self._interval = interval_seconds
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
 
     async def start(self) -> None:
         if self._task is not None:
@@ -171,6 +178,7 @@ class Scheduler:
         if self._task is None:
             return
         self._stop.set()
+        self._wake.set()
         await self._task
         self._task = None
 
@@ -181,9 +189,15 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001 -- one bad tick must not end the loop
                 log.warning("schedule.tick_failed", error=repr(exc))
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
+                await asyncio.wait_for(self._wake.wait(), timeout=self._interval)
             except TimeoutError:
                 pass
+            self._wake.clear()
+
+    def poke(self) -> None:
+        """Tick now rather than at the next poll: a wait fired (cabal issue
+        483) and its follow-up is due. A poke during a tick runs one more."""
+        self._wake.set()
 
     async def _claim_next(self, now: datetime, busy: set[str]) -> tuple[Conversation, str | None] | None:
         """The oldest due row it can start, moved to `submitted` by this call,
@@ -260,6 +274,7 @@ class Scheduler:
 
     async def tick(self, now: datetime | None = None) -> int:
         """Start the due rows there is room for. Returns how many started."""
+        from cabal.core import waits
         from cabal.core.broker.router import DispatchError, DrainingError
         from cabal.core.routes._dispatch_auth import DispatchRefusal, scheduled_dispatch_token
 
@@ -286,7 +301,11 @@ class Scheduler:
                 detached.release()
                 await self._fail(row, token.message)
                 continue
-            task = Task.model_validate(row.result_json)
+            # A wait's follow-up (cabal issue 483) says why it woke, and a wait
+            # still pending is claimed here: its ceiling.
+            task = await waits.on_start(
+                self._state.sessionmaker, Task.model_validate(row.result_json), now=current
+            )
             assert row.not_before is not None
             late = (current - _aware(row.not_before)).total_seconds()
             task.metadata["cabal_started_late_s"] = round(max(0.0, late), 1)
