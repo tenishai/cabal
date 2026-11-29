@@ -1316,7 +1316,7 @@ class ReviewEngine:
         try:
             base = await self._gh.branch_head(repo, ref)
         except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
-            await self._gate_unreadable(run_id, exc, "the base's head", waited, late)
+            await self._gate_unreadable(run_id, exc, "the base's head", waited, late, pr)
             return
         if not await self._claim(run_id):
             return

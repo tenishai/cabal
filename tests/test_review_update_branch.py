@@ -228,13 +228,32 @@ async def test_an_unreadable_base_head_waits_then_stops_without_updating(app: Fa
         async def branch_head(self, repo: str, ref: str) -> str:
             raise _error(404, "Not Found")
 
-    gh = NoTip()
+    class DownTip(UpdateGitHub):
+        async def branch_head(self, repo: str, ref: str) -> str:
+            raise httpx.ConnectError("down")
+
+    # A hard error stops at once, and the PR hears why.
+    gh: UpdateGitHub = NoTip()
     engine = _engine(app, gh, _on())
     run_id = await _merging(app)
     await engine.tick()
     body = await _run(app, run_id)
     assert body["state"] == "unmerged" and body["reason"] == "the base's head unreadable: HTTP 404"
     assert gh.updates == [] and gh.merges == []
+    assert gh.comments == [f"cabal didn't merge this PR (review run {run_id}): the base's head unreadable: HTTP 404."]
+
+    # An outage waits without a comment, then stops with one past ci_timeout_s.
+    gh = DownTip()
+    engine = _engine(app, gh, _on(), ci_timeout_s=600)
+    run_id = await _merging(app)
+    t0 = datetime.now(UTC)
+    await engine.tick(now=t0)
+    assert (await _run(app, run_id))["state"] == "merging" and gh.comments == []
+    await engine.tick(now=t0 + timedelta(seconds=700))
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged" and body["reason"].startswith("the base's head unreadable for 7")
+    assert gh.updates == [] and gh.merges == []
+    assert len(gh.comments) == 1 and "the base's head unreadable for 7" in gh.comments[0]
 
 
 async def test_red_ci_on_the_new_head_stops_with_a_comment(app: FastAPI) -> None:
