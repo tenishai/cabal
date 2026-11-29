@@ -290,7 +290,7 @@ def test_persona_card_shape() -> None:
     assert card["supportedInterfaces"] == [
         {"url": "https://cabal.test/agents/mason-primus/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
     ]
-    assert card["capabilities"] == {"streaming": False, "pushNotifications": False, "extendedAgentCard": False}
+    assert card["capabilities"] == {"streaming": False, "pushNotifications": True, "extendedAgentCard": False}
     assert card["defaultInputModes"] == ["text/plain", "application/json"]
     assert card["skills"] == [
         {"id": "mason-primus", "name": "mason-primus", "description": "Plans and delegates", "tags": ["mason"]}

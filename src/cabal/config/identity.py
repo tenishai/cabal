@@ -32,6 +32,7 @@ KNOWN_TOP_LEVEL = {
     "cabal",
     "groups",
     "meter",
+    "notify",
     "review",
     "personas",
     "litellm",
@@ -723,6 +724,28 @@ class MeterConfig(_Open):
         return self
 
 
+class NotifyConfig(_Open):
+    """Local commands a push notification may name (cabal issue 482): `[notify]`.
+
+    `commands` maps a name to an argv. A dispatch picks one by name, as
+    `taskPushNotificationConfig.url = "cabal:command/<name>"`, and can never
+    pass an argv of its own. Each element may use `{task_id}`, `{state}` and
+    `{subscriber}`; cabal runs the command when the task settles, the way the
+    review engine runs `notify_command`, and counts the notice delivered only
+    when it exits 0. One that doesn't is run again after the next restart.
+    """
+
+    commands: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("commands")
+    @classmethod
+    def _non_empty_argv(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        for name, argv in value.items():
+            if not argv or not all(isinstance(a, str) for a in argv):
+                raise ValueError(f"[notify.commands] {name!r} must be a non-empty list of strings")
+        return value
+
+
 class IdentityConfig(_Open):
     cabal: CabalConfig = Field(default_factory=CabalConfig)
     personas: dict[str, PersonaConfig] = Field(default_factory=dict)
@@ -738,6 +761,7 @@ class IdentityConfig(_Open):
     # the first member with nothing running.
     groups: dict[str, list[str]] = Field(default_factory=dict)
     meter: MeterConfig = Field(default_factory=MeterConfig)
+    notify: NotifyConfig = Field(default_factory=NotifyConfig)
 
 
 def load_identity(path: str | Path) -> IdentityConfig:

@@ -135,6 +135,11 @@ class Conversation(Base):
     # While it waits, `target_agent` is the member it was addressed through;
     # the Scheduler moves it to the first idle member when it starts the task.
     target_group: Mapped[str | None] = mapped_column(String)
+    # cabal issue 482 — the task that was running when this one was dispatched
+    # from inside it: a child dispatch. A task is settled only when it and every
+    # child under it have ended (`core/subscriptions.py`). Not a foreign key: the
+    # parent may be a task this cabal didn't record (an in-process fan-out leg).
+    parent_task_id: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )
@@ -157,6 +162,66 @@ class Conversation(Base):
         ),
         Index("idx_conversations_state", "state"),
         Index("idx_conversations_schedule", "state", "not_before"),
+        Index(
+            "idx_conversations_parent",
+            "parent_task_id",
+            sqlite_where=text("parent_task_id IS NOT NULL"),
+        ),
+    )
+
+
+# ---------- task_subscriptions (cabal issue 482) ----------------------------
+
+
+class TaskSubscription(Base):
+    """A dispatcher's request to be told when a task settles: A2A v1.0
+    `taskPushNotificationConfig`, stored against cabal's own task store.
+
+    `kind` is `agent` (the notice goes to the cabal agent `target` as a new
+    task in `context_id`) or `command` (cabal runs the `[notify.commands]`
+    entry named `target`). `claims_json` holds the dispatcher's claims, never a
+    token, and is re-checked for revocation when the notice is sent, as
+    `conversations.schedule_json` is (issue 406).
+
+    `state` is `pending` until the task settles, then `due` until the notice
+    is accepted, or `failed` when an attempt failed in a way only a restart
+    retries. An accepted notice for an ended task deletes the row; one for
+    `input-required` puts it back to `pending`. `settle_key` names the settle
+    the row is due for and `delivered_key` the last one accepted, so one
+    settle is delivered once however many times it is noticed.
+    """
+
+    __tablename__ = "task_subscriptions"
+    __table_args__ = (
+        UniqueConstraint("task_id", "subscriber", name="uq_task_subscriptions_pair"),
+        UniqueConstraint("task_id", "config_id", name="uq_task_subscriptions_config"),
+        Index("ix_task_subscriptions_state", "state"),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        String, ForeignKey("conversations.task_id", ondelete="CASCADE"), nullable=False
+    )
+    # The config's `id` as the client sees it: its own, or `id` when it sent none.
+    config_id: Mapped[str] = mapped_column(String, nullable=False)
+    subscriber: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    target: Mapped[str] = mapped_column(String, nullable=False)
+    url: Mapped[str] = mapped_column(String, nullable=False)
+    context_id: Mapped[str | None] = mapped_column(String)
+    token: Mapped[str | None] = mapped_column(String)
+    claims_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False, default="pending")
+    settle_key: Mapped[str | None] = mapped_column(String)
+    settled_state: Mapped[str | None] = mapped_column(String)
+    delivered_key: Mapped[str | None] = mapped_column(String)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
 
 
