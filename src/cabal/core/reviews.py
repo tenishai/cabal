@@ -1,9 +1,14 @@
 """Review runs: one review of one pull-request head (cabal issue 399).
 
-A run is keyed by (repo, pr, sha), so a head is reviewed at most once: asking
-again for the same head returns the run already there. Its steps are the seats
-in order, e.g. Temperance's pre-pass, then Prudence. This module only records
-runs; the engine that claims and drives them is a later step.
+A run is keyed by (repo, pr, sha), so a head has one run: asking again for the
+same head returns the run already there. Its steps are the seats in order, e.g.
+Temperance's pre-pass, then Prudence. This module only records runs; the engine
+that claims and drives them is a later step.
+
+A run that ended `failed` gave no verdict on the code: the review set broke (a
+seat cut off, wedged, or handed a brief it couldn't read). `retry_run` queues
+that head again as the next round of the same run (issue 505). Every other
+ended state (`approved`, `changes`, `stopped`, `merged`, ...) is final.
 
 Every write moves `version`. A writer passes the version it read and the update
 is refused if the row moved since (`StaleRun`), the same conditional update
@@ -33,6 +38,8 @@ RUN_STATES = frozenset(
 )
 # A run in one of these can still be canceled; the rest have ended.
 OPEN_STATES = frozenset({"queued", "running", "merging"})
+# A run that ended in one of these can be queued again at its head (issue 505).
+RETRYABLE_STATES = frozenset({"failed"})
 # base_update: the merge gate queued it after a base update changed the PR's diff (issue 499).
 TRIGGERS = frozenset({"cli", "label", "base_update"})
 
@@ -92,17 +99,27 @@ async def create_run(
     seats: list[str] | None = None,
     requested_by: str | None = None,
     trigger: str = "cli",
+    retry_failed: bool = False,
 ) -> tuple[ReviewRun, bool]:
     """Queue a review of `repo#pr` at `sha`. Returns (run, created): asking
-    for a head that already has a run returns that run and False, whatever
-    state it is in. A head reviewed once is not reviewed again; a new head
-    (the author's fix) is a new run."""
+    for a head that already has a run returns that run and False. A head that
+    got a verdict is not reviewed again; a new head (the author's fix) is a new
+    run. With `retry_failed`, a head whose run ended `failed` is queued again as
+    that run's next round (`retry_run`) and `created` is True; another writer
+    retrying it first leaves this call with the run and False."""
     seats = list(seats) if seats else list(DEFAULT_SEATS)
     validate(repo, pr, sha, seats)
     if trigger not in TRIGGERS:
         raise InvalidRun(f"trigger must be one of {sorted(TRIGGERS)}")
     existing = await find_run(session, repo, pr, sha)
     if existing is not None:
+        if retry_failed and existing.state in RETRYABLE_STATES:
+            try:
+                return await retry_run(session, existing, requested_by=requested_by, trigger=trigger), True
+            except StaleRun:
+                # Someone else moved it between our read and the update: theirs stands.
+                again = await _reread(session, existing.id)
+                return (again if again is not None else existing), False
         return existing, False
     run = ReviewRun(
         id=str(uuid.uuid4()),
@@ -131,6 +148,100 @@ async def create_run(
         return raced, False
     log.info("review.queued", run_id=run.id, repo=repo, pr=pr, sha=sha, seats=seats)
     return run, True
+
+
+async def _reread(session: AsyncSession, run_id: str) -> ReviewRun | None:
+    """The run as the database has it now, not as this session last saw it."""
+    result = await session.execute(
+        select(ReviewRun)
+        .where(ReviewRun.id == run_id)
+        .options(selectinload(ReviewRun.steps))
+        .execution_options(populate_existing=True)
+    )
+    return result.scalar_one_or_none()
+
+
+async def retry_run(
+    session: AsyncSession,
+    run: ReviewRun,
+    *,
+    requested_by: str | None = None,
+    trigger: str = "cli",
+) -> ReviewRun:
+    """Queue a run that ended `failed` again at the same head (issue 505).
+
+    The run keeps its id, sha and seats; (repo, pr, sha) is unique, so the
+    retry is the same row at the next round, not a second row. It goes back to
+    `queued` with its `round` one higher, and each step to `pending`. What each
+    step did in the failed round is kept in its outcome under `earlier`, so
+    `show` still has it.
+
+    Raises InvalidRun for a run in any other state: a verdict (`approved`,
+    `changes`) is final for its head, and an open run is still going. Raises
+    StaleRun if another writer moved the run since it was read, so two retries
+    of one head queue it once."""
+    if trigger not in TRIGGERS:
+        raise InvalidRun(f"trigger must be one of {sorted(TRIGGERS)}")
+    if run.state not in RETRYABLE_STATES:
+        if run.state in OPEN_STATES:
+            raise InvalidRun(f"run {run.id} is still {run.state}; only a failed run is retried")
+        raise InvalidRun(
+            f"run {run.id} ended {run.state}, which is final for {run.sha[:12]}; "
+            "only a failed run is retried. Push a new head to review again"
+        )
+    failed_round, failed_reason = run.round, run.reason
+    now = datetime.now(UTC)
+    moved = await session.execute(
+        update(ReviewRun)
+        .where(ReviewRun.id == run.id, ReviewRun.version == run.version, ReviewRun.state == run.state)
+        .values(
+            state="queued",
+            reason=None,
+            round=failed_round + 1,
+            requested_by=requested_by,
+            trigger=trigger,
+            version=run.version + 1,
+            updated_at=now,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if moved.rowcount != 1:  # type: ignore[attr-defined]
+        raise StaleRun(f"review run {run.id} moved since version {run.version}")
+    for step in run.steps:
+        outcome = dict(step.outcome or {})
+        earlier = list(outcome.pop("earlier", []))
+        if step.state != "pending" or outcome:
+            earlier.append({"round": failed_round, "state": step.state, "task_id": step.task_id, "outcome": outcome})
+        await session.execute(
+            update(ReviewStep)
+            .where(ReviewStep.run_id == run.id, ReviewStep.idx == step.idx)
+            .values(
+                state="pending", sha=None, task_id=None, workspace=None, started_at=None, finished_at=None,
+                outcome={"earlier": earlier} if earlier else None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+    log.info(
+        "review.retry_queued", run_id=run.id, repo=run.repo, pr=run.pr, sha=run.sha,
+        round=failed_round + 1, failed_reason=failed_reason, requested_by=requested_by,
+    )
+    again = await _reread(session, run.id)
+    assert again is not None
+    return again
+
+
+async def latest_run(session: AsyncSession, repo: str, pr: int) -> ReviewRun | None:
+    """The newest run of `repo#pr`, at whatever head, or None. `created_at`
+    has whole seconds, so two runs queued in one second are told apart by
+    `updated_at`."""
+    result = await session.execute(
+        select(ReviewRun)
+        .where(ReviewRun.repo == repo, ReviewRun.pr == pr)
+        .order_by(ReviewRun.created_at.desc(), ReviewRun.updated_at.desc(), ReviewRun.id.desc())
+        .limit(1)
+        .options(selectinload(ReviewRun.steps))
+    )
+    return result.scalar_one_or_none()
 
 
 async def list_runs(
