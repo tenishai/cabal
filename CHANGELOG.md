@@ -10,6 +10,10 @@ Pull requests and issues are in tenishai/cabal.
 
 - **A way to reach liminal's operator-only tools** (#453). `documents.refresh`, `code.refresh` and `patterns.record` need a token holding `operator` and `dispatch` scope aimed at liminal, and no cabal route minted one. `POST /auth/liminal-operator-token` (and `cbl token liminal-operator`) exchanges the operator's own token for a fifteen-minute gateway token of that shape; it can't be renewed, and `mint-service` still refuses operator scope (#403). It is aimed at the configured gateway audience (`[liminal] jwt_aud`).
 
+### Fixed
+
+- **A timed-out `github_review` seat reads the review she already posted** (#500). Her outcome was read only once her task ended, so a seat that posted her review and then ran past `step_timeout_s` was retried and, on a second timeout, failed the run although her approval was on GitHub. Before such a seat times out, and before its retry dispatches, the engine now reads the PR's reviews once: a review by `review_logins[seat]` at the run's sha is her outcome (APPROVED passes, CHANGES_REQUESTED ends the run as `changes`), and the step's outcome records `read_after: timeout` or `retry`. The still-running task is aborted. A review at another sha, or a GitHub error on this read, leaves today's retry and failure path unchanged. A first attempt still dispatches when a review at the sha already exists.
+
 ### Security
 
 - **`GET /admin/secrets` pairs scope with audience** (#453). It accepted any token whose audience was `cabal-core` or the gateway's and whose scope held `operator` or `secrets-fetch`, each checked on its own, so a gateway-audience token with operator scope could read every persona's secrets. Operator scope now counts only on a `cabal-core` token; a gateway-audience token needs `secrets-fetch`.
