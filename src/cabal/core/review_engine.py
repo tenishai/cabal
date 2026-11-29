@@ -22,7 +22,9 @@ Collecting a seat depends on its kind (`seat_kinds`):
   exit code are not read.
 
 A seat that fails (dispatch error, no verdict, timeout) is retried once, then
-fails the run. A GitHub read the step needs that fails with a 4xx (not 429) is
+fails the run. A github_review seat's reviews are read once more before it
+times out and before its retry dispatches (issue 500): a review she already
+posted at the sha is her outcome, as if her task had ended. A GitHub read the step needs that fails with a 4xx (not 429) is
 such a failure; an outage (5xx, 429, network) is waited out for at most
 `step_timeout_s`, then is one too. A timed-out seat's task is aborted before
 the retry. When a run ends, `cleanup_command` and `notify_command` run.
@@ -902,6 +904,14 @@ class ReviewEngine:
             await self._end_step(snap, "stopped", {"head": head})
             await self._finish(snap, "stopped", f"head moved to {head[:12]}")
             return
+        if step.attempts > 0:
+            # A retry: an earlier attempt that ran slow may have posted her review
+            # since it was given up on (issue 500). Take it rather than start a
+            # second full review of the same sha.
+            late = await self._posted_review(snap)
+            if late is not None:
+                await self._collect_review(snap, late, read_after="retry")
+                return
         notes = ""
         if self._kind(step.seat) == "github_review":
             notes = await self._round_notes(snap, step.seat)
@@ -1043,9 +1053,16 @@ class ReviewEngine:
         if row is not None and row.state in _LIVE_TASK:
             started = _aware(step.started_at)
             if started is not None and (now - started).total_seconds() > self._cfg.step_timeout_s:
-                # Stop the seat first, so the retry doesn't run beside it (two
+                # A github_review seat may have posted her review and still be
+                # winding down (issue 500): her review is the outcome, not the
+                # task's end. Read it once before giving up on her.
+                late = await self._posted_review(snap)
+                # Stop the seat either way, so a retry doesn't run beside it (two
                 # reviews posted on one PR).
-                self.abort_task(step.task_id, "review step timed out")
+                self.abort_task(step.task_id, "review posted" if late else "review step timed out")
+                if late is not None:
+                    await self._collect_review(snap, late, read_after="timeout")
+                    return
                 await self._step_failed(snap, f"no outcome within {self._cfg.step_timeout_s:.0f}s", step.workspace)
             return
         kind = self._kind(step.seat)
@@ -1072,13 +1089,44 @@ class ReviewEngine:
         if found is None:
             await self._step_failed(snap, f"no review by {login or '?'} at {snap.sha[:12]}", step.workspace)
             return
-        outcome = {"verdict": found.state, "review_id": found.review_id}
+        await self._collect_review(snap, found)
+
+    async def _collect_review(self, snap: _Snapshot, found: Review, read_after: str | None = None) -> None:
+        """A github_review seat's review at the run's sha is her outcome:
+        APPROVED passes, CHANGES_REQUESTED ends the run as `changes`.
+        `read_after` records a review taken on the timeout or retry path
+        (issue 500) rather than after her task ended."""
+        outcome: dict[str, Any] = {"verdict": found.state, "review_id": found.review_id}
+        if read_after is not None:
+            outcome["read_after"] = read_after
+        await self._end_step(snap, "passed", outcome)
         if found.state == "CHANGES_REQUESTED":
-            await self._end_step(snap, "passed", outcome)
             await self._finish(snap, "changes", None)
             return
-        await self._end_step(snap, "passed", outcome)
         await self._advance_after(snap)
+
+    async def _posted_review(self, snap: _Snapshot) -> Review | None:
+        """The review a github_review seat has already posted at the run's sha,
+        read once on the timeout and retry paths (issue 500). None for any other
+        seat kind, a seat with no login, no such review, or a read that failed:
+        this read only spares a retry, so a GitHub error leaves the step to
+        today's timeout and retry handling instead of holding it."""
+        step = snap.step
+        assert step is not None
+        if self._kind(step.seat) != "github_review":
+            return None
+        login = self._cfg.review_logins.get(step.seat)
+        if not login:
+            return None
+        try:
+            reviews = await self._gh.reviews(snap.repo, snap.pr)
+        except Exception as exc:  # noqa: BLE001 -- a courtesy read, never a gate
+            log.warning("review.reviews_unreadable", run_id=snap.run_id, error=repr(exc))
+            return None
+        found = review_at(reviews, login, snap.sha)
+        if found is not None:
+            log.info("review.late_review", run_id=snap.run_id, seat=step.seat, review_id=found.review_id)
+        return found
 
     async def _advance_after(self, snap: _Snapshot) -> None:
         assert snap.step is not None
