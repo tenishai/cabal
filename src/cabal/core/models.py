@@ -202,7 +202,7 @@ class TaskSubscription(Base):
     task_id: Mapped[str] = mapped_column(
         String, ForeignKey("conversations.task_id", ondelete="CASCADE"), nullable=False
     )
-    # The config's `id` as the client sees it: its own, or `id` when it sent none.
+    # The config's `id` as the client sees it: its own, or this row's `id` when it sent none.
     config_id: Mapped[str] = mapped_column(String, nullable=False)
     subscriber: Mapped[str] = mapped_column(String, nullable=False)
     kind: Mapped[str] = mapped_column(String, nullable=False)

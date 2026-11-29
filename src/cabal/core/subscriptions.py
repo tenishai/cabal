@@ -38,7 +38,8 @@ the task settles, cabal tells the subscriber once.
   `fail_interrupted`, the Scheduler's ends, CancelTask on a paused task), and
   the app hangs `settle_soon` there. A delivery pass also runs whenever a task
   leaves the running list (`deliver_soon` on `RunningTasks.on_remove`), since
-  that is when a busy subscriber or a detached slot comes free.
+  a busy subscriber may be free now, and whenever a detached run ends
+  (`deliver_soon` on `DetachedTasks.on_finished`), since a slot is free.
 - **Restart.** `Notifier.sweep()` runs at startup, after the interrupted-task
   sweep: it settles every pending subscription whose task has settled (a
   settle the last process never got to, or a run the drain cut off), and
@@ -450,8 +451,9 @@ class Notifier:
 
     def deliver_soon(self, *_: Any) -> None:
         """A delivery pass, from sync code (a `RunningTasks.on_remove`
-        listener: a subscriber may have just come free). Passes asked for
-        before one starts are run as one."""
+        listener: a subscriber may have just come free; a
+        `DetachedTasks.on_finished` listener: a slot is free). Passes asked
+        for before one starts are run as one."""
         if self._stopped or self._deliver_queued:
             return
         self._deliver_queued = True

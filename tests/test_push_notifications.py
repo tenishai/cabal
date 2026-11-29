@@ -2,8 +2,8 @@
 
 Every app here is the real one, started through its lifespan, so the
 Notifier is the one the lifespan builds: settled by the Bookkeeper's
-`on_end`, given a delivery pass whenever a task leaves the running list, and
-swept at startup. There is no poll. An `identity.toml` in the test's directory
+`on_end`, given a delivery pass whenever a task leaves the running list or a
+detached run ends, and swept at startup. There is no poll. An `identity.toml` in the test's directory
 names the `wake` command, and `review_engine.run_command` is replaced by a
 recorder so no process is started.
 """

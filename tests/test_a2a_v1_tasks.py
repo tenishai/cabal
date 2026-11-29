@@ -412,7 +412,7 @@ async def test_cancel_task_malformed_params(app: FastAPI, client: AsyncClient, p
     "method, code",
     [
         # Push notification configs (issue 482): each needs a taskId (Create
-        # a url too, the others an id).
+        # a url too, Get and Delete an id).
         ("CreateTaskPushNotificationConfig", -32602),
         ("GetTaskPushNotificationConfig", -32602),
         ("ListTaskPushNotificationConfigs", -32602),

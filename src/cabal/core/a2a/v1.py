@@ -288,8 +288,9 @@ class ListTaskPushNotificationConfigsRequestV1(_V1):
 
 class ListTaskPushNotificationConfigsResponseV1(_V1):
     configs: list[TaskPushNotificationConfigV1]
-    # "" on the final page. A task has one subscription per subscriber, so
-    # there is only ever one page.
+    # "" on the final page. List returns every subscription on the task at
+    # once (a task has at most one per subscriber), so there is only ever one
+    # page: pageSize and pageToken are accepted and not applied.
     next_page_token: str = ""
 
 
