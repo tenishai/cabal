@@ -761,3 +761,15 @@ async def test_push_notif_fail_interrupted_announces_each_task_it_ends(papp: Fas
     assert await bookkeeper.fail_interrupted() == 1
     row = await _row(papp, "cut-off")
     assert seen == ["cut-off"] and row is not None and row.state == "failed"
+
+
+@pytest.mark.asyncio
+async def test_push_notif_idle_returns_when_a_job_is_done_but_not_yet_discarded(papp: FastAPI) -> None:
+    """A finished job whose done-callback hasn't run yet: idle (and so the
+    app's shutdown) must not spin on it."""
+    notifier: Notifier = papp.state.notifier
+    finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    finished.set_result(None)
+    notifier._pending.add(finished)  # type: ignore[arg-type]
+    await notifier.idle()
+    assert notifier._pending == set()

@@ -500,8 +500,8 @@ async def _send_message(
     # The child link and the subscription are written with the task's row, in
     # its transaction (issue 482): a dispatch refused before the row is
     # written stores neither, and the run's end always finds them.
-    bookkeeper = request.app.state.bookkeeper
-    if parent is not None or push is not None:
+    bookkeeper = request.app.state.bookkeeper if parent is not None or push is not None else None
+    if bookkeeper is not None:
         bookkeeper.stage(task.id, Staged(parent_task_id=parent, push=push, claims=verified))
     try:
         try:
@@ -530,7 +530,8 @@ async def _send_message(
                 detached.release()  # the reserved slot did not become a run
             raise
         finally:
-            bookkeeper.unstage(task.id)
+            if bookkeeper is not None:
+                bookkeeper.unstage(task.id)
     except (AgentNotFoundError, ConfigurationError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except CallerJWTError as exc:

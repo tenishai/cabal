@@ -422,9 +422,15 @@ class Notifier:
         await self.idle()
 
     async def idle(self) -> None:
-        """Wait for every settle and delivery pass started here to finish."""
+        """Wait for every settle and delivery pass started here to finish,
+        including any one of them starts. The finished ones are dropped here,
+        not left to their done-callbacks: awaiting jobs that are all done
+        doesn't yield to the loop, so those callbacks wouldn't run and this
+        would spin."""
         while self._pending:
-            await asyncio.gather(*list(self._pending), return_exceptions=True)
+            jobs = list(self._pending)
+            await asyncio.gather(*jobs, return_exceptions=True)
+            self._pending.difference_update(jobs)
 
     def _spawn(self, job: Awaitable[Any], name: str) -> None:
         try:
