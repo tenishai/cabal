@@ -545,8 +545,9 @@ def changes_requested(reviews: Sequence[Review], sha: str) -> str | None:
 
 
 def _hunks(patch: str) -> list[str]:
-    """A patch without its hunk headers' line numbers: a base change above a hunk
-    moves the hunk, and that alone isn't a change to the PR's own diff."""
+    """A patch with each hunk header reduced to a bare ``@@``: a base change above a
+    hunk moves it, and that alone isn't a change to the PR's own diff. The header's
+    counts and trailing function context go too; the hunk body still pins both."""
     return ["@@" if line.startswith("@@") else line for line in patch.split("\n")]
 
 
@@ -554,8 +555,8 @@ def diff_change(before: PrDiff, after: PrDiff) -> str | None:
     """How the PR's own diff differs between two heads, or None if it doesn't.
 
     Equal means: the same files, each with the same status, the same old path,
-    and the same hunk bodies (added, removed and context lines). Only hunk line
-    numbers may differ. Whatever can't be compared counts as a difference: a
+    and the same hunk bodies (added, removed and context lines). Hunk headers
+    aren't compared at all. Whatever can't be compared counts as a difference: a
     file list GitHub cut short, or a file it sent no patch for."""
     if not (before.complete and after.complete):
         return f"GitHub lists only {COMPARE_FILE_CAP} files of the diff, so it can't be compared"

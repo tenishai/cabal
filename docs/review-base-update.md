@@ -49,7 +49,7 @@ flowchart TD
 
 The approval covers the PR's change. "The diff at a head" is GitHub's three-dot compare from the base branch to that head: the diff from their merge-base to the head, which is the PR's Files tab. At `A`, the merge-base is the old one. At `M`, it is the base tip that was merged in. So the two diffs are what the PR changes before the merge and after it.
 
-`diff_change` calls them equal when they have the same files, and each file has the same status, the same old path on a rename, and the same hunk bodies (added, removed and context lines). It ignores only the line numbers in hunk headers, because a base change above a hunk moves the hunk without changing it. A base change next to a hunk changes its context lines, and the diff then differs.
+`diff_change` calls them equal when they have the same files, and each file has the same status, the same old path on a rename, and the same hunk bodies (added, removed and context lines). It doesn't compare hunk headers at all (line numbers, counts or the function context after the closing `@@`), because a base change above a hunk moves the hunk without changing it, and the counts follow from the body. A base change next to a hunk changes its context lines, and the diff then differs.
 
 What can't be compared counts as a difference, which re-queues a review instead of merging. That covers a file list GitHub cut at 300 files, and a file GitHub sent no patch for (a binary, or a file too large to show). Pure renames and mode changes have no changes and no patch. They compare by status and old path.
 
