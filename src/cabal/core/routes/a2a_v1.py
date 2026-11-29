@@ -24,13 +24,15 @@ with `WWW-Authenticate: Bearer`). Then:
   caller is told when the task settles (issue 482, `core/subscriptions.py`).
   The url names a cabal agent (`cabal:agent/<name>`) or a command the operator
   named in `[notify.commands]` (`cabal:command/<name>`); any other url gets
-  PushNotificationNotSupportedError (-32003). The subscription is stored only
-  once the dispatch is accepted, and an answer to a paused task that carries
-  one replaces the subscriber's earlier one. `GetTaskPushNotificationConfig`,
+  PushNotificationNotSupportedError (-32003). The subscription is written in
+  the same transaction as the task's row (`Bookkeeper.stage`), so a refused
+  dispatch stores none, and an answer to a paused task that carries one
+  replaces the subscriber's earlier one. `CreateTaskPushNotificationConfig`
+  adds one to a task that hasn't settled, and `GetTaskPushNotificationConfig`,
   `ListTaskPushNotificationConfigs` and `DeleteTaskPushNotificationConfig`
-  read and remove a task's subscriptions, for whoever may see the task.
-  `CreateTaskPushNotificationConfig` returns UnsupportedOperationError: a
-  subscription is made with the dispatch it belongs to.
+  read and remove a task's subscriptions, all for whoever may see the task.
+  Create on a task that has settled gets UnsupportedOperationError, as any
+  other change to an ended task does.
 - `SendStreamingMessage` and `SubscribeToTask` return UnsupportedOperationError
   (-32004): streaming is off in the first cut (#275). `GetExtendedAgentCard`
   returns it too (#270).
@@ -102,6 +104,7 @@ from cabal.core.a2a.v1_errors import (
 )
 from cabal.core.a2a.version import is_v1, requested_version
 from cabal.core.auth.keys import load_active_signing_key
+from cabal.core.broker.bookkeeping import Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
@@ -120,7 +123,7 @@ from cabal.core.routes._dispatch_auth import (
     task_reader,
     verify_caller,
 )
-from cabal.core.scheduler import cancel_scheduled, group_members, parse_not_before
+from cabal.core.scheduler import announce_end, cancel_scheduled, group_members, parse_not_before
 
 log = structlog.get_logger(__name__)
 
@@ -330,13 +333,7 @@ async def v1_jsonrpc(
     if method == "DeleteTaskPushNotificationConfig":
         return await _delete_push_config(request, agent_name, raw_token, request_id, params)
     if method == "CreateTaskPushNotificationConfig":
-        return _error(
-            request_id,
-            a2a_error(
-                UNSUPPORTED_OPERATION,
-                message="subscribe with the dispatch: SendMessage configuration.taskPushNotificationConfig",
-            ),
-        )
+        return await _create_push_config(request, agent_name, raw_token, request_id, params)
     if method == "GetExtendedAgentCard":
         return _error(
             request_id,
@@ -500,7 +497,12 @@ async def _send_message(
                 ),
             ),
         )
-    recorded = True
+    # The child link and the subscription are written with the task's row, in
+    # its transaction (issue 482): a dispatch refused before the row is
+    # written stores neither, and the run's end always finds them.
+    bookkeeper = request.app.state.bookkeeper
+    if parent is not None or push is not None:
+        bookkeeper.stage(task.id, Staged(parent_task_id=parent, push=push, claims=verified))
     try:
         try:
             if not_before is not None:
@@ -508,18 +510,14 @@ async def _send_message(
                     target_agent=agent_name, task=task, caller_jwt=token,
                     not_before=not_before, claims=schedule_claims, target_group=group,
                 )
-                recorded = await _record_dispatch(request, response.id, parent, push, verified)
             elif detach:
                 # The start phase runs here, so auth is checked and the task's
                 # row exists before the reply; the run phase goes to the
-                # registry and the client polls GetTask (#277). The child link
-                # and the subscription are stored before the run starts, so
-                # the run's end always finds them.
+                # registry and the client polls GetTask (#277).
                 started, run = await request.app.state.dispatch_router.start_detached(
                     target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
                     caller_claims=schedule_claims,
                 )
-                recorded = await _record_dispatch(request, started.id, parent, push, verified)
                 detached.spawn(started.id, run)
                 response = started
             else:
@@ -527,12 +525,12 @@ async def _send_message(
                     target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
                     caller_claims=schedule_claims,
                 )
-                recorded = await _record_dispatch(request, response.id, parent, push, verified)
-                _settle(request, response.id)
         except BaseException:
             if reserve:
                 detached.release()  # the reserved slot did not become a run
             raise
+        finally:
+            bookkeeper.unstage(task.id)
     except (AgentNotFoundError, ConfigurationError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except CallerJWTError as exc:
@@ -543,15 +541,6 @@ async def _send_message(
         return _error(request_id, a2a_error(UNSUPPORTED_OPERATION, message=str(exc)))
     except DispatchError as exc:
         return _error(request_id, jsonrpc_error(INTERNAL_ERROR, str(exc)))
-    if not recorded:
-        return _error(
-            request_id,
-            jsonrpc_error(
-                INTERNAL_ERROR,
-                f"task {response.id} was accepted, but its push notification config could not be "
-                "stored; read the task with GetTask",
-            ),
-        )
 
     v1_task = task_to_v1(
         response,
@@ -578,39 +567,9 @@ def _push_requested(
         return _params_error(request_id, str(exc))
 
 
-async def _record_dispatch(
-    request: Request,
-    task_id: str,
-    parent: str | None,
-    push: subscriptions.Requested | None,
-    claims: dict[str, Any],
-) -> bool:
-    """Store an accepted dispatch's parent and subscription. False if that
-    failed; the task itself is accepted either way."""
-    if parent is None and push is None:
-        return True
-    try:
-        async with open_session(request.app.state.sessionmaker) as session:
-            if parent is not None:
-                # updated_at is kept: this records where the task came from, not a change of state.
-                await session.execute(
-                    update(Conversation)
-                    .where(Conversation.task_id == task_id)
-                    .values(parent_task_id=parent, updated_at=Conversation.updated_at)
-                )
-            if push is not None:
-                await subscriptions.subscribe(session, task_id=task_id, req=push, claims=claims)
-    except Exception as exc:  # noqa: BLE001 -- the dispatch stands; the caller is told
-        log.warning("push.subscribe_failed", task_id=task_id, error=repr(exc))
-        return False
-    return True
-
-
 def _settle(request: Request, task_id: str) -> None:
-    """Tell the notifier a write may have ended `task_id`'s turn (issue 482)."""
-    notifier = getattr(request.app.state, "notifier", None)
-    if notifier is not None:
-        notifier.settle_soon(task_id)
+    """Announce that a write may have ended `task_id`'s turn (issue 482)."""
+    announce_end(request.app.state, task_id)
 
 
 def _owner_filter(claims: dict[str, Any]) -> tuple[bool, str | None]:
@@ -1080,8 +1039,10 @@ async def _cancel_task(
     if row.state == "scheduled":
         # Not started yet (cabal issue 406). If the Scheduler claimed it in
         # the meantime, it is running now: cancel it as a running task.
-        if await cancel_scheduled(request.app.state.sessionmaker, row.task_id):
-            _settle(request, row.task_id)
+        if await cancel_scheduled(
+            request.app.state.sessionmaker, row.task_id,
+            on_end=lambda task_id: announce_end(request.app.state, task_id),
+        ):
             refreshed = await _load_row(request, row.task_id)
             assert refreshed is not None
             return _result(request_id, _row_to_v1(refreshed))
@@ -1136,6 +1097,51 @@ async def _push_task(
     if row is None or not _visible(row, agent_name, claims, request.app.state):
         return _error(request_id, a2a_error(TASK_NOT_FOUND))
     return row
+
+
+async def _create_push_config(
+    request: Request, agent_name: str, raw_token: str, request_id: Any, params: Any
+) -> JSONResponse:
+    """Subscribe to a task that hasn't settled yet (PUSH-CREATE-001). The
+    same rules as a subscription sent with the dispatch: the same targets, and
+    one the subscriber already holds on the task is replaced."""
+    if not isinstance(params, dict):
+        return _params_error(request_id, "CreateTaskPushNotificationConfig params must be an object")
+    try:
+        cfg = TaskPushNotificationConfigV1.model_validate(params)
+    except ValidationError as exc:
+        return _params_error(request_id, f"invalid CreateTaskPushNotificationConfig params: {exc.error_count()} error(s)")
+    if _tenant_mismatch(cfg.tenant, agent_name):
+        return _params_error(request_id, f"tenant {cfg.tenant!r} does not match the path")
+    if not cfg.task_id:
+        return _params_error(request_id, "CreateTaskPushNotificationConfig needs taskId")
+    claims = await task_reader(request, raw_token, agent_name)
+    if isinstance(claims, DispatchRefusal):
+        return _refuse(claims, request_id)
+    row = await _load_row(request, cfg.task_id)
+    if row is None or not _visible(row, agent_name, claims, request.app.state):
+        return _error(request_id, a2a_error(TASK_NOT_FOUND))
+    async with open_session(request.app.state.sessionmaker) as session:
+        fresh = await session.get(Conversation, row.task_id)
+        assert fresh is not None
+        if await subscriptions.is_settled(session, fresh):
+            # Nothing is left to tell: as for any change to an ended task.
+            return _error(
+                request_id,
+                a2a_error(
+                    UNSUPPORTED_OPERATION,
+                    message=f"the task is {fresh.state} and has settled; there is nothing left to notify",
+                ),
+            )
+    asked = _push_requested(request, cfg, request_id)
+    if isinstance(asked, JSONResponse):
+        return asked
+    async with open_session(request.app.state.sessionmaker) as session:
+        sub = await subscriptions.subscribe(session, task_id=row.task_id, req=asked, claims=claims)
+        wire = subscriptions.config_of(sub).to_wire()
+    # It may have settled between the check and the write: settle is a no-op otherwise.
+    _settle(request, row.task_id)
+    return _result(request_id, wire)
 
 
 async def _get_push_config(

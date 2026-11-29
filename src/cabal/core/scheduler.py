@@ -28,6 +28,7 @@ Declared background work, in the shape cabal issue 260 asks for:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -77,11 +78,20 @@ def _ended(task: Task, state: str, text: str) -> dict[str, Any]:
     ).model_dump(by_alias=True, exclude_none=True)
 
 
+def announce_end(app_state: Any, task_id: str) -> None:
+    """Announce that `task_id` may have settled (cabal issue 482), through
+    the Bookkeeper's `on_end` hook. Call it after the end state is committed."""
+    bookkeeper = getattr(app_state, "bookkeeper", None)
+    if bookkeeper is not None:
+        bookkeeper.ended(task_id)
+
+
 async def _end_row(
     session: AsyncSession, row: Conversation, *, from_state: str, state: str, text: str, event: str
 ) -> bool:
     """Move `row` from `from_state` to an end state, only if it is still in
-    `from_state`. True if this call did it."""
+    `from_state`. True if this call did it. It writes in the caller's
+    transaction, so the caller calls `announce_end` once that has committed."""
     stored = Task.model_validate(row.result_json) if row.result_json else Task(
         id=row.task_id, status=TaskStatus(state="submitted")
     )
@@ -96,9 +106,12 @@ async def _end_row(
     return True
 
 
-async def cancel_scheduled(sessionmaker: async_sessionmaker, task_id: str) -> bool:
+async def cancel_scheduled(
+    sessionmaker: async_sessionmaker, task_id: str, *, on_end: Callable[[str], None] | None = None
+) -> bool:
     """CancelTask on a task that hasn't started. False if it started (or
-    ended) in the meantime, so the caller falls back to the running path."""
+    ended) in the meantime, so the caller falls back to the running path.
+    `on_end` is called with the task id once the cancel has committed."""
     async with open_session(sessionmaker) as session:
         row = await session.get(Conversation, task_id)
         if row is None or row.state != SCHEDULED:
@@ -109,6 +122,8 @@ async def cancel_scheduled(sessionmaker: async_sessionmaker, task_id: str) -> bo
         )
     if done:
         log.info("schedule.canceled", task_id=task_id)
+        if on_end is not None:
+            on_end(task_id)
     return done
 
 
@@ -227,11 +242,13 @@ class Scheduler:
 
     async def _fail(self, row: Conversation, why: str) -> None:
         async with open_session(self._state.sessionmaker) as session:
-            await _end_row(
+            done = await _end_row(
                 session, row, from_state="submitted", state="failed",
                 text=f"the scheduled task could not start: {why}", event="dispatch_schedule_failed",
             )
         log.warning("schedule.start_failed", task_id=row.task_id, reason=why)
+        if done:
+            announce_end(self._state, row.task_id)
 
     async def _unclaim(self, row: Conversation) -> None:
         async with open_session(self._state.sessionmaker) as session:

@@ -1,10 +1,11 @@
 """Push notifications as stored subscriptions (cabal issue 482).
 
-The app's lifespan doesn't start a Notifier on this branch (see the PR's
-hand-off), so each test wires one the way the lifespan would: on
-`app.state.notifier`, with its `settle_soon` on the detached registry's
-`on_finished`. The loop isn't started; tests call `tick()` and `sweep()`
-themselves so each step is deterministic.
+Every app here is the real one, started through its lifespan, so the
+Notifier is the one the lifespan builds: settled by the Bookkeeper's
+`on_end`, given a delivery pass whenever a task leaves the running list, and
+swept at startup. There is no poll. An `identity.toml` in the test's directory
+names the `wake` command, and `review_engine.run_command` is replaced by a
+recorder so no process is started.
 """
 
 from __future__ import annotations
@@ -87,13 +88,13 @@ class _Commands:
         return self.rc, "", "boom" if self.rc else ""
 
 
-def _wire(app: FastAPI, commands: _Commands) -> Notifier:
-    notifier = Notifier(
-        app_state=app.state, interval_seconds=3600, commands={"wake": COMMAND}, run_command=commands
-    )
-    app.state.notifier = notifier
-    app.state.detached.on_finished.append(notifier.settle_soon)
-    return notifier
+IDENTITY = """\
+[cabal]
+operator_id = "test-operator"
+
+[notify.commands]
+wake = ["wake", "{task_id}", "{state}", "{subscriber}"]
+"""
 
 
 @asynccontextmanager
@@ -107,8 +108,19 @@ async def _app() -> AsyncIterator[FastAPI]:
         yield app
 
 
+@pytest.fixture
+def commands(monkeypatch, tmp_path) -> _Commands:
+    """The command runner every app in the test uses, and the config naming `wake`."""
+    import cabal.core.review_engine as review_engine
+
+    recorder = _Commands()
+    monkeypatch.setattr(review_engine, "run_command", recorder)
+    (tmp_path / "identity.toml").write_text(IDENTITY)
+    return recorder
+
+
 @pytest_asyncio.fixture
-async def papp(monkeypatch) -> AsyncIterator[FastAPI]:
+async def papp(monkeypatch, commands: _Commands) -> AsyncIterator[FastAPI]:
     from cabal.agents.tck import TCK_ENV
 
     monkeypatch.setenv(TCK_ENV, "1")
@@ -123,13 +135,11 @@ async def pclient(papp: FastAPI) -> AsyncIterator[AsyncClient]:
 
 
 @pytest.fixture
-def commands() -> _Commands:
-    return _Commands()
-
-
-@pytest.fixture
-def notifier(papp: FastAPI, commands: _Commands) -> Notifier:
-    return _wire(papp, commands)
+def notifier(papp: FastAPI) -> Notifier:
+    """The lifespan's own."""
+    notifier: Notifier = papp.state.notifier
+    assert notifier.commands == {"wake": COMMAND}
+    return notifier
 
 
 async def _token(app: FastAPI, sub: str = "agent:alice") -> str:
@@ -203,6 +213,24 @@ def _busy(app: FastAPI, agent: str) -> None:
     )
 
 
+class _Failing:
+    """A local agent whose persona call raises: the dispatch ends `failed`."""
+
+    def __init__(self, name: str = "echo") -> None:
+        self.name = name
+
+    async def handle_task(self, task: Task) -> Task:
+        raise RuntimeError("the persona fell over")
+
+
+async def _until(check: Any, what: str) -> None:
+    for _ in range(500):
+        if await check():
+            return
+        await asyncio.sleep(0.01)
+    pytest.fail(f"never: {what}")
+
+
 # ---- accept vs refuse ---------------------------------------------------------------
 
 
@@ -219,6 +247,7 @@ async def test_push_notif_an_accepted_dispatch_stores_its_subscription(
     assert (sub.kind, sub.target, sub.subscriber, sub.state) == ("agent", "tck", "tck", "pending")
     assert sub.config_id == "cfg-1" and sub.context_id == "ctx-sub"
     assert sub.claims_json["sub"] == "agent:alice" and "token" not in sub.claims_json
+    assert papp.state.bookkeeper._staged == {}
 
     got = (await _rpc(pclient, token, "GetTaskPushNotificationConfig", {"taskId": task_id, "id": "cfg-1"})).json()
     assert got["result"] == {
@@ -228,6 +257,27 @@ async def test_push_notif_an_accepted_dispatch_stores_its_subscription(
     assert [c["id"] for c in listed["result"]["configs"]] == ["cfg-1"]
     gated.release.set()
     await _quiet(papp, notifier)
+
+
+@pytest.mark.asyncio
+async def test_push_notif_the_subscription_is_written_in_the_rows_transaction(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier, monkeypatch
+) -> None:
+    """A subscription that can't be written takes the task's row with it."""
+    from cabal.core import subscriptions
+
+    async def broken(*_: Any, **__: Any) -> None:
+        raise RuntimeError("the subscription write failed")
+
+    monkeypatch.setattr(subscriptions, "subscribe", broken)
+    token = await _token(papp)
+    with pytest.raises(RuntimeError, match="subscription write failed"):
+        await _rpc(pclient, token, "SendMessage", _send_params("cabal:agent/tck"))
+    async with open_session(papp.state.sessionmaker) as session:
+        assert (await session.execute(select(Conversation))).scalars().all() == []
+    assert await _subs(papp) == []
+    assert papp.state.bookkeeper._staged == {}
+    assert len(papp.state.detached) == 0 and papp.state.detached.try_reserve()  # the slot came back
 
 
 @pytest.mark.asyncio
@@ -262,10 +312,12 @@ async def test_push_notif_a_refused_dispatch_stores_no_subscription(
     )
     assert bad.status_code == 401
     assert await _subs(papp) == []
+    assert papp.state.bookkeeper._staged == {}  # nothing left staged for a later dispatch
 
 
 @pytest.mark.asyncio
 async def test_push_notif_without_a_notifier_is_not_supported(papp: FastAPI, pclient: AsyncClient) -> None:
+    papp.state.notifier = None
     token = await _token(papp)
     body = (await _rpc(pclient, token, "SendMessage", _send_params("cabal:agent/tck"))).json()
     assert body["error"]["code"] == -32003
@@ -279,8 +331,6 @@ async def test_push_notif_config_methods(papp: FastAPI, pclient: AsyncClient, no
     token = await _token(papp)
     task_id = await _send(pclient, token, "cabal:command/wake", id="w")
 
-    created = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"taskId": task_id, "url": "cabal:agent/tck"})).json()
-    assert created["error"]["code"] == -32004
     missing = (await _rpc(pclient, token, "GetTaskPushNotificationConfig", {"taskId": task_id, "id": "nope"})).json()
     assert missing["error"]["code"] == -32001
     other = await _token(papp, sub="agent:mallory")
@@ -294,7 +344,64 @@ async def test_push_notif_config_methods(papp: FastAPI, pclient: AsyncClient, no
     await _quiet(papp, notifier)
 
 
+@pytest.mark.asyncio
+async def test_push_notif_create_subscribes_to_a_task_that_has_not_settled(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier, commands: _Commands
+) -> None:
+    gated = _Gated(papp, "echo")
+    papp.state.dispatch_router.register_local(gated)
+    token = await _token(papp)
+    task_id = await _send(pclient, token, None)
+
+    # The kit's own form: snake_case task_id, the config's fields beside it.
+    created = (
+        await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"task_id": task_id, "id": "c1", "url": "cabal:command/wake"})
+    ).json()
+    assert created["result"] == {"id": "c1", "taskId": task_id, "url": "cabal:command/wake"}
+    got = (await _rpc(pclient, token, "GetTaskPushNotificationConfig", {"taskId": task_id, "id": "c1"})).json()
+    assert got["result"]["url"] == "cabal:command/wake"
+    # Only for whoever may see the task, and only to cabal's own targets.
+    other = await _token(papp, sub="agent:mallory")
+    hidden = (await _rpc(pclient, other, "CreateTaskPushNotificationConfig", {"taskId": task_id, "url": "cabal:command/wake"})).json()
+    assert hidden["error"]["code"] == -32001
+    webhook = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"taskId": task_id, "url": "https://hooks.example/x"})).json()
+    assert webhook["error"]["code"] == -32003
+    no_task = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"url": "cabal:command/wake"})).json()
+    assert no_task["error"]["code"] == -32602
+    assert [s.config_id for s in await _subs(papp, task_id)] == ["c1"]
+
+    gated.release.set()
+    await _quiet(papp, notifier)
+    assert commands.calls == [["wake", task_id, "completed", "agent:alice"]]
+
+    # Settled: nothing left to tell, as for any change to an ended task.
+    late = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"taskId": task_id, "url": "https://hooks.example/x"})).json()
+    assert late["error"]["code"] == -32004
+    assert await _subs(papp, task_id) == []
+
+
 # ---- delivery -----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_push_notif_the_app_delivers_a_notice_end_to_end(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier
+) -> None:
+    """Nothing driven by hand: the real echo and tck personas, the lifespan's notifier."""
+    token = await _token(papp)
+    task_id = await _send(pclient, token, "cabal:agent/tck", contextId="ctx-e2e")
+
+    async def told() -> bool:
+        return len(await _events(papp, "push_notice_delivered")) == 1
+
+    await _until(told, "the notice was delivered")
+    await _quiet(papp, notifier)
+    [event] = await _events(papp, "push_notice_delivered")
+    assert event.task_id == task_id and event.payload_json["state"] == "completed"  # type: ignore[index]
+    notice = await _row(papp, event.payload_json["notice_task"])  # type: ignore[index]
+    assert notice is not None and notice.target_agent == "tck" and notice.state == "completed"
+    assert (notice.result_json or {}).get("contextId") == "ctx-e2e"
+    assert await _subs(papp) == []
 
 
 @pytest.mark.asyncio
@@ -314,11 +421,11 @@ async def test_push_notif_settle_while_the_subscriber_is_busy_is_queued_not_inje
     [sub] = await _subs(papp, task_id)
     assert sub.state == "due" and sub.settled_state == "completed"
     assert recorder.seen == []  # nothing reached the busy subscriber
-    await notifier.tick()
+    assert await notifier.deliver_due() == 0
     assert recorder.seen == []
 
+    # The subscriber's run leaves the running list: that alone delivers it.
     papp.state.dispatch_router.running.remove("busy-tck")
-    assert await notifier.tick() == 1
     await _quiet(papp, notifier)
     [notice] = recorder.seen
     # A new task of its own in the subscriber's context, not a turn of the busy one.
@@ -345,7 +452,8 @@ async def test_push_notif_input_required_is_told_and_the_subscription_stays(
     assert len(recorder.seen) == 1
     [sub] = await _subs(papp, task_id)
     assert sub.state == "pending" and sub.delivered_key == sub.settle_key
-    await notifier.tick()  # the same settle is not told twice
+    await settle(papp.state.sessionmaker, task_id)  # the same settle is not told twice
+    await notifier.deliver_due()
     await _quiet(papp, notifier)
     assert len(recorder.seen) == 1
     assert len(await _events(papp, "push_notice_delivered")) == 1  # not even queued again
@@ -363,8 +471,80 @@ async def test_push_notif_input_required_is_told_and_the_subscription_stays(
 
 
 @pytest.mark.asyncio
-async def test_push_notif_restart_between_settle_and_delivery_sends_once(
+async def test_push_notif_a_failed_dispatch_settles(
     papp: FastAPI, pclient: AsyncClient, notifier: Notifier, commands: _Commands
+) -> None:
+    """on_dispatch_failure announces the end, detached and sync alike."""
+    papp.state.dispatch_router.register_local(_Failing())
+    token = await _token(papp)
+    detached = await _send(pclient, token, "cabal:command/wake", text="one")
+    await _quiet(papp, notifier)
+    assert commands.calls == [["wake", detached, "failed", "agent:alice"]]
+
+    # The sync door lets the persona's exception through; the row is failed all the same.
+    with pytest.raises(RuntimeError, match="fell over"):
+        await _rpc(pclient, token, "SendMessage", _send_params("cabal:command/wake", detach=False, text="two"))
+    await _quiet(papp, notifier)
+    async with open_session(papp.state.sessionmaker) as session:
+        rows = {r.task_id: r.state for r in (await session.execute(select(Conversation))).scalars()}
+    [sync] = [t for t in rows if t != detached]
+    assert rows == {detached: "failed", sync: "failed"}
+    assert commands.calls[1:] == [["wake", sync, "failed", "agent:alice"]]
+
+
+@pytest.mark.asyncio
+async def test_push_notif_the_schedulers_ends_settle(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier, commands: _Commands
+) -> None:
+    """A scheduled task canceled before it starts, and one that can't start."""
+    from datetime import UTC, datetime, timedelta
+
+    later = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    token = await _token(papp)
+    params = _send_params("cabal:command/wake", text="canceled")
+    params["metadata"] = {"cabal_not_before": later}
+    canceled = (await _rpc(pclient, token, "SendMessage", params)).json()["result"]["task"]["id"]
+    params = _send_params("cabal:command/wake", text="unstartable")
+    params["metadata"] = {"cabal_not_before": later}
+    unstartable = (await _rpc(pclient, token, "SendMessage", params)).json()["result"]["task"]["id"]
+    assert [s.state for s in await _subs(papp)] == ["pending", "pending"]
+
+    body = (await _rpc(pclient, token, "CancelTask", {"id": canceled})).json()
+    assert body["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+    await _quiet(papp, notifier)
+    assert commands.calls == [["wake", canceled, "canceled", "agent:alice"]]
+
+    async with open_session(papp.state.sessionmaker) as session:
+        row = await session.get(Conversation, unstartable)
+        assert row is not None
+        row.target_group = "no-such-group"  # so the start fails its checks
+    await papp.state.scheduler.tick(now=datetime.now(UTC) + timedelta(hours=1))
+    await _quiet(papp, notifier)
+    assert commands.calls[1:] == [["wake", unstartable, "failed", "agent:alice"]]
+
+
+@pytest.mark.asyncio
+async def test_push_notif_canceling_a_paused_task_settles_it(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier, commands: _Commands
+) -> None:
+    gated = _Gated(papp, "echo", state="input-required")
+    papp.state.dispatch_router.register_local(gated)
+    token = await _token(papp)
+    task_id = await _send(pclient, token, "cabal:command/wake")
+    gated.release.set()
+    await _quiet(papp, notifier)
+    assert commands.calls == [["wake", task_id, "input-required", "agent:alice"]]
+
+    body = (await _rpc(pclient, token, "CancelTask", {"id": task_id})).json()
+    assert body["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+    await _quiet(papp, notifier)
+    assert commands.calls[1:] == [["wake", task_id, "canceled", "agent:alice"]]
+    assert await _subs(papp, task_id) == []
+
+
+@pytest.mark.asyncio
+async def test_push_notif_restart_between_settle_and_delivery_sends_once(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier
 ) -> None:
     gated = _Gated(papp, "echo")
     papp.state.dispatch_router.register_local(gated)
@@ -373,43 +553,40 @@ async def test_push_notif_restart_between_settle_and_delivery_sends_once(
     _busy(papp, "tck")  # so the first process settles it but can't deliver
     gated.release.set()
     await _quiet(papp, notifier)
-    assert [s.state for s in await _subs(papp, task_id)] == ["due"]
+    [sub] = await _subs(papp, task_id)
+    assert sub.state == "due"
 
     async with _app() as restarted:
-        recorder = _Recorder()
-        restarted.state.dispatch_router.register_local(recorder)
-        again = _wire(restarted, commands)
-        assert await again.sweep() == 1
-        assert await again.tick() == 1
+        # Its lifespan swept and delivered, to its own tck persona.
+        again: Notifier = restarted.state.notifier
         await _quiet(restarted, again)
         assert await again.sweep() == 0
-        await again.tick()
+        assert await again.deliver_due() == 0
         await _quiet(restarted, again)
-        assert [t.status.message.parts[1].data["taskId"] for t in recorder.seen] == [task_id]  # type: ignore[union-attr]
+        delivered = await _events(restarted, "push_notice_delivered")
+        assert [(e.task_id, e.payload_json["duplicate"]) for e in delivered] == [(task_id, False)]  # type: ignore[index]
+        notice = await _row(restarted, notice_id(sub.id, sub.settle_key or ""))
+        assert notice is not None and notice.target_agent == "tck"
     assert await _subs(papp, task_id) == []
 
 
 @pytest.mark.asyncio
-async def test_push_notif_a_settle_missed_before_a_restart_is_found_by_the_sweep(
+async def test_push_notif_a_task_cut_off_by_a_restart_is_settled_by_the_sweep(
     papp: FastAPI, pclient: AsyncClient, notifier: Notifier, commands: _Commands
 ) -> None:
-    """A task the restart sweep failed (or any path that ended it without
-    settling) still has its subscription pending: the startup sweep settles it."""
+    """A task still working when its process stopped: the next startup marks
+    it failed (fail_interrupted), and its sweep settles it."""
     gated = _Gated(papp, "echo")
     papp.state.dispatch_router.register_local(gated)
     token = await _token(papp)
     task_id = await _send(pclient, token, "cabal:command/wake")
-    async with open_session(papp.state.sessionmaker) as session:
-        row = await session.get(Conversation, task_id)
-        assert row is not None
-        row.state = "failed"  # ended by a writer that doesn't call settle
+    await asyncio.wait_for(gated.started.wait(), timeout=5)
     async with _app() as restarted:
-        again = _wire(restarted, commands)
-        assert await again.sweep() == 1
-        await again.tick()
+        await _quiet(restarted, restarted.state.notifier)
+        row = await _row(restarted, task_id)
+        assert row is not None and row.state == "failed"
     assert commands.calls == [["wake", task_id, "failed", "agent:alice"]]
-    gated.release.set()
-    await _quiet(papp, notifier)
+    assert await _subs(papp, task_id) == []
 
 
 @pytest.mark.asyncio
@@ -430,7 +607,6 @@ async def test_push_notif_a_duplicate_delivery_is_dropped_by_task_id(
     # The same settle noticed again changes nothing.
     assert await settle(papp.state.sessionmaker, task_id) == 0
     papp.state.dispatch_router.running.remove("busy-tck")
-    assert await notifier.tick() == 1
     await _quiet(papp, notifier)
     assert len(recorder.seen) == 1
 
@@ -445,7 +621,7 @@ async def test_push_notif_a_duplicate_delivery_is_dropped_by_task_id(
                 state="due", settle_key=sub.settle_key, settled_state=sub.settled_state, attempts=0,
             )
         )
-    assert await notifier.tick() == 1
+    assert await notifier.deliver_due() == 1
     await _quiet(papp, notifier)
     assert len(recorder.seen) == 1
     assert await _subs(papp, task_id) == []
@@ -469,7 +645,7 @@ async def test_push_notif_a_revoked_dispatcher_gets_no_notice(
 
     gated.release.set()
     await _quiet(papp, notifier)
-    await notifier.tick()
+    await notifier.deliver_due()
     await _quiet(papp, notifier)
     assert recorder.seen == [] and commands.calls == []
     assert await _subs(papp) == []
@@ -496,13 +672,14 @@ async def test_push_notif_a_parent_with_an_open_child_is_not_settled(
     assert child_row is not None and child_row.parent_task_id == parent
 
     parent_agent.release.set()
-    for _ in range(200):
+
+    async def parent_done() -> bool:
         row = await _row(papp, parent)
-        if row is not None and row.state == "completed":
-            break
-        await asyncio.sleep(0.01)
+        return row is not None and row.state == "completed"
+
+    await _until(parent_done, "the parent's turn ended")
     await notifier.idle()
-    await notifier.tick()
+    await notifier.deliver_due()
     assert commands.calls == []  # the parent's turn ended, but its child is open
     assert [s.state for s in await _subs(papp, parent)] == ["pending"]
 
@@ -545,7 +722,7 @@ async def test_push_notif_command_runs_once_per_settle_and_again_after_a_restart
     [sub] = await _subs(papp, failing)
     assert sub.state == "failed" and "exited 1" in (sub.last_error or "")
     for _ in range(3):
-        await notifier.tick()
+        await notifier.deliver_due()
         await settle(papp.state.sessionmaker, failing)
     assert len(commands.calls) == 1
 
@@ -554,18 +731,16 @@ async def test_push_notif_command_runs_once_per_settle_and_again_after_a_restart
     working = await _send(pclient, token, "cabal:command/wake", text="good")
     await _quiet(papp, notifier)
     for _ in range(3):
-        await notifier.tick()
+        await notifier.deliver_due()
         await settle(papp.state.sessionmaker, working)
     assert commands.calls[1:] == [["wake", working, "completed", "agent:alice"]]
     assert await _subs(papp, working) == []
 
     # After a restart the failed one runs again, once; exiting 0 ends it.
     async with _app() as restarted:
-        again = _wire(restarted, commands)
-        assert await again.sweep() == 1
-        await again.tick()
-        await again.tick()
+        again: Notifier = restarted.state.notifier
+        await _quiet(restarted, again)
         assert await again.sweep() == 0
-        await again.tick()
+        await again.deliver_due()
     assert commands.calls[2:] == [["wake", failing, "completed", "agent:alice"]]
     assert await _subs(papp) == []

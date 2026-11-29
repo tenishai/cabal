@@ -9,7 +9,10 @@ path skips is the network layer.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -21,6 +24,17 @@ from cabal.core.models import Conversation, Event
 from cabal.core.observability.event_bus import EventBus
 
 log = structlog.get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class Staged:
+    """What a dispatch's `conversations` row is written with besides the task
+    (cabal issue 482): the task it was dispatched from inside of, and the
+    caller's push subscription. `push` is a `subscriptions.Requested`."""
+
+    parent_task_id: str | None = None
+    push: Any = None
+    claims: dict[str, Any] | None = None
 
 
 class Bookkeeper:
@@ -37,6 +51,46 @@ class Bookkeeper:
     ) -> None:
         self._sessionmaker = sessionmaker
         self._event_bus = event_bus
+        self._staged: dict[str, Staged] = {}
+        #: Called with a task id after each write that may have ended the
+        #: task's turn has committed: the push notifier settles the task here
+        #: (cabal issue 482). A listener that raises is logged and skipped.
+        self.on_end: list[Callable[[str], None]] = []
+
+    def stage(self, task_id: str, staged: Staged) -> None:
+        """Have the next `on_dispatch_start` or `on_dispatch_scheduled` for
+        `task_id` write `staged` in the same transaction as the task's row.
+        The caller unstages it once the dispatch call returns or raises."""
+        self._staged[task_id] = staged
+
+    def unstage(self, task_id: str) -> None:
+        self._staged.pop(task_id, None)
+
+    async def _write_staged(self, session: AsyncSession, task_id: str) -> None:
+        staged = self._staged.pop(task_id, None)
+        if staged is None:
+            return
+        # The row first: a pending row isn't found by get, and the
+        # subscription's foreign key needs it.
+        await session.flush()
+        if staged.parent_task_id is not None:
+            row = await session.get(Conversation, task_id)
+            assert row is not None  # added or updated in this session just before
+            row.parent_task_id = staged.parent_task_id
+        if staged.push is not None:
+            from cabal.core import subscriptions
+
+            await subscriptions.subscribe(
+                session, task_id=task_id, req=staged.push, claims=staged.claims or {}
+            )
+
+    def ended(self, task_id: str) -> None:
+        """Tell each `on_end` listener that `task_id` may have settled."""
+        for listener in self.on_end:
+            try:
+                listener(task_id)
+            except Exception:
+                log.exception("bookkeeping.on_end_failed", task_id=task_id)
 
     def _publish(self, event_type: str, task_id: str | None, payload: dict) -> None:
         if self._event_bus is None:
@@ -95,6 +149,7 @@ class Bookkeeper:
                     },
                 )
             )
+            await self._write_staged(session, task.id)
         log.info(
             "dispatch.start",
             task_id=task.id,
@@ -156,6 +211,7 @@ class Bookkeeper:
                     },
                 )
             )
+            await self._write_staged(session, task.id)
         # A group task is addressed through a member, but runs on whichever member
         # is idle when it starts (schedule.started names that one), so log the group.
         log.info(
@@ -225,6 +281,8 @@ class Bookkeeper:
                 )
         if rows:
             log.warning("dispatch.interrupted_by_restart", count=len(rows))
+        for row in rows:
+            self.ended(row.task_id)
         return len(rows)
 
     async def on_dispatch_success(self, task: Task, response: Task) -> None:
@@ -248,6 +306,7 @@ class Bookkeeper:
                 )
             )
         log.info("dispatch.success", task_id=task.id, state=response.status.state)
+        self.ended(task.id)
         self._publish(
             "dispatch_success",
             task.id,
@@ -273,6 +332,7 @@ class Bookkeeper:
         log.warning(
             "dispatch.failure", task_id=task.id, error_type=type(error).__name__
         )
+        self.ended(task.id)
         self._publish(
             "dispatch_failure",
             task.id,

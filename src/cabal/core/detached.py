@@ -46,8 +46,8 @@ class DetachedTasks:
         self._running: dict[str, asyncio.Task[Any]] = {}
         self._reserved = 0
         #: Called with each run's task id once the run has ended, however it
-        #: ended: the push notifier settles the task here (cabal issue 482).
-        #: The run's own bookkeeping has recorded its end state by then. A
+        #: ended, and its slot is free: the push notifier runs a delivery pass
+        #: here, for a notice that waited for a slot (cabal issue 482). A
         #: listener that raises is logged and skipped.
         self.on_finished: list[Callable[[str], None]] = []
 

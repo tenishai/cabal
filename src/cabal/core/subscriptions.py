@@ -17,7 +17,7 @@ the task settles, cabal tells the subscriber once.
 - **Queued, never injected.** The notice for an agent subscriber is a new task
   in the subscriber's `contextId`, dispatched through the DispatchRouter like
   any other, and only while the subscriber has nothing running. A busy
-  subscriber's notice waits for the next tick.
+  subscriber's notice waits until a task leaves the running list.
 - **Acknowledged.** A notice counts as delivered when the subscriber's door
   has accepted it (its `conversations` row is written) or a command target
   exited 0. Only then is the subscription removed (or, after
@@ -33,15 +33,23 @@ the task settles, cabal tells the subscriber once.
   406): a revoked or expired dispatcher, or one no longer allowed to dispatch
   to the subscriber, gets no notice and the subscription is dropped. A command
   notice re-checks revocation the same way.
+- **No poll.** Every write of an end state announces it through
+  `Bookkeeper.on_end` (`on_dispatch_success`, `on_dispatch_failure`,
+  `fail_interrupted`, the Scheduler's ends, CancelTask on a paused task), and
+  the app hangs `settle_soon` there. A delivery pass also runs whenever a task
+  leaves the running list (`deliver_soon` on `RunningTasks.on_remove`), since
+  that is when a busy subscriber or a detached slot comes free.
 - **Restart.** `Notifier.sweep()` runs at startup, after the interrupted-task
-  sweep: it settles every pending subscription whose task has settled, and
+  sweep: it settles every pending subscription whose task has settled (a
+  settle the last process never got to, or a run the drain cut off), and
   re-runs every notice that failed in the last process (a command that didn't
-  exit 0). Then the loop delivers them.
+  exit 0). `start()` then delivers them.
 
 Declared background work, in the shape cabal issue 260 asks for:
-    what: one asyncio loop, every `cabal.schedule_poll_seconds`, plus a run
-          right after each settle
-    started by: the app lifespan, after the Scheduler
+    what: one short asyncio task per settle and per delivery pass; no loop
+          and no timer
+    started by: the app lifespan, after the Scheduler; stopped before the
+          detached drain
     reason: tell a dispatcher its task settled without it polling
 """
 
@@ -380,7 +388,6 @@ class Notifier:
         self,
         *,
         app_state: Any,
-        interval_seconds: float = 15.0,
         commands: dict[str, list[str]] | None = None,
         run_command: CommandRunner | None = None,
     ) -> None:
@@ -389,12 +396,10 @@ class Notifier:
 
             run_command = _run
         self._state = app_state
-        self._interval = interval_seconds
         self.commands: dict[str, list[str]] = dict(commands or {})
         self._run_command = run_command
-        self._task: asyncio.Task[None] | None = None
-        self._stop = asyncio.Event()
-        self._wake = asyncio.Event()
+        self._stopped = False
+        self._deliver_queued = False
         self._lock = asyncio.Lock()
         self._pending: set[asyncio.Task[Any]] = set()
 
@@ -406,46 +411,52 @@ class Notifier:
     # -- lifecycle
 
     async def start(self) -> None:
-        if self._task is not None:
-            return
-        self._stop.clear()
-        self._task = asyncio.create_task(self._run(), name="cabal-notifier")
+        """Take settles again, and deliver what the startup sweep made due."""
+        self._stopped = False
+        self.deliver_soon()
 
     async def stop(self) -> None:
-        if self._task is None:
-            return
-        self._stop.set()
-        self._wake.set()
-        await self._task
-        self._task = None
+        """Take no more settles, and wait for those under way. A settle
+        announced after this is found by the next startup sweep."""
+        self._stopped = True
         await self.idle()
 
     async def idle(self) -> None:
-        """Wait for every settle started by `settle_soon` to finish."""
+        """Wait for every settle and delivery pass started here to finish."""
         while self._pending:
             await asyncio.gather(*list(self._pending), return_exceptions=True)
 
-    async def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                await self.tick()
-            except Exception as exc:  # noqa: BLE001 -- one bad tick must not end the loop
-                log.warning("push.tick_failed", error=repr(exc))
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=self._interval)
-            except TimeoutError:
-                pass
-            self._wake.clear()
-
-    def settle_soon(self, task_id: str) -> None:
-        """`settle(task_id)` then a delivery pass, from sync code (a done-callback)."""
+    def _spawn(self, job: Awaitable[Any], name: str) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:  # pragma: no cover - always called on the loop
             return
-        job = loop.create_task(self._settle_then_deliver(task_id), name=f"push-settle:{task_id}")
-        self._pending.add(job)
-        job.add_done_callback(self._pending.discard)
+        task = loop.create_task(job, name=name)  # type: ignore[arg-type]
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    def settle_soon(self, task_id: str) -> None:
+        """`settle(task_id)` then a delivery pass, from sync code (a
+        Bookkeeper `on_end` listener)."""
+        if self._stopped:
+            return
+        self._spawn(self._settle_then_deliver(task_id), f"push-settle:{task_id}")
+
+    def deliver_soon(self, *_: Any) -> None:
+        """A delivery pass, from sync code (a `RunningTasks.on_remove`
+        listener: a subscriber may have just come free). Passes asked for
+        before one starts are run as one."""
+        if self._stopped or self._deliver_queued:
+            return
+        self._deliver_queued = True
+        self._spawn(self._deliver_pass(), "push-deliver")
+
+    async def _deliver_pass(self) -> None:
+        self._deliver_queued = False
+        try:
+            await self.deliver_due()
+        except Exception as exc:  # noqa: BLE001 -- the next pass or the sweep tries again
+            log.warning("push.deliver_pass_failed", error=repr(exc))
 
     async def _settle_then_deliver(self, task_id: str) -> None:
         """Also a delivery pass when nothing became due: the run that just
@@ -453,7 +464,7 @@ class Notifier:
         try:
             await settle(self._sessionmaker, task_id)
             await self.deliver_due()
-        except Exception as exc:  # noqa: BLE001 -- the sweep and the tick catch it later
+        except Exception as exc:  # noqa: BLE001 -- the next startup sweep settles it
             log.warning("push.settle_failed", task_id=task_id, error=repr(exc))
 
     async def settled(self, task_id: str) -> int:
@@ -484,13 +495,9 @@ class Notifier:
             log.info("push.sweep", due=len(due))
         return len(due)
 
-    async def tick(self) -> int:
-        await self._settle_pending()
-        return await self.deliver_due()
-
     async def _settle_pending(self) -> None:
         """Settle each task that has a pending subscription and has settled:
-        the backstop for a path that ended a task without calling settle."""
+        for the startup sweep, which finds what the last process didn't."""
         async with open_session(self._sessionmaker) as session:
             task_ids = (
                 await session.execute(
@@ -557,7 +564,7 @@ class Notifier:
             await self._refused(sub, token.message)
             return False
         if not detached.try_reserve():
-            return False  # the detached cap: next tick
+            return False  # the detached cap: the next run to end frees a slot
         try:
             started, run = await router.start_detached(
                 target_agent=sub.target, target_generation=None, task=task, caller_jwt=token
