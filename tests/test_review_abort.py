@@ -247,6 +247,30 @@ async def test_a_later_run_on_the_seat_is_not_queued_behind_an_aborted_task(app:
     ]
 
 
+async def test_a_let_go_scheduled_task_is_aborted(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Live means submitted, working or scheduled: a task the run let go of
+    # while it still waited to start is aborted too, and counts as not taken.
+    sent = _recording_aborts(app, monkeypatch)
+    engine, _ = _engine(app, FakeGitHub(), prepare_command=_prepare("x"), step_timeout_s=TIMEOUT)
+    run_id = await _queue(app)
+    task_id = await _started(app, engine, run_id)
+    await _until_task_ends(app, task_id)
+    async with open_session(app.state.sessionmaker) as session:
+        await session.execute(update(Conversation).where(Conversation.task_id == task_id).values(state="scheduled"))
+    async with open_session(app.state.sessionmaker) as session:
+        run = await store.get_run(session, run_id)
+        assert run is not None
+        assert await store.cancel_run(session, run, reason="by hand") == [task_id]
+    t0 = datetime.now(UTC)
+    with structlog.testing.capture_logs() as logs:
+        await engine.tick(now=t0)
+        await engine.tick(now=t0 + timedelta(seconds=ABORT_GRACE_S + 1))
+    assert sent == [(task_id, "review run canceled")]
+    entry = (await _run(app, run_id))["steps"][0]["outcome"]["aborts"][0]
+    assert (entry["task_id"], entry["reason"], entry["took"]) == (task_id, "review run canceled", False)
+    assert [e["task_id"] for e in logs if e["event"] == "review.abort_not_taken"] == [task_id]
+
+
 async def test_a_running_step_in_a_running_run_is_not_aborted(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     sent = _recording_aborts(app, monkeypatch)
     engine, _ = _engine(app, FakeGitHub(), prepare_command=_prepare("x"), step_timeout_s=TIMEOUT)

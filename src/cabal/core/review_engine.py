@@ -32,8 +32,9 @@ the retry. When a run ends, `cleanup_command` and `notify_command` run.
 Seat tasks the engine has let go of (issue 503). Each tick, after the runs
 move on, the engine aborts every task it dispatched that is still live but no
 longer waited on: a timed-out attempt, the task of a run that ended (head
-moved, cancel, failure). Each such abort is checked: a task that hasn't left
-`submitted`/`working` within `ABORT_GRACE_S` is logged (`review.abort_not_taken`)
+moved, cancel, failure). A task is live while it is `submitted`, `working` or
+`scheduled` (`_LIVE_TASK`). Each such abort is checked: a task still live
+`ABORT_GRACE_S` after its abort is logged (`review.abort_not_taken`)
 and marked on its step (`outcome.aborts[].took = false`). A task the engine
 dispatched that is still live `OVERDUE_FACTOR` times `step_timeout_s` after it
 was dispatched is logged (`review.task_overdue`) and marked on its step
@@ -93,7 +94,7 @@ _LIVE_TASK = frozenset({"submitted", "working", "scheduled"})
 _VERDICT = re.compile(r"^##\s*Verdict\b", re.MULTILINE)
 _COUNT = re.compile(r"(\d+)\s+(wrong|risky)\b", re.IGNORECASE)
 MAX_ATTEMPTS = 2
-#: How long an abort has to take (the task leaves submitted/working) before the
+#: How long an abort has to take (the task leaves _LIVE_TASK) before the
 #: engine says it didn't (issue 503). An in-process seat sees the abort at its
 #: next await, so a minute is generous.
 ABORT_GRACE_S = 60.0
