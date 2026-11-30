@@ -243,8 +243,9 @@ class TaskWait(Base):
     ended without starting (canceled, or refused at its start). `task_ids` is
     the awaited ids, each moved to its continuation when an awaited task
     continues itself (705 with `until`). `seen_json` maps each awaited task
-    that settled while the wait was pending to its settle key, so that settle's
-    push notice can be suppressed (`subscriptions.settle`).
+    that settled while the wait was pending to its settle key. Once the wait
+    has fired, a push notice for a settle recorded here is suppressed
+    (`subscriptions.settle`); while it is pending, none is.
     """
 
     __tablename__ = "task_waits"

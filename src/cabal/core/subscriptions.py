@@ -48,9 +48,10 @@ the task settles, cabal tells the subscriber once.
 - **Waits (cabal issue 483).** `settle()` also looks again at every pending
   wait the task bears on (`core/waits.py`), and the sweep at every pending
   wait, before the subscriptions. A wait that fires wakes the Scheduler. A
-  settle that a wait took in while it was pending is not told to a subscriber
-  the wait's follow-up already tells (`_suppress_told`), so no one hears it
-  twice.
+  settle that a wait took in before it fired is not told to a subscriber the
+  wait's follow-up already tells (`_suppress_told`), so no one hears it
+  twice. A settle a wait took in while it stays pending is told as usual:
+  its follow-up may not start until the ceiling.
 - **An agent target exists.** `requested_checked` refuses a
   `cabal:agent/<name>` with no active agent of that name (`check_target`), as
   `requested` refuses an unknown `cabal:command/<name>`.
@@ -342,8 +343,10 @@ async def settle(
 
 
 async def _suppress_told(session: AsyncSession, row: Conversation, key: str) -> None:
-    """A wait's follow-up already tells these subscribers about this settle
-    (cabal issue 483): their notice is recorded as suppressed, not sent. The
+    """A fired wait's follow-up already tells these subscribers about this
+    settle (cabal issue 483, `waits.told_by_follow_up`): their notice is
+    recorded as suppressed, not sent. A wait still pending suppresses
+    nothing. The
     row is treated as an accepted notice's is (`Notifier._accepted`): it goes
     once the task has ended, and waits for the next settle after
     `input-required`."""
@@ -600,8 +603,8 @@ class Notifier:
                 .where(TaskSubscription.state == FAILED)
                 .values(state=DUE, updated_at=datetime.now(UTC))
             )
-        # Before the subscriptions: a wait records the settles it takes in,
-        # so the notices its follow-up already gives are suppressed.
+        # Before the subscriptions: a wait a settle fires records it, so the
+        # notices its follow-up already gives are suppressed.
         self._wake_scheduler(await waits.sweep(self._sessionmaker))
         await self._settle_pending()
         async with open_session(self._sessionmaker) as session:

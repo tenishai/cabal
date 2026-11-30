@@ -57,12 +57,18 @@ on as well as a time:
   starts (`on_start`) its message says why it woke: which task settled and
   how, or that the ceiling was reached, and where every awaited task stands.
 - **Told once.** Each awaited task that settles while the wait is pending is
-  recorded in `seen_json` with its settle key. That settle's push notice
-  (issue 482) is suppressed for a subscriber the follow-up already tells: the
-  agent the follow-up runs on, and every pending subscriber of the waiting
-  task or the follow-up (`told_by_follow_up`, used by `subscriptions.settle`).
-  A settle after the wait fired (at its ceiling, or on another task under
-  `any`) is told as usual: the follow-up didn't carry it.
+  recorded in `seen_json` with its settle key, and the follow-up's listing
+  reports where it stands. A settle's push notice (issue 482) is suppressed
+  only when the wait has fired, so that its follow-up is what tells: the
+  settle that fired it, or one seen in the same pass. It is suppressed for a
+  subscriber the follow-up tells: the agent the follow-up runs on, and every
+  pending subscriber of the waiting task or the follow-up
+  (`told_by_follow_up`, used by `subscriptions.settle`, which reconciles
+  first). A settle seen while the wait stays pending is told as usual, as
+  the follow-up may not start until the ceiling: an awaited task that pauses
+  `input-required` under `event` `completed`, say. So is a settle after the
+  wait fired (at its ceiling, or on another task under `any`): the follow-up
+  didn't carry it.
 
 Declared background work, in the shape cabal issue 260 asks for: none. Every
 pass here runs inside a settle, the startup sweep or a Scheduler tick.
@@ -480,13 +486,19 @@ async def on_start(sessionmaker: async_sessionmaker[AsyncSession], task: Task, *
 
 async def told_by_follow_up(session: AsyncSession, row: Conversation, key: str) -> dict[str, str]:
     """The subscribers a wait's follow-up already tells about this settle of
-    `row` (`key`), each with the wait's id: for every wait that recorded the
-    settle while it was pending, the agent its follow-up runs on and every
-    pending subscriber of its waiting task or its follow-up."""
+    `row` (`key`), each with the wait's id: for every fired wait that
+    recorded the settle before it fired, the agent its follow-up runs on and
+    every pending subscriber of its waiting task or its follow-up.
+
+    Only a fired wait counts. A settle recorded while the wait stays pending
+    (one that doesn't match its event, or under `all` with another task
+    still out) is not yet told by anyone, as the follow-up may not start until
+    the ceiling, so its notice goes as usual (cabal issue 483: suppress only
+    "when a wait's follow-up already tells the dispatcher")."""
     waits = (
         await session.execute(
             select(TaskWait).where(
-                TaskWait.state.in_((PENDING, FIRED)),
+                TaskWait.state == FIRED,
                 TaskWait.seen_json[row.task_id].as_string() == key,
             )
         )

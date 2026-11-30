@@ -577,6 +577,58 @@ async def test_task_wait_push_notice_suppressed_when_the_follow_up_tells_the_dis
     assert {e.payload_json["wait"] for e in suppressed} == {w}  # type: ignore[index]
 
 
+async def _suppressed(app: FastAPI) -> list[str]:
+    async with open_session(app.state.sessionmaker) as session:
+        events = (
+            await session.execute(select(Event).where(Event.event_type == "push_notice_suppressed"))
+        ).scalars().all()
+    return sorted(e.payload_json["subscription"] for e in events)  # type: ignore[index]
+
+
+@pytest.mark.asyncio
+async def test_task_wait_pending_does_not_suppress_a_pause_it_does_not_match(app: FastAPI) -> None:
+    """event completed, mode all: an awaited task that pauses input-required
+    leaves the wait pending, so its dispatcher must be told now, not at the
+    ceiling (Prudence's trace on PR #506)."""
+    sm = app.state.sessionmaker
+    a = await _task_row(app)
+    _, _, w = await _book(app, [a], event="completed", mode="all")
+    to_echo = await _subscribe(app, a, "agent", "echo", "agent:echo")      # the follow-up runs on echo
+    to_alice = await _subscribe(app, a, "command", "wake", "agent:alice")  # alice holds the follow-up's
+
+    await _end_quietly(app, a, "input-required")
+    assert await subscriptions.settle(sm, a) == 2
+
+    wait = await _wait(app, w)
+    assert wait.state == "pending"
+    assert a in (wait.seen_json or {})  # still in view for the follow-up's listing
+    assert await _sub_state(app, to_echo) == "due" and await _sub_state(app, to_alice) == "due"
+    assert await _suppressed(app) == []
+
+
+@pytest.mark.asyncio
+async def test_task_wait_settled_all_tells_a_pause_while_another_task_runs(app: FastAPI) -> None:
+    """event settled, mode all: a pause seen while another awaited task is
+    still running is told as usual; the settle that fires the wait is
+    suppressed, as the follow-up tells it."""
+    sm = app.state.sessionmaker
+    a, b = await _task_row(app), await _task_row(app)
+    _, _, w = await _book(app, [a, b], event="settled", mode="all")
+    a_echo = await _subscribe(app, a, "agent", "echo", "agent:echo")
+    b_echo = await _subscribe(app, b, "agent", "echo", "agent:echo")
+
+    await _end_quietly(app, a, "input-required")
+    assert await subscriptions.settle(sm, a) == 1
+    assert (await _wait(app, w)).state == "pending"
+    assert await _sub_state(app, a_echo) == "due"
+
+    await _end_quietly(app, b)
+    assert await subscriptions.settle(sm, b) == 0
+    assert (await _wait(app, w)).state == "fired"
+    assert await _sub_state(app, b_echo) is None
+    assert await _suppressed(app) == [b_echo]
+
+
 @pytest.mark.asyncio
 async def test_task_wait_settle_after_the_ceiling_is_told_as_usual(app: FastAPI) -> None:
     app.state.dispatch_router.register_local(_Echo())
