@@ -776,7 +776,17 @@ def load_identity(path: str | Path) -> IdentityConfig:
     for section in unknown:
         log.warning("identity.unknown_section", section=section, path=str(p))
 
-    return IdentityConfig.model_validate(raw)
+    identity = IdentityConfig.model_validate(raw)
+    # cabal issue 476: prepare_command makes a new checkout for every step, and
+    # only cleanup_command removes it. Without one, checkouts pile up unseen.
+    if identity.review.prepare_command and not identity.review.cleanup_command:
+        log.warning(
+            "identity.review_cleanup_unset",
+            path=str(p),
+            hint="[review].prepare_command is set and cleanup_command is not: "
+            "every step's workspace is kept",
+        )
+    return identity
 
 
 #: Overrides `cabal.data_dir`. The image sets it to the volume (`/data`), the same

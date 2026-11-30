@@ -166,6 +166,31 @@ async def test_a_clean_prepass_approves_a_one_seat_run(app: FastAPI) -> None:
     assert (row.result_json or {}).get("metadata", {}).get("daedalus_workspace") == "ws-1"
 
 
+async def test_a_failed_cleanup_is_recorded_on_the_step(app: FastAPI) -> None:
+    # Issue 476: a cleanup that fails leaves the checkout behind; the step says so.
+    failing = [sys.executable, "-c", "import sys; sys.stderr.write('rm: busy'); sys.exit(2)", "{workspace}"]
+    engine, _ = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("x\n## Verdict\n0 wrong", workspace="/tmp/ws-476"),
+        cleanup_command=failing,
+    )
+    run_id = await _queue(app)
+    body = await _drive(app, engine, run_id)
+    assert body["state"] == "approved", body
+    step = body["steps"][0]
+    assert step["state"] == "passed" and step["outcome"]["wrong"] == 0
+    assert step["outcome"]["cleanup"] == {"ok": False, "rc": 2, "error": "rm: busy", "workspace": "/tmp/ws-476"}
+
+
+async def test_a_clean_cleanup_records_nothing(app: FastAPI) -> None:
+    engine, _ = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("x\n## Verdict\n0 wrong"),
+        cleanup_command=["true", "{workspace}"],
+    )
+    body = await _drive(app, engine, await _queue(app))
+    assert body["state"] == "approved", body
+    assert "cleanup" not in body["steps"][0]["outcome"]
+
+
 async def test_a_wrong_item_stops_the_run_and_skips_the_rest(app: FastAPI) -> None:
     engine, _ = _engine(app, FakeGitHub(), prepare_command=_prepare("x\n## Verdict\n2 wrong, 0 risky"))
     run_id = await _queue(app, ["echo", "prudence"])
