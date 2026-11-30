@@ -15,8 +15,9 @@ on as well as a time:
   ceiling guarantees it resumes.
 - **One transaction.** `book` ends the waiting task (`completed`, with
   `cabal_continued_by`), writes its follow-up as a `scheduled` task at
-  `until`, and writes the `task_waits` row, together. A task that has already
-  ended, or a wait on a task the agent can't see, writes none of them, and
+  `until`, and writes the `task_waits` row, together. A waiting task that had
+  already ended, or a wait on a task the agent can't see (the waiting task
+  itself included), writes none of them, and
   `broker/waiting.handle_waiting`, which calls `book`, pauses the task
   (`input-required`) with the reason.
 - **Seeing a task.** The waiting agent may wait on a task GetTask would show
@@ -176,8 +177,10 @@ async def book(
     `cabal_continued_by` naming `continuation`. `target` is the waiting agent's
     row (`AgentRow`), on which the continuation runs. `members` names a
     group's members (`[groups]`), for `visible_to`. Raises Refused, and
-    writes nothing, when the agent can't see an awaited task or `task` is no
-    longer running (it ended in the meantime)."""
+    writes nothing, when the agent can't see an awaited task, an awaited task
+    is `task` itself, or `task` is no longer running (it ended in the
+    meantime). An awaited task that has already settled is booked like any
+    other: the next `reconcile` (the waiting task's own settle) fires it."""
     wait_id = str(uuid.uuid4())
     now = datetime.now(UTC)
     async with open_session(sessionmaker) as session:

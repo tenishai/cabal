@@ -344,8 +344,9 @@ async def settle(
 async def _suppress_told(session: AsyncSession, row: Conversation, key: str) -> None:
     """A wait's follow-up already tells these subscribers about this settle
     (cabal issue 483): their notice is recorded as suppressed, not sent. The
-    row goes as an accepted notice's would, or after `input-required` waits for
-    the next settle."""
+    row is treated as an accepted notice's is (`Notifier._accepted`): it goes
+    once the task has ended, and waits for the next settle after
+    `input-required`."""
     from cabal.core import waits
 
     told = await waits.told_by_follow_up(session, row, key)

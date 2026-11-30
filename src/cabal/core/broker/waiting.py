@@ -24,10 +24,13 @@ and stops, instead of sleeping on the clock.
 - With `on_tasks` as well (cabal issue 483), the wait is booked through
   `core/waits.py` (`waits.book`): the continuation is still scheduled at
   `until`, which is the wait's ceiling, and it starts early when the awaited
-  tasks' outcome matches. `on_tasks` without `until`, a malformed `on_tasks`, a
-  task GetTask wouldn't show the agent (`scheduler.task_visible`), or a task
-  that ended before the wait was booked pauses the task (`input-required`)
-  with a reason starting "cabal can't book this wait: ".
+  tasks' outcome matches. An awaited task that has already settled is no
+  reason to refuse: the wait fires as soon as it is booked. cabal refuses the
+  wait, and the task reads `input-required` with a reason starting "cabal
+  can't book this wait: ", for `on_tasks` without `until`, a malformed
+  `on_tasks`, an awaited task GetTask wouldn't show the agent
+  (`scheduler.task_visible`) or that is the waiting task itself, or a waiting
+  task that had already ended.
 - The continuation keeps the caller-declared keys (`cabal_delegation_depth`,
   `cabal_trace_id`): it is the same piece of work, so it runs at the same
   delegation depth and on the same trace.
