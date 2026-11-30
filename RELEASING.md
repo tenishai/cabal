@@ -84,8 +84,12 @@ In CI, `.github/workflows/release-pr.yml` runs the check on a PR whose title sta
 `release:`, against the topmost dated section. That is the section the PR is releasing,
 since it has already renamed `[Unreleased]`. On every other PR to main, the same job only
 writes the draft line to its summary. The job is not one of the checks the ruleset
-requires, so read it before you merge a release PR: a red `release-migrations` means the
-Upgrading entry is missing.
+requires, so read it before you merge a release PR. A red `release-migrations` has one of
+two causes, and the log says which. Exit 1 (`FAIL:`) means the head moved and the section
+has no Upgrading entry naming it. Exit 2 (`error:`) means the check couldn't run: it
+couldn't read a head or the tag, or couldn't find the section in the CHANGELOG. That
+needs fixing either way. The draft step can exit 2 too, on any PR, when it can't read a
+head or the tag.
 
 Run the full suite before you open the PR. The PR needs the `ci` and `dco` checks, one
 review, and a squash merge. `pyproject.toml` is code, so Prudence reviews it through the

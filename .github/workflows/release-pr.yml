@@ -3,8 +3,10 @@
 # cabal applies its migrations at startup, so the CHANGELOG is where an operator learns,
 # before stopping the service, that a release changes the database and needs a backup.
 # scripts/check_release_migrations.py compares the Alembic head at the previous release
-# tag with the head of the PR, and fails when it moved and the section being released has
-# no Upgrading entry naming the new head (RELEASING.md, "The release PR").
+# tag with the head of the PR. It exits 1 when the head moved and the section being
+# released has no Upgrading entry naming the new head. It exits 2 when it can't run: a
+# head or the tag it can't read, or a CHANGELOG section it can't find (RELEASING.md,
+# "The release PR"). Either one turns the job red.
 #
 # The check runs on a PR whose title starts "release:", the shape every release PR has.
 # It checks the topmost dated section, not [Unreleased]: the release PR renames
@@ -16,7 +18,7 @@
 # Every other PR to main runs the same job up to the check and writes the draft line
 # (`--emit`) to the job summary. That proves the checkout, tags and install on every PR,
 # not only on the few release PRs, and it never fails on CHANGELOG content. It does fail
-# when the script can't read a head at all (exit 2), which is a fault to fix either way.
+# when the script can't read a head or the tag (exit 2), which is a fault to fix either way.
 #
 # `edited` is a trigger so that retitling a PR to "release: ..." runs the check.
 name: release-pr
