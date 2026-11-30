@@ -755,7 +755,8 @@ class ReviewEngine:
 
         A head whose run ended `failed` is queued again as that run's next round
         (issue 505): a failure in the review set is not a verdict on the code.
-        A head whose run is still open gets nothing new (`review.watch_known`).
+        A head whose run is still open (`queued`, `running`, or `merging` while
+        its merge is in progress) gets nothing new (`review.watch_known`).
         A head whose run ended any other way (`approved`, `changes`, ...) has had
         its review: nothing runs, and `notify_command` is told the label was
         ignored and why (`review.watch_final`). In every case the label comes off."""
@@ -813,7 +814,7 @@ class ReviewEngine:
         `label_ignored` and a `note`. A label that won't come off is left for the
         next poll without a notice, so the notice is sent once per labelling."""
         label = self._cfg.label
-        if state in ("approved", "changes", "merging", "merged", "unmerged"):
+        if state in ("approved", "changes", "merged", "unmerged"):
             how = "a verdict is final for its head; push a new commit to review again"
         else:
             how = "only a failed run is queued again; push a new commit to review again"

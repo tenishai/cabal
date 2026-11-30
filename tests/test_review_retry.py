@@ -122,6 +122,19 @@ async def test_watch_known_an_open_run_relabelled_is_neither_queued_nor_notified
     assert notified.bodies == []
 
 
+async def test_watch_known_a_merging_head_relabelled_is_neither_queued_nor_notified(app: FastAPI) -> None:
+    # `merging` is open (reviews.OPEN_STATES): the merge is in progress, so the label is known.
+    gh = WatchGitHub({REPO: [_pull(139)]})
+    notified = Notified()
+    engine = _engine(app, gh, notified)
+    run_id = await _labelled_and_ended(app, gh, engine, "merging")
+    assert await engine.watch() == 0
+    [run] = await _runs(app)
+    assert (run["id"], run["state"], run["round"]) == (run_id, "merging", 1)
+    assert gh.removed == [(REPO, 139, LABEL), (REPO, 139, LABEL)]
+    assert notified.bodies == []
+
+
 async def test_watch_known_a_label_that_wont_come_off_is_notified_once_it_does(app: FastAPI) -> None:
     gh = WatchGitHub({REPO: [_pull(139)]})
     notified = Notified()
