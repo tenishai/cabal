@@ -1653,11 +1653,33 @@ class ReviewEngine:
         await self._notify(run_id)
 
     async def _cleanup(self, workspace: str | None) -> None:
+        """Run `cleanup_command` on a step's workspace. A failure is logged, and
+        recorded on the outcome of the step that holds the workspace as
+        `cleanup: {ok: false, rc, error, workspace}`, so `cbl review show` shows
+        the leaked checkout (issue 476). The record is a courtesy: if it can't be
+        written, the log line still has it and the step goes on."""
         if not workspace or not self._cfg.cleanup_command:
             return
         rc, _out, err = await self._run_command(_fill(self._cfg.cleanup_command, workspace=workspace), limit_s=120.0)
-        if rc != 0:
-            log.warning("review.cleanup_failed", workspace=workspace, rc=rc, error=err.strip()[-300:])
+        if rc == 0:
+            return
+        error = err.strip()[-300:]
+        log.warning("review.cleanup_failed", workspace=workspace, rc=rc, error=error)
+        record = {"ok": False, "rc": rc, "error": error, "workspace": workspace}
+        try:
+            async with open_session(self._state.sessionmaker) as session:
+                step = (
+                    await session.execute(
+                        select(ReviewStep)
+                        .where(ReviewStep.workspace == workspace)
+                        .order_by(ReviewStep.started_at.desc().nulls_last())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if step is not None:
+                    step.outcome = {**(step.outcome or {}), "cleanup": record}
+        except Exception as exc:  # noqa: BLE001 -- the log line above has the failure
+            log.warning("review.cleanup_unrecorded", workspace=workspace, error=repr(exc))
 
     async def _notify(self, run_id: str, extra: dict[str, Any] | None = None) -> None:
         """Run `notify_command` with the run's JSON on stdin, plus `extra`'s keys

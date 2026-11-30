@@ -1,0 +1,75 @@
+# A release PR: an Alembic head change must ship with a CHANGELOG Upgrading entry (issue 259).
+#
+# cabal applies its migrations at startup, so the CHANGELOG is where an operator learns,
+# before stopping the service, that a release changes the database and needs a backup.
+# scripts/check_release_migrations.py compares the Alembic head at the previous release
+# tag with the head of the PR. It exits 1 when the head moved and the section being
+# released has no Upgrading entry naming the new head. It exits 2 when it can't run: a
+# head or the tag it can't read, or a CHANGELOG section it can't find (RELEASING.md,
+# "The release PR"). Either one turns the job red.
+#
+# The check runs on a PR whose title starts "release:", the shape every release PR has.
+# It checks the topmost dated section, not [Unreleased]: the release PR renames
+# [Unreleased] to `[X.Y.Z] — date` and opens a fresh, empty [Unreleased] above it, so the
+# dated section is the one being released. A release PR that forgot the rename is
+# checked against the previous release's section, which can't name a migration added
+# after it, so it fails rather than passing.
+#
+# Every other PR to main runs the same job up to the check and writes the draft line
+# (`--emit`) to the job summary. That proves the checkout, tags and install on every PR,
+# not only on the few release PRs, and it never fails on CHANGELOG content. It does fail
+# when the script can't read a head or the tag (exit 2), which is a fault to fix either way.
+#
+# `edited` is a trigger so that retitling a PR to "release: ..." runs the check.
+name: release-pr
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  release-migrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # All history and tags: the script finds the previous v* tag with `git describe`
+      # and reads that tag's revision files with `git show`.
+      - name: Checkout cabal
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # Alembic reads the PR's head by loading the revision files, which import
+      # sqlalchemy and alembic; installing cabal gives the versions it pins.
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Draft Upgrading line
+        run: |
+          set -o pipefail
+          {
+            echo '### Draft Upgrading line (scripts/check_release_migrations.py --emit)'
+            echo
+            python scripts/check_release_migrations.py --emit
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: The release has an Upgrading entry for a moved Alembic head
+        if: ${{ startsWith(github.event.pull_request.title, 'release:') }}
+        run: python scripts/check_release_migrations.py
