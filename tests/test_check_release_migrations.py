@@ -319,3 +319,9 @@ def test_the_tag_reader_skips_what_alembic_skips(repo):
     out = run(repo)
     assert out.returncode == 0, out.stderr
     assert "aaa111 at v0.2.0 and now" in out.stdout
+
+
+def test_an_unknown_tag_is_an_error(repo):
+    out = run(repo, "--since", "v9.9.9")
+    assert out.returncode == 2
+    assert "v9.9.9 is not a commit or tag" in out.stderr
