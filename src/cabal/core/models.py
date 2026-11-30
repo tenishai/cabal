@@ -412,7 +412,8 @@ class TokenRevocation(Base):
 
 class ReviewRun(Base):
     """One review of one pull request head: (repo, pr, sha) is unique, so a
-    head is reviewed at most once. `seats` is the ordered list of reviewers
+    head has one run. Only a failed run is queued again, as the same row at
+    the next round (issue 505). `seats` is the ordered list of reviewers
     (e.g. ["temperance", "prudence"]); `steps` holds one row per seat.
 
     `version` is bumped on every write. A writer that read version N updates

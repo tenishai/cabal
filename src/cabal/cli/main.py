@@ -1044,7 +1044,8 @@ def review_start_cmd(
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
     """Queue a review of REPO#PR at --sha. The same head queued twice returns
-    the first run; a head is reviewed once."""
+    the first run; a head has one run, and only a failed one is queued again
+    (`cbl review retry`)."""
     seat_list = [s.strip() for s in seats.split(",") if s.strip()] or None
     body = _call_admin(
         api.review_start, token=_operator_token(), repo=repo, pr=pr, sha=sha, seats=seat_list

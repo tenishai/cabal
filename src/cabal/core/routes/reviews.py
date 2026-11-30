@@ -7,7 +7,8 @@ POST /reviews/{id}/cancel  cancel a run that hasn't ended
 POST /reviews/retry        queue a PR's newest run again if it failed (issue 505)
 
 Queuing the same (repo, pr, sha) twice returns the first run with
-`created: false`; a head is reviewed once. Nothing here dispatches a seat:
+`created: false`; a head has one run, and only a failed run is queued again,
+by POST /reviews/retry. Nothing here dispatches a seat:
 the engine that claims queued runs is a later step of issue 399.
 """
 
