@@ -667,7 +667,9 @@ class ReviewConfig(_Open):
     prepare_command: list[str] = Field(default_factory=list)
     # Run after a step ends, argv with {workspace}. Unset: the workspace stays.
     cleanup_command: list[str] = Field(default_factory=list)
-    # Run once per finished run with the run's JSON on stdin. Unset: logged only.
+    # Run when a run ends, with the run's JSON on stdin, and once per labelling
+    # of a head whose run is final, with `event: "label_ignored"` and a `note` added
+    # (issue 505). Unset: logged only.
     notify_command: list[str] = Field(default_factory=list)
     # GitHub, for the PR head and reviews. The token is read from this variable.
     github_api: str = "https://api.github.com"
@@ -676,7 +678,9 @@ class ReviewConfig(_Open):
     # under. A run's `requested_by` is recorded, not used for dispatch.
     dispatch_sub: str = "cabal:reviews"
     # The watch loop (step 4): every `watch_poll_seconds`, each open, non-draft PR in
-    # `repos` carrying `label` gets a run at its head, and the label is removed. A
+    # `repos` carrying `label` is looked at, and the label is removed. A new head gets
+    # a run; a head whose run failed is queued again; a head whose run ended any
+    # other way gets none, and `notify_command` gets a `label_ignored` notice. A
     # repo not listed here is never watched; `cbl review start` still works for it.
     repos: dict[str, ReviewRepoConfig] = Field(default_factory=dict)
     label: str = "ready-for-review"
@@ -776,7 +780,17 @@ def load_identity(path: str | Path) -> IdentityConfig:
     for section in unknown:
         log.warning("identity.unknown_section", section=section, path=str(p))
 
-    return IdentityConfig.model_validate(raw)
+    identity = IdentityConfig.model_validate(raw)
+    # cabal issue 476: prepare_command makes a new checkout for every step, and
+    # only cleanup_command removes it. Without one, checkouts pile up unseen.
+    if identity.review.prepare_command and not identity.review.cleanup_command:
+        log.warning(
+            "identity.review_cleanup_unset",
+            path=str(p),
+            hint="[review].prepare_command is set and cleanup_command is not: "
+            "every step's workspace is kept",
+        )
+    return identity
 
 
 #: Overrides `cabal.data_dir`. The image sets it to the volume (`/data`), the same

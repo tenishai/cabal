@@ -74,11 +74,13 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   `token renew` and `token mint-service`, `secret set|unset|list`,
   `reload identity`, `persona graduate|absorb`, `primus rotate`, `session`,
   `reset-auth`, `archivist purge|erase|backfill-origin`, and `cbl guide`.
-- **Review runs and a merge gate** — `cbl review start|list|show|cancel` queue and
-  follow one review per pull-request head, taken through its seats in order (default
+- **Review runs and a merge gate** — `cbl review start|list|show|cancel|retry` queue
+  and follow review runs. A pull-request head has one run, and only a failed one is
+  queued again. A run is taken through its seats in order (default
   `temperance`, which checks the assertions a change adds, then `prudence`, which
-  reviews correctness). Off unless `[review] enabled`. A watch loop queues a
-  run for each PR that carries the `ready-for-review` label in a repo listed under
+  reviews correctness). Off unless `[review] enabled`. A watch loop gives a new
+  head a run, and queues a failed head again, for each PR that carries the
+  `ready-for-review` label in a repo listed under
   `[review.repos."owner/name"]`, and a repo that sets `merge = true` has approved runs
   merged, pinned to the reviewed commit, once CI is green (or, with
   `update_branch = true`, to the merge of the base into it, when the PR's diff is

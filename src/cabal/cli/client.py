@@ -677,6 +677,12 @@ def review_cancel(*, token: str, run_id: str, reason: str | None = None) -> dict
     return _admin_json("POST", f"/reviews/{run_id}/cancel", token=token, json=payload)
 
 
+def review_retry(*, token: str, repo: str, pr: int) -> dict[str, Any]:
+    """POST /reviews/retry (cabal issue 505): queue the PR's newest run again
+    if it failed."""
+    return _admin_json("POST", "/reviews/retry", token=token, json={"repo": repo, "pr": pr})
+
+
 def get_task(*, token: str, target: str, task_id: str) -> dict[str, Any]:
     """GetTask: the v1.0 Task as the daemon has it now."""
     return _a2a_v1(token=token, target=target, method="GetTask", params={"id": task_id})

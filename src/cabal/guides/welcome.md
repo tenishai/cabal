@@ -54,7 +54,7 @@ There are two kinds, and they live in different places.
 | Send work that starts later | `cbl dispatch --detach --not-before 17:00 <agent> "text"` (HH:MM is this machine's time zone, or give an ISO 8601 time); `cbl tasks --scheduled` lists what's waiting, `cbl task <id> --cancel` cancels one |
 | Send work to whichever member of a group is free | `[groups]` in identity.toml names the members in order; `cbl dispatch --detach group:<name> "text"` starts it on the first member with nothing running, and it waits as `scheduled` while all are busy |
 | Answer a task that stopped with questions | `cbl task <id> --answer "text"` (state `input-required`) puts it back in the queue; a group task goes to the next idle member, any other to the agent that asked |
-| Have a pull request reviewed, and merged when approved | `cbl review start <owner/repo> <pr> --sha <sha>`, or label the PR `ready-for-review` in a repo under `[review.repos]`; `cbl review list`, `show`, `cancel` follow it. Needs `[review] enabled = true`; `merge = true` on a repo adds the merge gate |
+| Have a pull request reviewed, and merged when approved | `cbl review start <owner/repo> <pr> --sha <sha>`, or label the PR `ready-for-review` in a repo under `[review.repos]`; `cbl review list`, `show`, `cancel` follow it, and `retry` queues a failed run again. Needs `[review] enabled = true`; `merge = true` on a repo adds the merge gate |
 | Talk to a persona | `cbl chat <agent>`, or the terminal UI `cabal` (boots its own in-process app) |
 | See who is registered | `cbl status`, which also shows live Claude Code sessions that run the presence hook |
 | Watch events as they happen | `cbl tail` |
@@ -140,14 +140,15 @@ started it.
 
 ### Review runs and the merge gate
 
-`[review] enabled = true` turns on an engine that takes each queued review run (one per pull
-request head) through its seats in order, reading each seat's outcome itself. A watch loop
-queues a run for every open PR carrying `[review] label` in a repo listed under
-`[review.repos."owner/name"]`. A repo with `merge = true` also has approved runs merged, pinned
-to the reviewed commit, once CI is green. With `update_branch = true`, a branch the base
-has overtaken is updated first and merged at that update, if the PR's diff is unchanged
-(`docs/review-base-update.md`). Its keys, and the checks made on a label, are in
-`identity.toml.example`.
+`[review] enabled = true` turns on an engine that takes each queued review run through its
+seats in order, reading each seat's outcome itself. A pull request head has one run, and only
+a failed one is queued again. A watch loop reads every open PR carrying `[review] label` in a
+repo listed under `[review.repos."owner/name"]`: a new head gets a run, a failed head is
+queued again, and a head with a final run gets none. A repo with `merge = true` also has
+approved runs merged, pinned to the reviewed commit, once CI is green. With
+`update_branch = true`, a branch the base has overtaken is updated first and merged at that
+update, if the PR's diff is unchanged (`docs/review-base-update.md`). Its keys, and the
+checks made on a label, are in `identity.toml.example`.
 
 ### Singleton vs primus
 

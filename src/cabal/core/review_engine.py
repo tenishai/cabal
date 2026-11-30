@@ -40,7 +40,11 @@ unmerged, with a comment on the PR.
 
 The watch loop (step 4) runs in the same tick, every `watch_poll_seconds`: in each
 repo under `[review.repos]`, an open, non-draft PR carrying `label` (default
-`ready-for-review`) gets a run at its head, and the label is removed.
+`ready-for-review`) is looked at, and the label is removed. A new head gets a
+run. A head whose run ended `failed` is queued again at the next round (issue
+505). A head whose run ended any other way gets nothing, and `notify_command`
+gets a `label_ignored` notice saying why. A head whose run is still open gets
+nothing.
 
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `review.poll_seconds`
@@ -64,14 +68,14 @@ from urllib.parse import quote
 
 import httpx
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 
 from cabal.config.identity import ReviewConfig, ReviewRepoConfig
 from cabal.core.a2a.inbound import inbound_metadata
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.db import open_session
 from cabal.core.models import Conversation, ReviewRun, ReviewStep
-from cabal.core.reviews import InvalidRun, create_run, get_run
+from cabal.core.reviews import OPEN_STATES, RETRYABLE_STATES, InvalidRun, create_run, get_run
 
 log = structlog.get_logger(__name__)
 
@@ -749,9 +753,15 @@ class ReviewEngine:
     async def watch(self) -> int:
         """Queue a run for each open, non-draft PR carrying the label in a watched
         repo, at its head, then take the label off. Returns how many runs it
-        created. A head that already has a run gets none (a head is reviewed once),
-        and its label still comes off: the label asks for a review of the head it
-        was put on, and that one exists."""
+        queued, retries included.
+
+        A head whose run ended `failed` is queued again as that run's next round
+        (issue 505): a failure in the review set is not a verdict on the code.
+        A head whose run is still open (`queued`, `running`, or `merging` while
+        its merge is in progress) gets nothing new (`review.watch_known`).
+        A head whose run ended any other way (`approved`, `changes`, ...) has had
+        its review: nothing runs, and `notify_command` is told the label was
+        ignored and why (`review.watch_final`). In every case the label comes off."""
         label = self._cfg.label
         created = 0
         for repo, repo_cfg in self._cfg.repos.items():
@@ -776,22 +786,48 @@ class ReviewEngine:
                     async with open_session(self._state.sessionmaker) as session:
                         run, new = await create_run(
                             session, repo=repo, pr=pull.number, sha=pull.sha, seats=seats,
-                            requested_by=f"label:{actor}", trigger="label",
+                            requested_by=f"label:{actor}", trigger="label", retry_failed=True,
                         )
-                        run_id, state = run.id, run.state
+                        run_id, state, round_ = run.id, run.state, run.round
                 except InvalidRun as exc:
                     log.warning("review.watch_refused", repo=repo, pr=pull.number, error=str(exc))
                     continue
                 created += int(new)
-                log.info(
-                    "review.watch_queued" if new else "review.watch_known",
-                    repo=repo, pr=pull.number, sha=pull.sha, run_id=run_id, state=state,
-                )
+                if new:
+                    log.info("review.watch_queued", repo=repo, pr=pull.number, sha=pull.sha,
+                             run_id=run_id, state=state, round=round_)
+                elif state in OPEN_STATES or state in RETRYABLE_STATES:
+                    # Still failed here only when this read missed another writer's retry.
+                    log.info("review.watch_known", repo=repo, pr=pull.number, sha=pull.sha,
+                             run_id=run_id, state=state)
+                else:
+                    await self._label_on_final(repo, pull, run_id, state)
+                    continue
                 try:
                     await self._gh.remove_label(repo, pull.number, label)
                 except Exception as exc:  # noqa: BLE001 -- the run exists; a stuck label only repeats "known"
                     log.warning("review.label_not_removed", repo=repo, pr=pull.number, error=repr(exc))
         return created
+
+    async def _label_on_final(self, repo: str, pull: OpenPull, run_id: str, state: str) -> None:
+        """The label is on a head whose run already ended with something other
+        than a failure (issue 505). Take the label off, then tell
+        `notify_command` why nothing ran: the run's JSON with `event` set to
+        `label_ignored` and a `note`. A label that won't come off is left for the
+        next poll without a notice, so the notice is sent once per labelling."""
+        label = self._cfg.label
+        if state in ("approved", "changes", "merged", "unmerged"):
+            how = "a verdict is final for its head; push a new commit to review again"
+        else:
+            how = "only a failed run is queued again; push a new commit to review again"
+        note = f"{pull.sha[:12]} already has a review run that ended {state}, so the label queued nothing: {how}"
+        log.info("review.watch_final", repo=repo, pr=pull.number, sha=pull.sha, run_id=run_id, state=state, note=note)
+        try:
+            await self._gh.remove_label(repo, pull.number, label)
+        except Exception as exc:  # noqa: BLE001 -- the next poll tries again
+            log.warning("review.label_not_removed", repo=repo, pr=pull.number, error=repr(exc))
+            return
+        await self._notify(run_id, extra={"event": "label_ignored", "note": note})
 
     async def _vet(self, repo: str, repo_cfg: ReviewRepoConfig, pull: OpenPull) -> tuple[str | None, str | None]:
         """(who labelled the PR, why it must not be reviewed or None), issue 431."""
@@ -961,8 +997,11 @@ class ReviewEngine:
             return ""
         round_, prev = prior_rounds(reviews, login, snap.sha)
         async with open_session(self._state.sessionmaker) as session:
+            # A retried run (issue 505) is already past this count at its head:
+            # keep the larger round, so the retry still reads as round N+1.
+            stored = case((ReviewRun.round > round_, ReviewRun.round), else_=round_)
             await session.execute(
-                update(ReviewRun).where(ReviewRun.id == snap.run_id).values(round=round_, prev_verdict=prev)
+                update(ReviewRun).where(ReviewRun.id == snap.run_id).values(round=stored, prev_verdict=prev)
             )
         if prev is None:
             return ""
@@ -1614,20 +1653,44 @@ class ReviewEngine:
         await self._notify(run_id)
 
     async def _cleanup(self, workspace: str | None) -> None:
+        """Run `cleanup_command` on a step's workspace. A failure is logged, and
+        recorded on the outcome of the step that holds the workspace as
+        `cleanup: {ok: false, rc, error, workspace}`, so `cbl review show` shows
+        the leaked checkout (issue 476). The record is a courtesy: if it can't be
+        written, the log line still has it and the step goes on."""
         if not workspace or not self._cfg.cleanup_command:
             return
         rc, _out, err = await self._run_command(_fill(self._cfg.cleanup_command, workspace=workspace), limit_s=120.0)
-        if rc != 0:
-            log.warning("review.cleanup_failed", workspace=workspace, rc=rc, error=err.strip()[-300:])
+        if rc == 0:
+            return
+        error = err.strip()[-300:]
+        log.warning("review.cleanup_failed", workspace=workspace, rc=rc, error=error)
+        record = {"ok": False, "rc": rc, "error": error, "workspace": workspace}
+        try:
+            async with open_session(self._state.sessionmaker) as session:
+                step = (
+                    await session.execute(
+                        select(ReviewStep)
+                        .where(ReviewStep.workspace == workspace)
+                        .order_by(ReviewStep.started_at.desc().nulls_last())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if step is not None:
+                    step.outcome = {**(step.outcome or {}), "cleanup": record}
+        except Exception as exc:  # noqa: BLE001 -- the log line above has the failure
+            log.warning("review.cleanup_unrecorded", workspace=workspace, error=repr(exc))
 
-    async def _notify(self, run_id: str) -> None:
+    async def _notify(self, run_id: str, extra: dict[str, Any] | None = None) -> None:
+        """Run `notify_command` with the run's JSON on stdin, plus `extra`'s keys
+        (a label the watch loop ignored adds `event` and `note`, issue 505)."""
         if not self._cfg.notify_command:
             return
         from cabal.core.reviews import to_dict
 
         async with open_session(self._state.sessionmaker) as session:
             run = await get_run(session, run_id)
-            body = json.dumps(to_dict(run)).encode() if run is not None else b"{}"
+            body = json.dumps({**to_dict(run), **(extra or {})}).encode() if run is not None else b"{}"
         rc, _out, err = await self._run_command(self._cfg.notify_command, stdin=body, limit_s=60.0)
         if rc != 0:
             log.warning("review.notify_failed", run_id=run_id, rc=rc, error=err.strip()[-300:])
