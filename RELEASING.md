@@ -37,7 +37,9 @@ carries:
   metadata, so this is the only place the number lives). The rc is written `0.5.0rc1`.
 - `CHANGELOG.md`: rename `## [Unreleased]` to `## [X.Y.Z] — YYYY-MM-DD` and put a fresh empty
   `## [Unreleased]` above it. Add an `### Upgrading` section: migrations (they apply at
-  startup), config changes, and what an operator must run.
+  startup), config changes, and what an operator must run. When the release adds a
+  migration, an Upgrading entry must name the new Alembic head; the release check below
+  fails without one.
 - `requirements-sources.txt`: the techne and liminal tags a non-dev install picks up. The
   0.4.0 PR moved them (techne v0.18.2 to v0.19.0, liminal v0.5.0 to v0.7.1) and said so in
   Upgrading. The Dockerfile pins liminal and techne wheels by version and sha256
@@ -53,6 +55,37 @@ carries:
 
 Check `git log --oneline v<previous>..HEAD` against `[Unreleased]`
 and add whatever is missing.
+
+### The migration check
+
+`scripts/check_release_migrations.py` (issue #259) compares the Alembic head at the
+previous release tag with the head now. If the head moved, the section being released must
+have an entry under `### Upgrading` that names the new head's revision id. Otherwise the
+script exits 1. It reads the two heads by different means: the current head comes from
+Alembic's own `ScriptDirectory` on the working tree, and the tag's head comes from parsing
+the revision files out of `git show <tag>:src/cabal/migrations/versions/...` without
+running them. That way, one parser bug can't give the same wrong answer twice. A revision
+file either side can't read, or a released migration that has since gone missing, exits 2.
+That is never a pass.
+
+```
+python scripts/check_release_migrations.py --unreleased --emit   # a draft Upgrading line
+python scripts/check_release_migrations.py --unreleased          # before the rename
+python scripts/check_release_migrations.py                       # after it: the topmost dated section
+```
+
+The previous tag is the nearest `v*` tag reachable from HEAD, skipping one on HEAD itself;
+`--since vX.Y.Z` names another. The draft names every revision added since the tag; edit
+its wording, but keep the head's id in it. A release with no migration says
+`- **No database migrations.**`, as before, and the check passes it without reading the
+CHANGELOG.
+
+In CI, `.github/workflows/release-pr.yml` runs the check on a PR whose title starts
+`release:`, against the topmost dated section. That is the section the PR is releasing,
+since it has already renamed `[Unreleased]`. On every other PR to main, the same job only
+writes the draft line to its summary. The job is not one of the checks the ruleset
+requires, so read it before you merge a release PR: a red `release-migrations` means the
+Upgrading entry is missing.
 
 Run the full suite before you open the PR. The PR needs the `ci` and `dco` checks, one
 review, and a squash merge. `pyproject.toml` is code, so Prudence reviews it through the
