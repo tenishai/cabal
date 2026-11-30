@@ -1841,7 +1841,6 @@ class ReviewEngine:
         for task_id, abort in list(self._aborts.items()):
             if task_id not in live:
                 del self._aborts[task_id]
-                self._overdue.discard(task_id)
                 log.info("review.abort_took", task_id=task_id, run_id=abort.run_id, reason=abort.reason,
                          late=abort.reported)
                 await self._mark_took(abort, task_id, True)
@@ -1860,7 +1859,9 @@ class ReviewEngine:
         still live `OVERDUE_FACTOR * step_timeout_s` after its dispatch is
         logged once, and its step, if one is known, gets the task in
         `outcome.overdue`. Found by the task's row, so a task this engine never
-        aborted (one let go before a restart of the engine) is found too."""
+        aborted (one let go before a restart of the engine) is found too. A
+        flagged task that is no longer live is dropped from `_overdue`, whether
+        or not it was aborted, so the set holds only live tasks."""
         bound = OVERDUE_FACTOR * self._cfg.step_timeout_s
         async with open_session(self._state.sessionmaker) as session:
             rows = (
@@ -1870,6 +1871,7 @@ class ReviewEngine:
                     )
                 )
             ).all()
+            self._overdue &= {str(task_id) for task_id, _, _ in rows}
             fresh = []
             for task_id, seat, created in rows:
                 dispatched = _aware(created)

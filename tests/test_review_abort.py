@@ -287,7 +287,7 @@ async def test_a_running_step_in_a_running_run_is_not_aborted(app: FastAPI, monk
 
 
 async def test_an_overdue_task_is_flagged(app: FastAPI, seat_kind: Any) -> None:
-    seat_kind(heeds_abort=False)
+    seat = seat_kind(heeds_abort=False)
     engine, _ = _engine(app, FakeGitHub(), prepare_command=_prepare("x"), step_timeout_s=TIMEOUT)
     run_id = await _queue(app)
     task_id = await _started(app, engine, run_id)
@@ -304,6 +304,31 @@ async def test_an_overdue_task_is_flagged(app: FastAPI, seat_kind: Any) -> None:
     assert flagged[0]["seat"] == "echo" and flagged[0]["run_id"] == run_id
     step = (await _run(app, run_id))["steps"][0]
     assert step["outcome"]["overdue"] == [task_id]
+    seat.release.set()  # the aborted task ends late
+    await _until_task_ends(app, task_id)
+    await engine.tick()
+    assert task_id not in engine._overdue
+
+
+async def test_an_overdue_task_that_ends_without_an_abort_is_dropped(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A fresh engine never aborted the task, so only the overdue check itself
+    # can see that it ended and forget it.
+    _recording_aborts(app, monkeypatch)
+    engine, _ = _engine(app, FakeGitHub(), prepare_command=_prepare("x"), step_timeout_s=TIMEOUT)
+    run_id = await _queue(app)
+    task_id = await _started(app, engine, run_id)
+    await _until_task_ends(app, task_id)
+    await _pin_working(app, task_id)
+    await _backdate(app, task_id, 2 * TIMEOUT + 50)
+    fresh, _ = _engine(app, FakeGitHub(), prepare_command=_prepare("x"), step_timeout_s=TIMEOUT)
+    await fresh._check_overdue(datetime.now(UTC))
+    assert fresh._overdue == {task_id} and not fresh._aborts
+    async with open_session(app.state.sessionmaker) as session:
+        await session.execute(update(Conversation).where(Conversation.task_id == task_id).values(state="completed"))
+    await fresh._check_seats(datetime.now(UTC))
+    assert fresh._overdue == set()
 
 
 async def test_an_overdue_task_is_found_by_its_row_after_an_engine_restart(
