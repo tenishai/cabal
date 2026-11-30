@@ -280,7 +280,8 @@ async def test_a_running_step_in_a_running_run_is_not_aborted(app: FastAPI, monk
     await _pin_working(app, task_id)
     await engine.tick()
     await engine.tick()
-    assert sent == []  # the overdue-abort sweep leaves a seat the run still waits on
+    # The step's task is live and its run is still running, so no tick aborts it.
+    assert sent == []
 
 
 # ---- part 2: a task far past step_timeout_s is flagged ------------------------------
