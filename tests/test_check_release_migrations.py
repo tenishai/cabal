@@ -181,19 +181,20 @@ def test_a_tag_with_no_migrations_directory_is_handled(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "source",
+    ("source", "message"),
     [
-        "revision = 'bbb222'\ndown_revision = (\n",              # not Python
-        "down_revision = 'aaa111'\n",                             # no revision
-        "revision = 'bbb222'\n",                                  # no down_revision
-        "revision = make_id()\ndown_revision = 'aaa111'\n",       # not a literal
-        "revision = 7\ndown_revision = 'aaa111'\n",               # not a string
-        "revision = 'bbb222'\ndown_revision = 'zzz999'\n",        # revises nothing there
-        "revision = 'aaa111'\ndown_revision = None\n",            # defined twice
+        ("revision = 'bbb222'\ndown_revision = (\n", "not valid Python"),
+        ("down_revision = 'aaa111'\n", "no module-level `revision`"),
+        ("revision = 'bbb222'\n", "no module-level `down_revision`"),
+        ("revision = make_id()\ndown_revision = 'aaa111'\n", "`revision` is not a literal"),
+        ("revision = 7\ndown_revision = 'aaa111'\n", "`revision` is not a non-empty string"),
+        ("revision = 'bbb222'\ndown_revision = ('aaa111', 'zzz999')\n", "revises zzz999, which is not there"),
+        ("revision = 'aaa111'\ndown_revision = None\n", "revision aaa111 is defined twice"),
+        ("revision = 'bbb222'\nrevision = 'ccc333'\ndown_revision = 'aaa111'\n", "assigned more than once"),
     ],
-    ids=["syntax", "no-revision", "no-down", "not-literal", "not-str", "dangling", "duplicate"],
+    ids=["syntax", "no-revision", "no-down", "not-literal", "not-str", "dangling", "duplicate", "reassigned"],
 )
-def test_a_revision_file_the_tag_parser_cant_read_is_an_error_not_a_pass(repo, source):
+def test_a_revision_file_the_tag_parser_cant_read_is_an_error_not_a_pass(repo, source, message):
     repo.write(VERSIONS / "bbb222_bad.py", source)
     repo.commit("bad revision")
     repo.tag("v0.2.0")
@@ -202,7 +203,8 @@ def test_a_revision_file_the_tag_parser_cant_read_is_an_error_not_a_pass(repo, s
     (repo.path / VERSIONS / "bbb222_bad.py").unlink()
     out = run(repo, "--since", "v0.2.0")
     assert out.returncode == 2, (out.stdout, out.stderr)
-    assert out.stderr.startswith("error: ")
+    assert out.stderr.startswith("error: v0.2.0:src/cabal/migrations/versions/") or "which is not there" in out.stderr
+    assert message in out.stderr
     assert run(repo, "--since", "v0.2.0", "--emit").returncode == 2
 
 
@@ -309,7 +311,8 @@ def test_the_tag_reader_skips_what_alembic_skips(repo):
     reader either."""
     repo.write(VERSIONS / "__init__.py", "")
     repo.write(VERSIONS / "README.md", "notes")
-    repo.write(VERSIONS / "old" / "zzz_m.py", "not a revision")
+    # A directory whose name looks like a revision file: only the blob check skips it.
+    repo.write(VERSIONS / "archive.py" / "zzz_m.py", "not a revision")
     repo.commit("extras")
     repo.tag("v0.2.0")
     repo.commit()
