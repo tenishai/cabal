@@ -146,8 +146,8 @@ a failed one is queued again. A watch loop reads every open PR carrying `[review
 repo listed under `[review.repos."owner/name"]`: a new head gets a run, a failed head is
 queued again, and a head with a final run gets none. A repo with `merge = true` also has
 approved runs merged, pinned to the reviewed commit, once CI is green. With
-`update_branch = true`, a branch the base has overtaken is updated first and merged at that update, if the PR's diff is unchanged
-(`docs/review-base-update.md`). Its keys, and the checks made on a label, are in
+`update_branch = true`, a branch the base has overtaken is updated first and merged at that
+update, if the PR's diff is unchanged (`docs/review-base-update.md`). Its keys, and the checks made on a label, are in
 `identity.toml.example`.
 
 ### Singleton vs primus
