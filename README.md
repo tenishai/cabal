@@ -187,6 +187,16 @@ handler always shows it, since it reads no env var). Older liminal ignores
 the handlers' `status()` and shows them `ready`. The tools stay listed either
 way, because a persona's `tool_extras` can still name a corpus.
 
+## Install
+
+Cabal is on PyPI as `tenish-cabal` (Python 3.12 or newer):
+
+```bash
+pip install tenish-cabal
+```
+
+Extras: `[memory]` adds techne, `[mcp]` adds liminal, `[tui]` the terminal UI. The quickstarts below work from a clone, which also holds the compose files and scripts the package doesn't ship.
+
 ## Quickstart (development)
 
 **Prerequisites**: Python 3.12 or newer, `git`, and on Debian/Ubuntu
@@ -599,4 +609,4 @@ have had AI help.
 
 Copyright (c) 2026 tenish and the cabal contributors
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/tenishai/cabal/blob/main/LICENSE).
