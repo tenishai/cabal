@@ -29,16 +29,20 @@ such a failure; an outage (5xx, 429, network) is waited out for at most
 `step_timeout_s`, then is one too. A timed-out seat's task is aborted before
 the retry. When a run ends, `cleanup_command` and `notify_command` run.
 
-Seat tasks the engine has let go of (issue 503). Each tick, after the runs
-move on, the engine aborts every task it dispatched that is still live but no
-longer waited on: a timed-out attempt, the task of a run that ended (head
-moved, cancel, failure). A task is live while it is `submitted`, `working` or
-`scheduled` (`_LIVE_TASK`). Each such abort is checked: a task still live
-`ABORT_GRACE_S` after its abort is logged (`review.abort_not_taken`)
-and marked on its step (`outcome.aborts[].took = false`). A task the engine
-dispatched that is still live `OVERDUE_FACTOR` times `step_timeout_s` after it
-was dispatched is logged (`review.task_overdue`) and marked on its step
-(`outcome.overdue`), whether or not anything aborted it. The abort is the
+Seat tasks the engine has let go of (issue 503). A timed-out attempt is
+aborted when it times out. Each tick, after the runs move on, the engine also
+aborts a live task named by a step that isn't running or whose run has ended
+(head moved, cancel, failure), and a timed-out attempt it aborted earlier,
+held in memory (`_aborts`), whose run has since ended. A task is live while
+it is `submitted`, `working` or `scheduled` (`_LIVE_TASK`). Each such abort is
+checked: a task still live `ABORT_GRACE_S` after its abort is logged
+(`review.abort_not_taken`) and marked on its step
+(`outcome.aborts[].took = false`). A task the engine dispatched that is still
+live `OVERDUE_FACTOR` times `step_timeout_s` after it was dispatched is logged
+(`review.task_overdue`), whether or not anything aborted it, and marked on its
+step (`outcome.overdue`) if a step names it. `_aborts` does not survive an
+engine restart, so after one a live task that no step names (a timed-out
+attempt) is flagged overdue but not aborted. The abort is the
 in-process AbortGraph signal: it ends a task whose seat runs in this process
 and observes it, and does not reach a seat cabal dispatches to over HTTP
 (issue 508). There the mark is what tells the operator the seat is wedged.
@@ -1756,7 +1760,7 @@ class ReviewEngine:
     # -- seat tasks the engine let go of (issue 503)
 
     async def _check_seats(self, now: datetime) -> None:
-        """Abort each live task a run no longer waits on, check that each abort
+        """Abort the live tasks `_abort_let_go` finds, check that each abort
         took, and flag a task that runs far past `step_timeout_s`."""
         try:
             await self._abort_let_go(now)
