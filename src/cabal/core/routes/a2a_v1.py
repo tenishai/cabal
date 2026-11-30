@@ -123,7 +123,13 @@ from cabal.core.routes._dispatch_auth import (
     task_reader,
     verify_caller,
 )
-from cabal.core.scheduler import announce_end, cancel_scheduled, group_members, parse_not_before
+from cabal.core.scheduler import (
+    announce_end,
+    cancel_scheduled,
+    group_members,
+    parse_not_before,
+    task_visible,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -592,16 +598,13 @@ def _visible(
     """Whether the caller may see `row`: a task on this persona that the
     caller sent, or any task on it for the operator. A group task (cabal
     issue 423) is on every member's persona, since which member runs it is
-    settled only when it starts."""
-    if row is None:
-        return False
-    if row.target_agent != agent_name and not (
-        row.target_group is not None
-        and agent_name in (group_members(app_state, row.target_group) or [])
-    ):
-        return False
+    settled only when it starts. The rule is `scheduler.task_visible`, which a
+    wait on tasks (cabal issue 483) applies too."""
     is_operator, sub = _owner_filter(claims)
-    return is_operator or (sub is not None and sub == row.caller_agent)
+    return task_visible(
+        row, agent_name, operator=is_operator, sub=sub,
+        members=lambda group: group_members(app_state, group),
+    )
 
 
 async def _load_row(request: Request, task_id: str) -> Conversation | None:

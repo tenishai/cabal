@@ -19,11 +19,17 @@ on as well as a time:
   ended, or a wait on a task the agent can't see, writes none of them, and
   `broker/waiting.handle_waiting`, which calls `book`, pauses the task
   (`input-required`) with the reason.
-- **Seeing a task.** The waiting agent may wait on a task it can see as a
-  caller: one it dispatched itself (`conversations.caller_agent` is its name or
-  `agent:<name>`), the rule GetTask applies (`routes/a2a_v1._visible`). Any
-  other id, one that doesn't exist included, is refused the same way, so the
-  refusal never tells the agent a task exists.
+- **Seeing a task.** The waiting agent may wait on a task GetTask would show
+  it: the rule is `scheduler.task_visible`, which `routes/a2a_v1._visible`
+  calls too. The agent asks as a GetTask on its own persona with its own
+  token: `sub` `agent:<name>` (`auth.jwt.AGENT_SUB_PREFIX`), not the
+  operator. So the task must be on the agent's persona, or a group task of a
+  group it is in (`[groups]`, read live through the router's
+  `group_members`), and its `caller_agent` must be exactly `agent:<name>`. A
+  task the agent sent to another persona is refused, as GetTask on the
+  agent's persona hides it, and so is a row whose `caller_agent` is the bare
+  name. Any other id, one that doesn't exist included, is refused the same
+  way, so the refusal never tells the agent a task exists.
 - **Events.** `completed` matches a task that settled `completed`; `failed`
   one that settled `failed`, `canceled` or `rejected`; `settled` any settle
   (`subscriptions.is_settled`, `input-required` included). `mode` `all` fires
@@ -64,6 +70,7 @@ pass here runs inside a settle, the startup sweep or a Scheduler tick.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -73,8 +80,10 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
+from cabal.core.auth.jwt import AGENT_SUB_PREFIX
 from cabal.core.db import open_session
 from cabal.core.models import Conversation, Event, TaskSubscription, TaskWait
+from cabal.core.scheduler import task_visible
 from cabal.core.subscriptions import MAX_DEPTH, TERMINAL_STATES, is_settled, settle_key
 
 log = structlog.get_logger(__name__)
@@ -132,9 +141,15 @@ def parse_on_tasks(waiting: dict[str, Any]) -> OnTasks | None:
     return OnTasks(ids=unique, event=event, mode=mode)
 
 
-def visible_to(row: Conversation | None, agent: str) -> bool:
-    """Whether `agent` may see `row` as its caller: it dispatched it."""
-    return row is not None and row.caller_agent in {agent, f"agent:{agent}"}
+def visible_to(
+    row: Conversation | None, agent: str, members: Callable[[str], list[str] | None]
+) -> bool:
+    """Whether `agent` may wait on `row`: whether GetTask on `agent`'s persona,
+    asked with `agent`'s own token (`sub` `agent:<agent>`, not the operator),
+    shows it (`scheduler.task_visible`). `members` is the `[groups]` lookup."""
+    return task_visible(
+        row, agent, operator=False, sub=f"{AGENT_SUB_PREFIX}{agent}", members=members
+    )
 
 
 # ---- booking ----------------------------------------------------------------------
@@ -152,13 +167,15 @@ async def book(
     claims: dict[str, Any],
     on: OnTasks,
     condition: str,
+    members: Callable[[str], list[str] | None],
 ) -> str:
     """End `task` as `response`, schedule `continuation` at `until` and write
     the wait, in one transaction. Returns the wait's id.
 
     `response` is the waiting task as it is stored: `completed`, with
     `cabal_continued_by` naming `continuation`. `target` is the waiting agent's
-    row (`AgentRow`), on which the continuation runs. Raises Refused, and
+    row (`AgentRow`), on which the continuation runs. `members` names a
+    group's members (`[groups]`), for `visible_to`. Raises Refused, and
     writes nothing, when the agent can't see an awaited task or `task` is no
     longer running (it ended in the meantime)."""
     wait_id = str(uuid.uuid4())
@@ -166,7 +183,7 @@ async def book(
     async with open_session(sessionmaker) as session:
         for awaited in on.ids:
             row = await session.get(Conversation, awaited)
-            if awaited == task.id or not visible_to(row, target.name):
+            if awaited == task.id or not visible_to(row, target.name, members):
                 raise Refused(f"there is no task {awaited!r} that {target.name} can see")
         ended = await session.execute(
             update(Conversation)

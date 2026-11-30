@@ -3,7 +3,8 @@
 A worker that reaches a step it may not run yet (a build before its build window)
 commits, ends its turn with reason code 705 and
 
-    metadata.cabal_waiting = {"condition": "<what it waits for>", "until": "<ISO 8601>"?}
+    metadata.cabal_waiting = {"condition": "<what it waits for>", "until": "<ISO 8601>"?,
+                              "on_tasks": {"ids": [...], "event": ..., "mode": ...}?}
 
 and stops, instead of sleeping on the clock.
 
@@ -18,12 +19,15 @@ and stops, instead of sleeping on the clock.
   through a door that doesn't pass them), when `until` is after the caller's
   token expires, after `cabal.max_wait_continuations` continuations in a row, or
   when scheduling the continuation fails. In each of those cases the reason is in
-  `cabal_reason_message`; with no `until` at all there is no reason to give.
+  `cabal_reason_message`. A reply with neither `until` nor `on_tasks` gives no
+  reason: it is the plain "re-dispatch me" pause.
 - With `on_tasks` as well (cabal issue 483), the wait is booked through
-  `core/waits.py`: the continuation is still scheduled at `until`, which is the
-  wait's ceiling, and it starts early when the awaited tasks' outcome matches.
-  `on_tasks` without `until`, a malformed `on_tasks`, or a task the agent can't
-  see pauses the task (`input-required`) with the reason.
+  `core/waits.py` (`waits.book`): the continuation is still scheduled at
+  `until`, which is the wait's ceiling, and it starts early when the awaited
+  tasks' outcome matches. `on_tasks` without `until`, a malformed `on_tasks`, a
+  task GetTask wouldn't show the agent (`scheduler.task_visible`), or a task
+  that ended before the wait was booked pauses the task (`input-required`)
+  with a reason starting "cabal can't book this wait: ".
 - The continuation keeps the caller-declared keys (`cabal_delegation_depth`,
   `cabal_trace_id`): it is the same piece of work, so it runs at the same
   delegation depth and on the same trace.
@@ -153,6 +157,7 @@ async def handle_waiting(
                 claims=claims,
                 on=on,
                 condition=condition,
+                members=router.group_members,
             )
             log.info("waiting.booked", task_id=task.id, wait_id=wait_id, on_tasks=list(on.ids))
         else:

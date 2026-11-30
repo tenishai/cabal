@@ -59,6 +59,33 @@ def group_members(app_state: Any, group: str) -> list[str] | None:
     return groups.get(group)
 
 
+def task_visible(
+    row: Conversation | None,
+    agent_name: str,
+    *,
+    operator: bool,
+    sub: str | None,
+    members: Callable[[str], list[str] | None],
+) -> bool:
+    """Whether a caller may see `row` on `agent_name`'s persona: the rule
+    GetTask applies (`routes/a2a_v1._visible`), and a wait on tasks
+    (`waits.book`, cabal issue 483), so a wait sees exactly what GetTask
+    shows the same caller.
+
+    The task must be on the persona: its `target_agent`, or, for a group task
+    (cabal issue 423), a group whose members (`members(group)`) include the
+    persona, since which member runs it is settled only when it starts. Then
+    the operator sees it, and anyone else only when `sub` is exactly the
+    task's `caller_agent`."""
+    if row is None:
+        return False
+    if row.target_agent != agent_name and not (
+        row.target_group is not None and agent_name in (members(row.target_group) or [])
+    ):
+        return False
+    return operator or (sub is not None and sub == row.caller_agent)
+
+
 def parse_not_before(value: Any) -> datetime:
     """`cabal_not_before` as an aware UTC datetime. ISO 8601 with an offset;
     a naive time is refused, because the server's zone is not the caller's."""

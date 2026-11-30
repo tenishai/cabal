@@ -14,6 +14,8 @@ to echo, whose 705 reply `DispatchRouter.dispatch` passes to
 The waiting agent is `echo`. The tasks it waits on are rows it dispatched
 (`caller_agent` `agent:echo`); each is ended through
 `Bookkeeper.on_dispatch_success`, the end-state write a real task's run makes.
+Which tasks echo may wait on is checked against GetTask itself, asked by echo
+on its own path, on an app with a second persona (tck) and `[groups]`.
 """
 
 from __future__ import annotations
@@ -29,10 +31,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, update
 
+from cabal.config.identity import IdentityConfig
 from cabal.core import subscriptions, waits
 from cabal.core.a2a.codes import CODE_WAITING
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
@@ -43,6 +47,7 @@ from cabal.core.auth.keys import load_active_signing_key
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.db import open_session
 from cabal.core.models import Conversation, Event, TaskSubscription, TaskWait
+from cabal.core.routes.a2a_v1 import _visible
 
 UNTIL = timedelta(hours=1)
 
@@ -101,15 +106,19 @@ async def _echo(app: FastAPI) -> Any:
     return row
 
 
-async def _task_row(app: FastAPI, *, caller: str = "agent:echo", state: str = "working") -> str:
-    """A task on echo, as its dispatch's start wrote it."""
-    target = await _echo(app)
+async def _task_row(
+    app: FastAPI, *, caller: str = "agent:echo", state: str = "working", on: str = "echo", group: str | None = None
+) -> str:
+    """A task on `on` (echo unless named), as its dispatch's start wrote it."""
+    async with open_session(app.state.sessionmaker) as session:
+        target = await bulletin_store.get_active(session, on)
+    assert target is not None
     task_id = str(uuid.uuid4())
     async with open_session(app.state.sessionmaker) as session:
         session.add(
             Conversation(
-                task_id=task_id, target_agent="echo", target_generation=target.generation,
-                caller_agent=caller, state=state,
+                task_id=task_id, target_agent=on, target_generation=target.generation,
+                caller_agent=caller, state=state, target_group=group,
             )
         )
     return task_id
@@ -167,6 +176,7 @@ async def _book(
     wait_id = await waits.book(
         sm, task=task, response=reply, continuation=follow, target=await _echo(app),
         caller_agent="agent:alice", until=until, claims=await _claims(app), on=on, condition="the build",
+        members=app.state.dispatch_router.group_members,
     )
     await app.state.bookkeeper.on_dispatch_success(task, reply)  # what the router does next
     await app.state.notifier.idle()
@@ -262,6 +272,77 @@ async def test_task_wait_on_a_task_the_agent_cannot_see_is_refused(app: FastAPI)
         assert (await _row(app, waiting_id)).state == "working"
     assert await _count(app, TaskWait) == 0
     assert await _count(app, Conversation, Conversation.state == "scheduled") == 0
+
+
+# ---- seeing a task, as GetTask does --------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def papp(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[FastAPI]:
+    """The app with a second local persona, tck, and `[groups]`: echo and tck
+    are `pair`, tck alone is `solo` (as tests/test_group_dispatch.py builds it)."""
+    from cabal.agents.tck import TCK_ENV
+
+    monkeypatch.setenv(TCK_ENV, "1")
+    async with _app() as app:
+        app.state.identity = IdentityConfig(groups={"pair": ["echo", "tck"], "solo": ["tck"]})
+        yield app
+
+
+@pytest_asyncio.fixture
+async def pclient(papp: FastAPI) -> AsyncIterator[AsyncClient]:
+    async with AsyncClient(transport=ASGITransport(app=papp), base_url="http://test") as c:
+        yield c
+
+
+async def _get_task_as_echo(app: FastAPI, client: AsyncClient, task_id: str) -> bool:
+    """Whether GetTask on echo's path, with echo's own token, shows `task_id`."""
+    async with open_session(app.state.sessionmaker) as session:
+        stored = await load_active_signing_key(session, master_key=app.state.master_key)
+    assert stored is not None
+    token = mint(signing_key=stored, sub="agent:echo", aud="echo", scope=["dispatch"], ttl_seconds=3600)
+    body = (
+        await client.post(
+            "/agents/echo/a2a",
+            json={"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": task_id}},
+            headers={"A2A-Version": "1.0", "Authorization": f"Bearer {token}"},
+        )
+    ).json()
+    assert ("result" in body) != ("error" in body), body
+    return "result" in body
+
+
+#: (the awaited row's persona, its group, its caller_agent, whether echo may wait on it)
+SEEING = [
+    pytest.param("echo", None, "agent:echo", True, id="echo-sent-it-to-echo"),
+    pytest.param("tck", None, "agent:echo", False, id="echo-sent-it-to-another-persona"),
+    pytest.param("echo", None, "echo", False, id="bare-name-caller"),
+    pytest.param("echo", None, "agent:alice", False, id="someone-elses"),
+    pytest.param("tck", "pair", "agent:echo", True, id="group-task-on-another-member"),
+    pytest.param("tck", "solo", "agent:echo", False, id="group-echo-is-not-in"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("on", "group", "caller", "seen"), SEEING)
+async def test_task_wait_sees_what_get_task_shows(
+    papp: FastAPI, pclient: AsyncClient, on: str, group: str | None, caller: str, seen: bool
+) -> None:
+    awaited = await _task_row(papp, on=on, group=group, caller=caller)
+    # GetTask, asked by echo on its own path, is the reference.
+    assert await _get_task_as_echo(papp, pclient, awaited) is seen
+    row = await _row(papp, awaited)
+    assert _visible(row, "echo", {"sub": "agent:echo"}, papp.state) is seen
+    assert waits.visible_to(row, "echo", papp.state.dispatch_router.group_members) is seen
+    if seen:
+        await _book(papp, [awaited])
+        assert await _count(papp, TaskWait) == 1
+    else:
+        waiting_id = await _task_row(papp, caller="agent:alice")
+        with pytest.raises(waits.Refused, match="that echo can see"):
+            await _book(papp, [awaited], waiting_id=waiting_id)
+        assert await _count(papp, TaskWait) == 0
+        assert (await _row(papp, waiting_id)).state == "working"
 
 
 @pytest.mark.asyncio
@@ -640,6 +721,37 @@ async def test_on_tasks_reply_refused_pauses_the_task(
     assert why in meta["cabal_reason_message"]
     assert await _waits(app) == []
     assert await _count(app, Conversation, Conversation.state == "scheduled") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("on", "group", "booked"),
+    [
+        pytest.param("tck", "pair", True, id="group-task-on-another-member"),
+        pytest.param("tck", None, False, id="sent-to-another-persona"),
+    ],
+)
+async def test_on_tasks_reply_sees_tasks_as_get_task_does(
+    papp: FastAPI, pclient: AsyncClient, on: str, group: str | None, booked: bool
+) -> None:
+    """The 705 path reads `[groups]` through the router (`group_members`), live."""
+    awaited = await _task_row(papp, on=on, group=group)
+    until = (datetime.now(UTC) + UNTIL).isoformat()
+    papp.state.dispatch_router.register_local(
+        _WaitsOnce({"condition": "the build", "until": until, "on_tasks": {"ids": [awaited]}})
+    )
+
+    waiting_id = await _send_as_alice(papp, pclient)
+    row = await _until_ended(papp, waiting_id)
+    meta = row.result_json["metadata"]
+    if booked:
+        assert row.state == "completed" and "cabal_continued_by" in meta
+        [wait] = await _waits(papp)
+        assert wait.task_ids == [awaited]
+    else:
+        assert row.state == "input-required"
+        assert "that echo can see" in meta["cabal_reason_message"]
+        assert await _waits(papp) == []
 
 
 async def _waits(app: FastAPI) -> list[TaskWait]:
