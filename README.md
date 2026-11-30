@@ -74,8 +74,9 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   `token renew` and `token mint-service`, `secret set|unset|list`,
   `reload identity`, `persona graduate|absorb`, `primus rotate`, `session`,
   `reset-auth`, `archivist purge|erase|backfill-origin`, and `cbl guide`.
-- **Review runs and a merge gate** — `cbl review start|list|show|cancel` queue and
-  follow one review per pull-request head, taken through its seats in order (default
+- **Review runs and a merge gate** — `cbl review start|list|show|cancel|retry` queue
+  and follow review runs. A pull-request head has one run, and only a failed one is
+  queued again. A run is taken through its seats in order (default
   `temperance`, which checks the assertions a change adds, then `prudence`, which
   reviews correctness). Off unless `[review] enabled`. A watch loop queues a
   run for each PR that carries the `ready-for-review` label in a repo listed under

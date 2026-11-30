@@ -40,9 +40,11 @@ unmerged, with a comment on the PR.
 
 The watch loop (step 4) runs in the same tick, every `watch_poll_seconds`: in each
 repo under `[review.repos]`, an open, non-draft PR carrying `label` (default
-`ready-for-review`) gets a run at its head, and the label is removed. A head
-whose run ended `failed` is queued again at the next round (issue 505); a head
-with any other ended run gets nothing, and `notify_command` hears why.
+`ready-for-review`) is looked at, and the label is removed. A new head gets a
+run. A head whose run ended `failed` is queued again at the next round (issue
+505). A head whose run ended any other way gets nothing, and `notify_command`
+gets a `label_ignored` notice saying why. A head whose run is still open gets
+nothing.
 
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `review.poll_seconds`
