@@ -15,6 +15,7 @@ Pull requests and issues are in tenishai/cabal.
 ### Fixed
 
 - **A timed-out `github_review` seat reads the review she already posted** (#500). Her outcome was read only once her task ended, so a seat that posted her review and then ran past `step_timeout_s` was retried and, on a second timeout, failed the run although her approval was on GitHub. Before such a seat times out, and before its retry dispatches, the engine now reads the PR's reviews once: a review by `review_logins[seat]` at the run's sha is her outcome (APPROVED passes, CHANGES_REQUESTED ends the run as `changes`), and the step's outcome records `read_after: timeout` or `retry`. The still-running task is aborted. A review at another sha, or a GitHub error on this read, leaves today's retry and failure path unchanged. A first attempt still dispatches when a review at the sha already exists.
+- **A review config that makes checkouts and never removes them now says so** (#476). `[review].prepare_command` makes a new workspace for every step, and only `cleanup_command` removes it. If the first is set and the second isn't, loading `identity.toml` (at startup and on reload) logs `identity.review_cleanup_unset`. When a cleanup command fails, the engine still logs `review.cleanup_failed`, and now also records `cleanup: {ok: false, rc, error, workspace}` on the outcome of the step that holds the workspace, so `cbl review show` shows the leaked checkout. A failure while a step is being retried or failed is still only logged.
 
 ### Security
 
