@@ -382,11 +382,14 @@ max_tokens = 16384
 #                    "--prepass", "{prepass}", "{seat}", "{repo}", "{pr}", "{sha}"]
 # cleanup_command = ["rm", "-rf", "{workspace}"]
 # notify_command = ["/path/to/notify-review.sh"]   # gets the run as JSON on stdin
+#                                # It also runs for a label_ignored notice (a label on a head whose
+#                                # run is final), with `event` and `note` added: check `event`.
 # github_token_env = "CABAL_GITHUB_TOKEN"          # read PRs, reviews and CI; remove labels; merge
 #                                # The token's account needs write on every watched repo: with
 #                                # read it can't see roles (every labeller reads as none) or remove labels.
-# label = "ready-for-review"     # a PR carrying it in a watched repo is reviewed at its head
-#                                # unless GitHub says it conflicts with its base: then the label comes off.
+# label = "ready-for-review"     # on a PR in a watched repo: a new head gets a run, a failed head is
+#                                # queued again, and a head whose run is final gets none. A PR that
+#                                # GitHub says conflicts with its base gets none either; the label comes off.
 # label_min_role = "write"      # least role whose label counts (triage can label on GitHub)
 # watch_poll_seconds = 300
 # ci_timeout_s = 3600            # the merge gate's wait for green CI, from approval

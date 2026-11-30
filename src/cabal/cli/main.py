@@ -1060,7 +1060,8 @@ def review_start_cmd(
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
     """Queue a review of REPO#PR at --sha. The same head queued twice returns
-    the first run; a head is reviewed once."""
+    the first run; a head has one run, and only a failed one is queued again
+    (`cbl review retry`)."""
     seat_list = [s.strip() for s in seats.split(",") if s.strip()] or None
     body = _call_admin(
         api.review_start, token=_operator_token(), repo=repo, pr=pr, sha=sha, seats=seat_list
@@ -1070,6 +1071,21 @@ def review_start_cmd(
         return
     if not body.get("created"):
         typer.echo("already queued for this head:")
+    _print_run(body["run"])
+
+
+@review_app.command("retry")
+def review_retry_cmd(
+    repo: str = typer.Argument(..., help="owner/name"),
+    pr: int = typer.Argument(..., help="Pull request number."),
+    as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
+) -> None:
+    """Queue the newest run of REPO#PR again, at its next round, if it failed.
+    A run with a verdict, or one still open, is refused."""
+    body = _call_admin(api.review_retry, token=_operator_token(), repo=repo, pr=pr)
+    if as_json:
+        typer.echo(json.dumps(body, indent=2))
+        return
     _print_run(body["run"])
 
 
