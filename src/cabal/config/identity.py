@@ -630,7 +630,10 @@ class ReviewRepoConfig(_Open):
         return self
 
 
-def _default_seat_kinds() -> dict[str, Literal["prepass", "github_review"]]:
+SeatKind = Literal["prepass", "github_review", "reply_review"]
+
+
+def _default_seat_kinds() -> dict[str, SeatKind]:
     return {"temperance": "prepass", "prudence": "github_review"}
 
 
@@ -651,14 +654,16 @@ class ReviewConfig(_Open):
     # How each seat's outcome is read. "prepass": its reply carries `## Verdict`
     # with an "N wrong" count, and any WRONG stops the run. "github_review": the
     # outcome is the review `review_logins[seat]` posted on the PR at the run's sha,
-    # never the seat's reply or exit code.
-    seat_kinds: dict[str, Literal["prepass", "github_review"]] = Field(
+    # never the seat's reply or exit code. "reply_review": a reviewer that doesn't
+    # post; the outcome is the ruling (LGTM, Needs Minor/Major Changes) in her
+    # reply's verdict, and it never counts as an approval for the merge gate.
+    seat_kinds: dict[str, SeatKind] = Field(
         default_factory=_default_seat_kinds
     )
     review_logins: dict[str, str] = Field(default_factory=lambda: {"prudence": "prudence-tenishai"})
     # Prepares one seat's checkout. argv; each element may use {seat}, {repo}, {pr},
     # {sha}, {notes} (a file holding the round's notes for the brief, or empty) and
-    # {prepass} (for a github_review seat, a file holding the reply of the pre-pass
+    # {prepass} (for a github_review or reply_review seat, a file holding the reply of the pre-pass
     # seat that ran before it, or empty).
     # Its stdout's last line is one JSON object: {"workspace": <path>, "brief":
     # <text>, "metadata": {...}}. The brief and metadata go to the seat as they are.

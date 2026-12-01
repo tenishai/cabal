@@ -376,6 +376,8 @@ max_tokens = 16384
 # step_timeout_s = 5400
 # seats_default = ["temperance", "prudence"]
 # seat_kinds = { temperance = "prepass", prudence = "github_review" }
+# # A Prudence that writes her review and posts nothing: "reply_review" reads her
+# # ruling from her reply. Its LGTM is never merged on.
 # review_logins = { prudence = "prudence-tenishai" }
 # # Prints {"workspace": ..., "brief": ..., "metadata": {...}} as its last stdout line.
 # prepare_command = ["/path/to/agents/scripts/fates-dispatch.sh", "--prepare-only", "--notes", "{notes}",

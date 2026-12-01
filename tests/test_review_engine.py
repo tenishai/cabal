@@ -20,6 +20,7 @@ from cabal.core.review_engine import (
     Review,
     ReviewEngine,
     parse_prepass,
+    parse_reply_review,
     prior_rounds,
     review_at,
 )
@@ -43,6 +44,37 @@ def test_parse_prepass_reads_the_verdict_counts() -> None:
 @pytest.mark.parametrize("text", ["", "no verdict here, 0 wrong", "## Verdict\nall good", "## Verdict\n## X\n0 wrong"])
 def test_a_missing_verdict_or_count_is_none_never_zero(text: str) -> None:
     assert parse_prepass(text) is None
+
+
+@pytest.mark.parametrize(
+    "text, ruling",
+    [
+        ("findings\n## Verdict: LGTM\nship it", "LGTM"),
+        ("**Verdict: LGTM**: unposted", "LGTM"),
+        ("**Verdict: Needs Minor Changes**: one Important finding", "Needs Minor Changes"),
+        ("**Verdict:** Needs Major Changes", "Needs Major Changes"),
+        ("### Verdict\n\n**LGTM** - the tests cover it\n## Notes\n**Needs Major Changes** in an old round", "LGTM"),
+        ("## verdict: needs minor changes", "Needs Minor Changes"),
+        # The ruling repeated in two forms is still one ruling.
+        ("**Verdict: LGTM**\n\n## Verdict: LGTM", "LGTM"),
+    ],
+)
+def test_parse_reply_review_reads_the_ruling(text: str, ruling: str) -> None:
+    assert parse_reply_review(text) == ruling
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "looks good to me",
+        "## Verdict\nI'd merge it",  # no ruling in the vocabulary
+        "LGTM",  # a bare word is not a verdict
+        "**Verdict: LGTM**\n## Verdict: Needs Major Changes",  # two rulings: unreadable
+        "Prudence would say **Verdict: LGTM** here",  # not at the start of a line
+    ],
+)
+def test_a_missing_or_conflicting_ruling_is_none_never_lgtm(text: str) -> None:
+    assert parse_reply_review(text) is None
 
 
 def _r(state: str, sha: str, rid: int, at: str, login: str = "prudence-tenishai") -> Review:
@@ -292,6 +324,65 @@ async def test_the_next_seat_gets_the_prepass_reply(app: FastAPI) -> None:
     await engine.tick()  # ghostly prepared
     assert seen["echo"] == ""
     assert "## Verdict" in seen["ghostly"] and "5 verified, 1 risky, 0 wrong" in seen["ghostly"]
+
+
+async def test_a_reply_review_seat_passes_on_lgtm_without_reading_github(app: FastAPI) -> None:
+    gh = FakeGitHub()  # no reviews on the PR: the outcome comes from her reply
+    engine, _ = _engine(
+        app, gh, prepare_command=_prepare("findings\n**Verdict: LGTM**: unposted"),
+        seat_kinds={"echo": "reply_review"},
+    )
+    body = await _drive(app, engine, await _queue(app))
+    assert body["state"] == "approved", body
+    outcome = body["steps"][0]["outcome"]
+    assert outcome["reply_verdict"] == "LGTM" and "verdict" not in outcome
+
+
+async def test_a_reply_review_needing_changes_ends_the_run_as_changes(app: FastAPI) -> None:
+    engine, _ = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("findings\n**Verdict: Needs Minor Changes**: one Important"),
+        seat_kinds={"echo": "reply_review"},
+    )
+    body = await _drive(app, engine, await _queue(app))
+    assert body["state"] == "changes"
+    outcome = body["steps"][0]["outcome"]
+    assert outcome["reply_verdict"] == "Needs Minor Changes" and "verdict" not in outcome
+
+
+async def test_a_reply_review_without_a_ruling_is_retried_once_then_fails(app: FastAPI) -> None:
+    engine, calls = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("I looked, it's fine"),
+        seat_kinds={"echo": "reply_review"},
+    )
+    body = await _drive(app, engine, await _queue(app), ticks=10)
+    assert body["state"] == "failed" and body["reason"] == "echo: no verdict"
+    assert len(calls) == 2
+
+
+async def test_a_reply_review_seat_gets_the_prepass_reply(app: FastAPI) -> None:
+    """Prudence is briefed with Temperance's report whether or not she posts."""
+    seen: dict[str, str] = {}
+
+    async def prep(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        seat, prepass = argv[1], argv[2]
+        seen[seat] = Path(prepass).read_text() if prepass else ""  # noqa: ASYNC240
+        brief = "x\n## Verdict\n5 verified, 1 risky, 0 wrong" if seat == "echo" else "## Verdict: LGTM"
+        return 0, json.dumps({"workspace": f"/w/{seat}", "brief": brief}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(
+            enabled=True, prepare_command=["prep", "{seat}", "{prepass}"],
+            seat_kinds={"echo": "prepass", "ghostly": "reply_review"},
+        ),
+        github=FakeGitHub(), commands=prep,
+    )
+    run_id = await _queue(app, ["echo", "ghostly"])
+    await engine.tick()
+    await _until_task_ends(app, (await _run(app, run_id))["steps"][0]["task_id"])
+    await engine.tick()  # echo collected and passed
+    await engine.tick()  # ghostly prepared
+    assert "5 verified, 1 risky, 0 wrong" in seen["ghostly"]
 
 
 async def test_no_review_at_the_sha_is_a_failure_not_a_pass(app: FastAPI) -> None:

@@ -172,6 +172,20 @@ async def test_an_unlisted_repo_is_never_merged(app: FastAPI) -> None:
     assert body["state"] == "approved" and gh.merges == []
 
 
+async def test_an_unposted_lgtm_is_never_merged(app: FastAPI) -> None:
+    """A reply_review seat's LGTM approves the run, but nothing is on the PR, so
+    the gate has no approval to merge on (issue 514)."""
+    gh = MergeGitHub()
+    engine = _engine(
+        app, gh, seat_kinds={"echo": "reply_review"},
+        prepare_command=_prepare("review\n## Verdict: LGTM"),
+    )
+    body = await _drive(app, engine, await _queue(app), ticks=10)
+    await engine.tick()
+    assert (await _run(app, body["id"]))["state"] == "approved"
+    assert gh.merges == [] and gh.ci_reads == 0
+
+
 async def test_a_prepass_only_run_is_never_merged(app: FastAPI) -> None:
     gh = MergeGitHub()
     engine = _engine(app, gh, seat_kinds={"echo": "prepass"}, prepare_command=_prepare("x\n## Verdict\n0 wrong"))
