@@ -1024,15 +1024,19 @@ class ReviewEngine:
         log.info("review.seat_started", run_id=snap.run_id, seat=step.seat, task_id=task_id)
 
     async def _round_notes(self, snap: _Snapshot, seat: str) -> str:
-        login = self._cfg.review_logins.get(seat)
-        if not login:
-            return ""
-        try:
-            reviews = await self._gh.reviews(snap.repo, snap.pr)
-        except Exception as exc:  # noqa: BLE001 -- notes are a courtesy, not a gate
-            log.warning("review.reviews_unreadable", run_id=snap.run_id, error=repr(exc))
-            return ""
-        round_, prev = prior_rounds(reviews, login, snap.sha)
+        if self._kind(seat) == "reply_review":
+            # Her rulings were never posted (issue 516): read them from earlier runs.
+            round_, prev = await self._prior_replies(snap, seat)
+        else:
+            login = self._cfg.review_logins.get(seat)
+            if not login:
+                return ""
+            try:
+                reviews = await self._gh.reviews(snap.repo, snap.pr)
+            except Exception as exc:  # noqa: BLE001 -- notes are a courtesy, not a gate
+                log.warning("review.reviews_unreadable", run_id=snap.run_id, error=repr(exc))
+                return ""
+            round_, prev = prior_rounds(reviews, login, snap.sha)
         async with open_session(self._state.sessionmaker) as session:
             # A retried run (issue 505) is already past this count at its head:
             # keep the larger round, so the retry still reads as round N+1.
@@ -1046,6 +1050,30 @@ class ReviewEngine:
             f"This is round {round_}. Your round {round_ - 1} verdict was {prev['state']} at "
             f"{prev['sha'][:12]}; check that each item you raised then was addressed."
         )
+
+    async def _prior_replies(self, snap: _Snapshot, seat: str) -> tuple[int, dict[str, Any] | None]:
+        """prior_rounds for a reply_review seat: 1 + the other heads of this PR
+        where `seat` gave a ruling, and the latest of those rulings."""
+        async with open_session(self._state.sessionmaker) as session:
+            rows = (
+                await session.execute(
+                    select(ReviewStep.outcome, ReviewStep.finished_at, ReviewRun.sha)
+                    .join(ReviewRun, ReviewRun.id == ReviewStep.run_id)
+                    .where(
+                        ReviewRun.repo == snap.repo,
+                        ReviewRun.pr == snap.pr,
+                        ReviewRun.sha != snap.sha,
+                        ReviewStep.seat == seat,
+                    )
+                )
+            ).all()
+        ruled = [(when, r.sha, r.outcome["reply_verdict"])
+                 for r in rows
+                 if (when := _aware(r.finished_at)) is not None and (r.outcome or {}).get("reply_verdict")]
+        if not ruled:
+            return 1, None
+        _, sha, ruling = max(ruled, key=lambda r: r[0])
+        return 1 + len({r[1] for r in ruled}), {"state": ruling, "sha": sha}
 
     async def _prepass_text(self, snap: _Snapshot) -> str:
         """The reply of the latest earlier pre-pass seat that passed, for the next

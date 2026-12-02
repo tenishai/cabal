@@ -11,11 +11,12 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import update
 
 from cabal.config.identity import ReviewConfig
 from cabal.core import reviews as store
 from cabal.core.db import open_session
-from cabal.core.models import Conversation
+from cabal.core.models import Conversation, ReviewStep
 from cabal.core.review_engine import (
     Review,
     ReviewEngine,
@@ -357,6 +358,61 @@ async def test_a_reply_review_without_a_ruling_is_retried_once_then_fails(app: F
     body = await _drive(app, engine, await _queue(app), ticks=10)
     assert body["state"] == "failed" and body["reason"] == "echo: no verdict"
     assert len(calls) == 2
+
+
+async def test_a_reply_review_seat_is_told_its_unposted_ruling_from_an_earlier_head(app: FastAPI) -> None:
+    # Issue 516: with posting off, round notes come from earlier runs' reply_verdict,
+    # not GitHub. A head where she gave no ruling isn't a round.
+    third = "f" * 40
+    async with open_session(app.state.sessionmaker) as session:
+        for sha, outcome, when in (
+            (OTHER, {"reply_verdict": "Needs Minor Changes", "attempts": 1}, datetime(2026, 11, 30, 10, tzinfo=UTC)),
+            (third, {"attempts": 2}, datetime(2026, 11, 30, 11, tzinfo=UTC)),
+        ):
+            run, _ = await store.create_run(session, repo=REPO, pr=139, sha=sha, seats=["echo"])
+            await session.execute(
+                update(ReviewStep).where(ReviewStep.run_id == run.id)
+                .values(state="passed", outcome=outcome, finished_at=when)
+            )
+        await session.commit()
+    seen: list[str] = []
+
+    async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        notes = argv[-1]
+        seen.append(Path(notes).read_text() if notes else "")  # noqa: ASYNC240
+        return 0, json.dumps({"workspace": "w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(
+            enabled=True, prepare_command=["prep", "{notes}"],
+            seat_kinds={"echo": "reply_review"}, review_logins={"echo": "prudence-tenishai"},
+        ),
+        github=FakeGitHub(reviews=[_r("APPROVED", third, 5, "2026-11-30T12:00:00Z")]), commands=capture,
+    )
+    run_id = await _queue(app)
+    await engine.tick()
+    assert "round 2" in seen[0] and "Needs Minor Changes at 14347dc00000" in seen[0]
+    body = await _run(app, run_id)
+    assert body["round"] == 2 and body["prev_verdict"] == {"state": "Needs Minor Changes", "sha": OTHER}
+
+
+async def test_a_first_reply_review_gets_no_round_notes(app: FastAPI) -> None:
+    seen: list[str] = []
+
+    async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        seen.append(argv[-1])
+        return 0, json.dumps({"workspace": "w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(enabled=True, prepare_command=["prep", "{notes}"], seat_kinds={"echo": "reply_review"}),
+        github=FakeGitHub(), commands=capture,
+    )
+    run_id = await _queue(app)
+    await engine.tick()
+    assert seen == [""]
+    assert (await _run(app, run_id))["round"] == 1
 
 
 async def test_a_reply_review_seat_gets_the_prepass_reply(app: FastAPI) -> None:
