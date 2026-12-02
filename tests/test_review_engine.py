@@ -16,7 +16,7 @@ from sqlalchemy import update
 from cabal.config.identity import ReviewConfig
 from cabal.core import reviews as store
 from cabal.core.db import open_session
-from cabal.core.models import Conversation, ReviewStep
+from cabal.core.models import Conversation, ReviewRun, ReviewStep
 from cabal.core.review_engine import (
     Review,
     ReviewEngine,
@@ -374,6 +374,8 @@ async def test_a_reply_review_seat_is_told_its_unposted_ruling_from_an_earlier_h
                 update(ReviewStep).where(ReviewStep.run_id == run.id)
                 .values(state="passed", outcome=outcome, finished_at=when)
             )
+            # Ended, as a real earlier round is, so the engine doesn't claim it.
+            await session.execute(update(ReviewRun).where(ReviewRun.id == run.id).values(state="changes"))
         await session.commit()
     seen: list[str] = []
 

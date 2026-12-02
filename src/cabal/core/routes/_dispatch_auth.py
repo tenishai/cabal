@@ -343,3 +343,25 @@ async def _mint_for(
         # that an operator asked is, so the router can tell (cabal#164).
         operator="operator" in scope,
     )
+
+
+async def cancel_token(state: Any, ctx: Any) -> str:
+    """A token for telling a remote agent to cancel a task this cabal sent it
+    (issue 508): the hop token's sub, persona, operator marker and audience,
+    minted now, because the hop token lasts five minutes and a task may run
+    for hours. daedalus lets only the sub that created a task cancel it.
+    `ctx` is the router's DispatchContext for the dispatch."""
+    target = ctx.target
+    audience = target.federation_audience if target.kind == "federated" else target.name
+    async with open_session(state.sessionmaker) as session:
+        stored = await load_active_signing_key(session, master_key=state.master_key)
+    if stored is None:
+        raise RuntimeError("no active signing key")
+    return mint(
+        signing_key=stored,
+        sub=ctx.caller_agent or "",
+        aud=audience,
+        persona=ctx.caller_persona,
+        scope=["dispatch"],
+        operator=ctx.caller_is_operator,
+    )

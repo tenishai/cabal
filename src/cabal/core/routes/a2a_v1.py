@@ -14,12 +14,13 @@ with `WWW-Authenticate: Bearer`). Then:
   (spec 3.3.2).
 - `ListTasks` returns the caller's own tasks on this persona (every task on
   it, for the operator), newest status first, a page at a time (#268).
-- `CancelTask` cancels a task running in this process through the
+- `CancelTask` cancels a task this process dispatched through the
   `AbortCoordinator`, waits up to `CANCEL_WAIT_SECONDS` for its dispatch to
-  record the end, and returns the task as it then stands. A finished task, one
-  dispatched outside this process, and one with nothing running behind it get
-  TaskNotCancelableError (-32002); a task the caller may not see gets
-  TaskNotFoundError (#268).
+  record the end, and returns the task as it then stands. A task sent to a
+  remote agent is cancelled there too: the router tells the agent to stop and
+  the task's reason says whether it confirmed (issue 508). A finished task and
+  one with nothing running behind it get TaskNotCancelableError (-32002); a
+  task the caller may not see gets TaskNotFoundError (#268).
 - `SendMessage` may carry `configuration.taskPushNotificationConfig`: the
   caller is told when the task settles (issue 482, `core/subscriptions.py`).
   The url names a cabal agent (`cabal:agent/<name>`) or a command the operator
@@ -138,8 +139,9 @@ _TERMINAL_STATES = frozenset({"completed", "failed", "canceled", "rejected"})
 _PAUSED_STATES = frozenset({"input-required", "auth-required"})
 # How long CancelTask waits for the canceled dispatch to record its end.
 # Cancellation is cooperative, so a running persona stops at its next safe
-# boundary; past this, CancelTask returns the task as it stands.
-CANCEL_WAIT_SECONDS = 5.0
+# boundary; past this, CancelTask returns the task as it stands. Above the
+# router's CANCEL_REMOTE_TIMEOUT_S, so a remote agent's answer is waited for.
+CANCEL_WAIT_SECONDS = 8.0
 _CANCEL_POLL_SECONDS = 0.05
 _DEFAULT_PAGE_SIZE = 50
 
@@ -1000,17 +1002,6 @@ async def _cancel_paused(request: Request, row: Conversation) -> dict[str, Any]:
     return _row_to_v1(refreshed)
 
 
-async def _runs_here(request: Request, row: Conversation) -> bool:
-    """Whether the task's dispatch runs in this process, where the
-    AbortCoordinator can reach it: a local handler, not a federated peer."""
-    router = request.app.state.dispatch_router
-    if not router.has_local(row.target_agent):
-        return False
-    async with open_session(request.app.state.sessionmaker) as session:
-        target = await bulletin_store.get_active(session, row.target_agent)
-    return target is None or target.kind != "federated"
-
-
 async def _cancel_task(
     request: Request, agent_name: str, raw_token: str, request_id: Any, params: Any
 ) -> JSONResponse:
@@ -1053,14 +1044,6 @@ async def _cancel_task(
             return _error(
                 request_id, a2a_error(TASK_NOT_CANCELABLE, message=f"the task is already {row.state}")
             )
-    if not await _runs_here(request, row):
-        # TaskNotCancelableError stretches "not in a cancelable state" to
-        # "not cancelable from here"; #261's baseline is to record it as a
-        # deliberate deviation.
-        return _error(
-            request_id,
-            a2a_error(TASK_NOT_CANCELABLE, message="the task runs outside this process; cancel it there"),
-        )
     coordinator = request.app.state.dispatch_router.abort_coordinator
     signalled = coordinator.abort(row.task_id, reason="canceled by the caller (CancelTask)")
     if signalled == 0 and not coordinator.is_aborted(row.task_id):

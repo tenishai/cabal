@@ -383,8 +383,11 @@ async def test_cancel_a_task_on_a_federated_peer(app: FastAPI, client: AsyncClie
     await _in_flight_row(app, "t-remote", "peer", "agent:alice")
     alice = await _token(app, "agent:alice")
     r = await _call(client, alice, "CancelTask", {"id": "t-remote"}, agent="peer")
+    # Issue 508: a remote task is cancelable like a local one; this row has no
+    # dispatch behind it, so it isn't running (tests/test_remote_cancel.py
+    # covers one that is).
     assert _code(r) == -32002
-    assert "outside this process" in r.json()["error"]["message"]
+    assert "not running" in r.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

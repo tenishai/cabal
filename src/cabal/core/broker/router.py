@@ -16,8 +16,9 @@ one independently and assert them identically across solo + scale modes.
 
 from __future__ import annotations
 
+import contextlib
 import secrets
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -43,6 +44,10 @@ from cabal.core.hooks.registry import HookName, HookRegistry
 from cabal.core.running import RunningTask, RunningTasks
 
 log = structlog.get_logger(__name__)
+
+#: How long cabal waits for a remote agent to answer a cancel (issue 508).
+#: daedalus waits up to 3 s for its handler to stop before it answers.
+CANCEL_REMOTE_TIMEOUT_S = 4.0
 
 
 class DispatchError(RuntimeError):
@@ -232,6 +237,10 @@ class DispatchRouter:
         # cabal#39 — router-level input guardrails applied before the A2A hop.
         # None/empty = no-op (default); adding guardrails is opt-in per deployment.
         self._input_guardrails: list[Guardrail] = input_guardrails or []
+        #: Mints a fresh token for telling a remote agent to cancel (issue 508):
+        #: the hop token lasts five minutes and a task may run for hours. Set by
+        #: the app; None (a bare router in tests) reuses the hop token.
+        self.cancel_token: Callable[[DispatchContext], Awaitable[str]] | None = None
 
     @property
     def abort_coordinator(self) -> AbortCoordinator:
@@ -561,7 +570,7 @@ class DispatchRouter:
                 if ctx.target.name in self._local and ctx.target.kind != "federated":
                     response = await self._dispatch_local(self._local[ctx.target.name], task)
                 else:
-                    response = await self._dispatch_remote(ctx.target, task, caller_jwt)
+                    response = await self._dispatch_remote(ctx, task, caller_jwt)
         except TaskAborted as exc:
             # Cooperative cancellation reached the dispatch boundary — surface
             # a clean canceled Task rather than a 500. A checkpoint was written
@@ -932,10 +941,42 @@ class DispatchRouter:
             caller_is_operator=payload.get("cabal_operator") is True,
         )
 
+    async def _cancel_remote(self, ctx: DispatchContext, url: str, task_id: str, caller_jwt: str) -> str:
+        """POST <url>/<task id>/cancel (daedalus's cancel route) and say how it
+        went, for the canceled task's reason. Never raises: the task ends
+        canceled here either way, and the reason says whether the agent
+        confirmed it stopped."""
+        assert self._http_client is not None
+        try:
+            token = await self.cancel_token(ctx) if self.cancel_token is not None else caller_jwt
+            resp = await self._http_client.post(
+                f"{url}/{task_id}/cancel",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=CANCEL_REMOTE_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 -- reported in the reason, never raised
+            log.warning("dispatch.remote_cancel_failed", task_id=task_id, error=repr(exc))
+            return f"{ctx.target.name} could not be told to stop: {exc!r}"
+        state = None
+        if resp.status_code == 200:
+            with contextlib.suppress(ValueError, AttributeError):
+                state = (resp.json().get("status") or {}).get("state")
+        log.info("dispatch.remote_cancel", task_id=task_id, status=resp.status_code, state=state)
+        if state == "canceled":
+            return f"{ctx.target.name} stopped it"
+        if resp.status_code == 200:
+            return f"{ctx.target.name} was told to stop; it reports {state or 'no state'}"
+        return f"{ctx.target.name} did not confirm it stopped: HTTP {resp.status_code} {resp.text[:200]}"
+
     async def _dispatch_local(self, handler: LocalHandler, task: Task) -> Task:
         return await handler.handle_task(task)
 
-    async def _dispatch_remote(self, target: AgentRow, task: Task, caller_jwt: str) -> Task:
+    async def _dispatch_remote(self, ctx: DispatchContext, task: Task, caller_jwt: str) -> Task:
+        """POST the task to the agent, under the AbortGraph (issue 508): an
+        abort (CancelTask, a review run letting go of a seat, a drain) stops
+        waiting on the POST and tells the agent to cancel the task, then
+        raises TaskAborted, so the task ends canceled here."""
+        target = ctx.target
         if target.endpoint.startswith("local://"):
             # The bulletin row says "local handler" but none is registered
             # — this is a misconfiguration, not a transport failure.
@@ -948,11 +989,17 @@ class DispatchRouter:
             raise DispatchError("remote dispatch attempted without an http client wired in")
         url = target.endpoint.rstrip("/") + self._a2a_path
         try:
-            resp = await self._http_client.post(
-                url,
-                json=task.model_dump(by_alias=True, exclude_none=True),
-                headers={"Authorization": f"Bearer {caller_jwt}"},
+            resp = await self._abort.guard(
+                task.id,
+                self._http_client.post(
+                    url,
+                    json=task.model_dump(by_alias=True, exclude_none=True),
+                    headers={"Authorization": f"Bearer {caller_jwt}"},
+                ),
             )
+        except TaskAborted as exc:
+            outcome = await self._cancel_remote(ctx, url, task.id, caller_jwt)
+            raise TaskAborted(exc.node_id, f"{exc.reason}; {outcome}") from exc
         except httpx.HTTPError as exc:
             raise DispatchError(f"remote dispatch transport error: {exc}") from exc
         if resp.status_code >= 400:
