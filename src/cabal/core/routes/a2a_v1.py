@@ -428,9 +428,11 @@ async def _send_message(
     asked_for = not_before  # the caller's own start time, if any
     if group is not None and not_before is None:
         not_before = datetime.now(UTC)
-    # Issue 507: a serial agent runs one task at a time. Every detached task for
-    # it goes through the Scheduler, the one place that starts it, and only once
-    # the agent is idle; a task that can't wait is refused while it's busy.
+    # Issue 507: a serial agent runs one task at a time. A detached task sent
+    # here goes through the Scheduler and starts only once the agent is idle; a
+    # blocking one is refused while it's busy. This door only: the legacy
+    # JSON-RPC route, streaming, resume_local, the review engine and the
+    # Notifier don't consult serial_agents.
     queued_serial = False
     if group is None and agent_name in serial_agents(request.app.state):
         if cfg is not None and cfg.return_immediately:

@@ -93,8 +93,9 @@ class CabalConfig(_Open):
     # (#403). A longer request is cut to this; the response's expires_at shows it.
     service_token_max_ttl_days: int = Field(default=365, ge=1, le=365)
     # Agents that run one task at a time (issue 507), e.g. a coder with one fixed
-    # worktree. A detached dispatch to one of them waits as `scheduled` until it
-    # has nothing running; a dispatch that can't wait is refused while it's busy.
+    # worktree. A detached A2A v1 SendMessage to one of them waits as `scheduled`
+    # until it has nothing running; a blocking one is refused while it's busy.
+    # Only that door checks; see the issue 507 note in routes/a2a_v1.py.
     serial_agents: list[str] = Field(default_factory=list)
 
 
