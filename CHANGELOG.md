@@ -21,6 +21,7 @@ Pull requests and issues are in tenishai/cabal.
 
 ### Security
 
+- **The legacy JSON-RPC `tasks/get` follows the A2A v1 read rule** (#519). On `POST /agents/{name}` it accepted a cabal-signed token of any audience and checked only that the token's `sub` sent the task, wherever the task ran. A dispatch token cabal minted for a federated peer, which carries the caller's `sub` and goes to that peer, could therefore read that caller's tasks on every other agent here, given an id. It now goes through `task_reader` (the #296 rule: the agent's dispatch audience, or operator or colleague scope on a `cabal-core` token), and the task must be on the agent in the path, as for v1 `GetTask`. A token that may not read on the path gets UNAUTHORIZED; a task that isn't the caller's, or isn't on that agent, now answers "not found" rather than "access denied", so the answer never says it exists.
 - **`GET /admin/secrets` pairs scope with audience** (#453). It accepted any token whose audience was `cabal-core` or the gateway's and whose scope held `operator` or `secrets-fetch`, each checked on its own, so a gateway-audience token with operator scope could read every persona's secrets. Operator scope now counts only on a `cabal-core` token; a gateway-audience token needs `secrets-fetch`.
 
 ### Upgrading
