@@ -20,6 +20,10 @@ data_dir = "data"
 # (more are refused), and each gets this many seconds to stop on shutdown.
 # detached_task_limit = 16
 # detached_drain_seconds = 10
+# Agents that run one task at a time, e.g. a coder with one fixed worktree. A detached
+# task for one waits as `scheduled` until it has nothing running; a blocking one is
+# refused while it's busy. Other agents run tasks side by side.
+# serial_agents = ["wright-secundus", "wright-tertius"]
 # Where the operator bootstrap code minted at each start goes: "log" (the daemon
 # log, which `make bootstrap` and the k8s steps read), "file" ($CABAL_HOME/bootstrap_code,
 # owner-only, with only its path logged) or "off" (no code). Logs get copied and

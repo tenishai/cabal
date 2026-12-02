@@ -53,6 +53,12 @@ def group_members(app_state: Any, group: str) -> list[str] | None:
     return groups.get(group)
 
 
+def serial_agents(app_state: Any) -> set[str]:
+    """`[cabal] serial_agents` (issue 507): agents that run one task at a time."""
+    identity = getattr(app_state, "identity", None)
+    return set(identity.cabal.serial_agents) if identity is not None else set()
+
+
 def parse_not_before(value: Any) -> datetime:
     """`cabal_not_before` as an aware UTC datetime. ISO 8601 with an offset;
     a naive time is refused, because the server's zone is not the caller's."""
@@ -160,6 +166,12 @@ class Scheduler:
         self._interval = interval_seconds
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
+
+    def wake(self) -> None:
+        """Tick now rather than at the next poll: a task was queued for a serial
+        agent, or a task ended and may have freed one (issue 507)."""
+        self._wake.set()
 
     async def start(self) -> None:
         if self._task is not None:
@@ -176,14 +188,19 @@ class Scheduler:
 
     async def _run(self) -> None:
         while not self._stop.is_set():
+            # Cleared before the tick, so a wake during it brings the next one now.
+            self._wake.clear()
             try:
                 await self.tick()
             except Exception as exc:  # noqa: BLE001 -- one bad tick must not end the loop
                 log.warning("schedule.tick_failed", error=repr(exc))
+            stop = asyncio.ensure_future(self._stop.wait())
+            woken = asyncio.ensure_future(self._wake.wait())
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
-            except TimeoutError:
-                pass
+                await asyncio.wait({stop, woken}, timeout=self._interval, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stop.cancel()
+                woken.cancel()
 
     async def _claim_next(self, now: datetime, busy: set[str]) -> tuple[Conversation, str | None] | None:
         """The oldest due row it can start, moved to `submitted` by this call,
@@ -192,9 +209,11 @@ class Scheduler:
         A group row (cabal issue 423) starts on its group's first member that
         is registered and has nothing running (`busy`); the claim moves the
         row's target to that member. While every member is busy it is
-        skipped, and later rows can still start."""
+        skipped, and later rows can still start. A row for a serial agent
+        (issue 507) is skipped the same way while that agent is busy."""
         from cabal.core.bulletin import store as bulletin_store
 
+        serial = serial_agents(self._state)
         async with open_session(self._state.sessionmaker) as session:
             candidates = (
                 await session.execute(
@@ -207,6 +226,9 @@ class Scheduler:
             for row in candidates:
                 values: dict[str, Any] = {"state": "submitted", "updated_at": datetime.now(UTC)}
                 problem: str | None = None
+                if row.target_group is None and row.target_agent in serial and row.target_agent in busy:
+                    log.debug("schedule.agent_busy", task_id=row.task_id, target=row.target_agent)
+                    continue
                 if row.target_group is not None:
                     members = group_members(self._state, row.target_group)
                     if not members:

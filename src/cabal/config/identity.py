@@ -92,6 +92,10 @@ class CabalConfig(_Open):
     # The longest a `POST /admin/token/mint-service` token may last, in days
     # (#403). A longer request is cut to this; the response's expires_at shows it.
     service_token_max_ttl_days: int = Field(default=365, ge=1, le=365)
+    # Agents that run one task at a time (issue 507), e.g. a coder with one fixed
+    # worktree. A detached dispatch to one of them waits as `scheduled` until it
+    # has nothing running; a dispatch that can't wait is refused while it's busy.
+    serial_agents: list[str] = Field(default_factory=list)
 
 
 #: Keyword names cabal itself binds on the way to the provider. An
