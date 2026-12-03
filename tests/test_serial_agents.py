@@ -57,7 +57,7 @@ def _idle(app: FastAPI, agent: str) -> None:
     app.state.dispatch_router.running.remove(f"busy-{agent}")
 
 
-def test_serial_agents_defaults_to_none() -> None:
+def test_serial_agents_defaults_to_empty() -> None:
     assert CabalConfig().serial_agents == []
     assert CabalConfig.model_validate({"serial_agents": ["wright-secundus"]}).serial_agents == ["wright-secundus"]
 

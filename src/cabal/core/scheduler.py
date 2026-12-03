@@ -212,7 +212,8 @@ class Scheduler:
 
     def wake(self) -> None:
         """Tick now rather than at the next poll: a task was queued for a serial
-        agent, or a task ended and may have freed one (issue 507)."""
+        agent, or a task ended and may have freed one (issue 507). The same
+        event as `poke()`, under the name issue 507's callers use."""
         self._wake.set()
 
     async def start(self) -> None:
