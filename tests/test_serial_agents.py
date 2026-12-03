@@ -86,7 +86,9 @@ async def test_a_task_for_a_busy_serial_agent_waits_until_it_is_idle(sapp: FastA
     assert await sapp.state.scheduler.tick() == 0
     assert (await _row(sapp, task_id)).state == "scheduled"
     _idle(sapp, "echo")
-    assert await sapp.state.scheduler.tick() == 1
+    # Leaving the running list also wakes the background Scheduler, so either its
+    # tick or this one starts the task; claiming is atomic, so only one does.
+    assert await sapp.state.scheduler.tick() in (0, 1)
     await _until_state(sapp, task_id, "completed")
 
 
