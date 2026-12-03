@@ -730,6 +730,10 @@ def create_app(
             # does, from `[groups]` as it stands (an identity reload counts).
             group_members=lambda group: _group_members(_app.state, group),
         )
+        # Issue 508: a cancel sent to a remote agent goes with a fresh token.
+        from cabal.core.routes._dispatch_auth import cancel_token
+
+        dispatch_router.cancel_token = lambda ctx: cancel_token(_app.state, ctx)
         dispatch_router.register_local(EchoAgent())
         if _tck_persona_enabled():
             dispatch_router.register_local(TckAgent())

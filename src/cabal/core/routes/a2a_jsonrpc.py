@@ -471,7 +471,9 @@ async def _tasks_get(
     # that may read tasks on this path (task_reader, issue 296), and the task
     # must be on this persona and the caller's, or the caller the operator
     # (_visible). Anything else answers as a missing id, so the answer never
-    # says a task exists.
+    # says a task exists. Imported here, not at the top: `_visible` is a2a_v1's
+    # private helper until issue #496 gives it a shared home. There is no
+    # import cycle, so hoisting it is safe.
     from cabal.core.routes.a2a_v1 import _visible
 
     claims = await task_reader(request, raw_token, agent_name)
