@@ -138,13 +138,13 @@ to `ghcr.io/tenishai/cabal` under `vX.Y.Z` and the short sha, for amd64 and arm6
 SBOM and provenance. It then creates the GitHub release from the CHANGELOG section if none
 exists, attaches the image SBOM and its checksum, and writes the image digest into the text.
 Last, its `pypi-build` job builds the sdist and wheel at the tag and checks them with
-`twine check --strict`, with no token it could use, and its `pypi` job uploads those files
-to pypi.org as `tenish-cabal` by Trusted Publishing, in the `pypi` environment, with no
-token stored in the repository. The publishing job runs nothing of its own: the build
-fetches unpinned packages from PyPI, so it is kept away from the upload token. That needs a trusted publisher
-on pypi.org for `tenish-cabal` (owner `tenishai`, repository `cabal`, workflow `release.yml`,
-environment `pypi`), set up once by a PyPI owner of the project; without it the upload fails
-and the image and GitHub release stand. A re-run skips files PyPI already has.
+`twine check --strict`, with no upload token, and its `pypi` job uploads those files to
+pypi.org as `tenish-cabal` by Trusted Publishing, in the `pypi` environment, with no token
+stored in the repository. The publishing job runs nothing of its own: the build fetches
+unpinned packages from PyPI, so it is kept away from the upload token. That needs a
+trusted publisher on pypi.org for `tenish-cabal` (owner `tenishai`, repository `cabal`,
+workflow `release.yml`, environment `pypi`), set up once by a PyPI owner of the project;
+without it the upload fails and the image and GitHub release stand. A re-run skips files PyPI already has.
 A failed run is re-run from the tag with `gh workflow run release.yml --ref vX.Y.Z`. If
 the image for that tag is already on ghcr, the re-run does not build or push it again (a
 rebuild would get a new digest under the same tag). It checks the published image, scans it
