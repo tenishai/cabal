@@ -6,7 +6,7 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
-## [0.6.0] — 2026-12-02
+## [0.6.0] — 2026-12-03
 
 ### Upgrading
 
