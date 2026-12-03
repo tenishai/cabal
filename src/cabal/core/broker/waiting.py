@@ -3,7 +3,8 @@
 A worker that reaches a step it may not run yet (a build before its build window)
 commits, ends its turn with reason code 705 and
 
-    metadata.cabal_waiting = {"condition": "<what it waits for>", "until": "<ISO 8601>"?}
+    metadata.cabal_waiting = {"condition": "<what it waits for>", "until": "<ISO 8601>"?,
+                              "on_tasks": {"ids": [...], "event": ..., "mode": ...}?}
 
 and stops, instead of sleeping on the clock.
 
@@ -18,7 +19,18 @@ and stops, instead of sleeping on the clock.
   through a door that doesn't pass them), when `until` is after the caller's
   token expires, after `cabal.max_wait_continuations` continuations in a row, or
   when scheduling the continuation fails. In each of those cases the reason is in
-  `cabal_reason_message`; with no `until` at all there is no reason to give.
+  `cabal_reason_message`. A reply with neither `until` nor `on_tasks` gives no
+  reason: it is the plain "re-dispatch me" pause.
+- With `on_tasks` as well (cabal issue 483), the wait is booked through
+  `core/waits.py` (`waits.book`): the continuation is still scheduled at
+  `until`, which is the wait's ceiling, and it starts early when the awaited
+  tasks' outcome matches. An awaited task that has already settled is no
+  reason to refuse: the wait fires as soon as it is booked. cabal refuses the
+  wait, and the task reads `input-required` with a reason starting "cabal
+  can't book this wait: ", for `on_tasks` without `until`, a malformed
+  `on_tasks`, an awaited task GetTask wouldn't show the agent
+  (`scheduler.task_visible`) or that is the waiting task itself, or a waiting
+  task that had already ended.
 - The continuation keeps the caller-declared keys (`cabal_delegation_depth`,
   `cabal_trace_id`): it is the same piece of work, so it runs at the same
   delegation depth and on the same trace.
@@ -32,6 +44,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from cabal.core import waits
 from cabal.core.a2a.codes import CODE_WAITING
 from cabal.core.a2a.inbound import CALLER_DECLARED
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
@@ -75,6 +88,10 @@ async def handle_waiting(
         return response
     condition = str(waiting.get("condition") or "the condition you named")[:CONDITION_MAX]
     count = int(task.metadata.get("cabal_wait_count") or 0)
+    try:
+        on = waits.parse_on_tasks(waiting)
+    except waits.Refused as exc:
+        return _paused(response, f"cabal can't book this wait: {exc}")
     raw_until = waiting.get("until")
     if raw_until is None:
         return _paused(response, None)
@@ -125,18 +142,40 @@ async def handle_waiting(
             "cabal_not_before": until.isoformat(),
         },
     )
+    metadata = {**response.metadata, "cabal_continued_by": continuation.id}
+    status = response.status.model_copy(update={"state": "completed"})
+    continued = response.model_copy(update={"status": status, "metadata": metadata})
     try:
-        # Not router.schedule: its _prepare would re-verify the run's dispatch
-        # token, which lasts 5 minutes and is long gone after an hours-long
-        # turn. The caller was verified when this run started, and the
-        # continuation's start re-checks everything from the stored claims.
-        await router._bookkeeper.on_dispatch_scheduled(
-            continuation, started.ctx.target, started.ctx.caller_agent, not_before=until, claims=claims
-        )
+        if on is not None:
+            # The wait, the waiting task's end and the continuation are
+            # written in one transaction (core/waits.py).
+            wait_id = await waits.book(
+                router._sessionmaker,
+                task=task,
+                response=continued,
+                continuation=continuation,
+                target=started.ctx.target,
+                caller_agent=started.ctx.caller_agent,
+                until=until,
+                claims=claims,
+                on=on,
+                condition=condition,
+                members=router.group_members,
+            )
+            log.info("waiting.booked", task_id=task.id, wait_id=wait_id, on_tasks=list(on.ids))
+        else:
+            # Not router.schedule: its _prepare would re-verify the run's dispatch
+            # token, which lasts 5 minutes and is long gone after an hours-long
+            # turn. The caller was verified when this run started, and the
+            # continuation's start re-checks everything from the stored claims.
+            await router._bookkeeper.on_dispatch_scheduled(
+                continuation, started.ctx.target, started.ctx.caller_agent, not_before=until, claims=claims
+            )
+    except waits.Refused as exc:
+        log.info("waiting.refused", task_id=task.id, reason=str(exc))
+        return _paused(response, f"cabal can't book this wait: {exc}")
     except Exception as exc:  # noqa: BLE001 -- the reply still has to be stored
         log.warning("waiting.continue_failed", task_id=task.id, error=repr(exc))
         return _paused(response, f"cabal couldn't schedule the continuation: {exc}")
     log.info("waiting.continued", task_id=task.id, continuation=continuation.id, until=until.isoformat())
-    metadata = {**response.metadata, "cabal_continued_by": continuation.id}
-    status = response.status.model_copy(update={"state": "completed"})
-    return response.model_copy(update={"status": status, "metadata": metadata})
+    return continued

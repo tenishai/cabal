@@ -1031,6 +1031,22 @@ def _print_run(run: dict[str, Any]) -> None:
         extra = f"  task {step['task_id']}" if step.get("task_id") else ""
         outcome = f"  {json.dumps(step['outcome'])}" if step.get("outcome") else ""
         typer.echo(f"  {step['idx']}. {step['seat']:<14} {step['state']}{extra}{outcome}")
+        for flag in _seat_flags(step.get("outcome") or {}):
+            typer.echo(f"     ! {flag}")
+
+
+def _seat_flags(outcome: dict[str, Any]) -> list[str]:
+    """The review engine's marks of a wedged seat (issue 503), one line each."""
+    flags = [
+        f"task {t} is overdue: still running long past step_timeout_s"
+        for t in outcome.get("overdue") or []
+    ]
+    flags += [
+        f"task {a.get('task_id')} did not stop when aborted ({a.get('reason')})"
+        for a in outcome.get("aborts") or []
+        if a.get("took") is False
+    ]
+    return flags
 
 
 @review_app.command("start")

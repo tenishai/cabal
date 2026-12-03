@@ -34,6 +34,24 @@ such a failure; an outage (5xx, 429, network) is waited out for at most
 `step_timeout_s`, then is one too. A timed-out seat's task is aborted before
 the retry. When a run ends, `cleanup_command` and `notify_command` run.
 
+Seat tasks the engine has let go of (issue 503). A timed-out attempt is
+aborted when it times out. Each tick, after the runs move on, the engine also
+aborts a live task named by a step that isn't running or whose run has ended
+(head moved, cancel, failure), and a timed-out attempt it aborted earlier,
+held in memory (`_aborts`), whose run has since ended. A task is live while
+it is `submitted`, `working` or `scheduled` (`_LIVE_TASK`). Each such abort is
+checked: a task still live `ABORT_GRACE_S` after its abort is logged
+(`review.abort_not_taken`) and marked on its step
+(`outcome.aborts[].took = false`). A task the engine dispatched that is still
+live `OVERDUE_FACTOR` times `step_timeout_s` after it was dispatched is logged
+(`review.task_overdue`), whether or not anything aborted it, and marked on its
+step (`outcome.overdue`) if a step names it. `_aborts` does not survive an
+engine restart, so after one a live task that no step names (a timed-out
+attempt) is flagged overdue but not aborted. The abort is the
+in-process AbortGraph signal: it ends a task whose seat runs in this process
+and observes it, and does not reach a seat cabal dispatches to over HTTP
+(issue 508). There the mark is what tells the operator the seat is wedged.
+
 The merge gate (step 5) merges an approved run once CI is green at its sha,
 pinned to it, and refuses when the base changed one of the PR's files. With the
 repo's `update_branch` on (issue 499), that refusal instead asks GitHub to merge
@@ -66,7 +84,7 @@ import re
 import tempfile
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -102,6 +120,13 @@ _RULING_LINES = (
 _VERDICT_HEADING = re.compile(r"^#{1,3}[ \t]*Verdict[ \t]*$", re.MULTILINE | re.IGNORECASE)
 _BOLD_RULING = re.compile(rf"\*\*[ \t]*{_RULING}", re.IGNORECASE)
 MAX_ATTEMPTS = 2
+#: How long an abort has to take (the task leaves _LIVE_TASK) before the
+#: engine says it didn't (issue 503). An in-process seat sees the abort at its
+#: next await, so a minute is generous.
+ABORT_GRACE_S = 60.0
+#: A seat task still live this many `step_timeout_s` after its dispatch is
+#: overdue (issue 503): its step would have timed out long ago.
+OVERDUE_FACTOR = 2.0
 
 
 # ---- GitHub -------------------------------------------------------------------
@@ -737,6 +762,11 @@ class ReviewEngine:
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._last_watch: datetime | None = None
+        # Tasks this engine asked to stop and hasn't yet seen end (issue 503).
+        # In memory: a cabal restart ends its detached runs anyway, and the
+        # overdue check still finds a live row by its caller.
+        self._aborts: dict[str, _Abort] = {}
+        self._overdue: set[str] = set()
 
     # -- lifecycle
 
@@ -778,6 +808,9 @@ class ReviewEngine:
             await self._advance(run_id, now)
         for run_id in await self._run_ids("merging"):
             await self._gate(run_id, now)
+        # Before any new run is claimed, so a seat a run just let go of is told
+        # to stop before the next dispatch to it (issue 503).
+        await self._check_seats(now)
         while await self._count("running") < self._cfg.max_running:
             claimed = await self._claim_next()
             if claimed is None:
@@ -1024,15 +1057,19 @@ class ReviewEngine:
         log.info("review.seat_started", run_id=snap.run_id, seat=step.seat, task_id=task_id)
 
     async def _round_notes(self, snap: _Snapshot, seat: str) -> str:
-        login = self._cfg.review_logins.get(seat)
-        if not login:
-            return ""
-        try:
-            reviews = await self._gh.reviews(snap.repo, snap.pr)
-        except Exception as exc:  # noqa: BLE001 -- notes are a courtesy, not a gate
-            log.warning("review.reviews_unreadable", run_id=snap.run_id, error=repr(exc))
-            return ""
-        round_, prev = prior_rounds(reviews, login, snap.sha)
+        if self._kind(seat) == "reply_review":
+            # Her rulings were never posted (issue 516): read them from earlier runs.
+            round_, prev = await self._prior_replies(snap, seat)
+        else:
+            login = self._cfg.review_logins.get(seat)
+            if not login:
+                return ""
+            try:
+                reviews = await self._gh.reviews(snap.repo, snap.pr)
+            except Exception as exc:  # noqa: BLE001 -- notes are a courtesy, not a gate
+                log.warning("review.reviews_unreadable", run_id=snap.run_id, error=repr(exc))
+                return ""
+            round_, prev = prior_rounds(reviews, login, snap.sha)
         async with open_session(self._state.sessionmaker) as session:
             # A retried run (issue 505) is already past this count at its head:
             # keep the larger round, so the retry still reads as round N+1.
@@ -1046,6 +1083,30 @@ class ReviewEngine:
             f"This is round {round_}. Your round {round_ - 1} verdict was {prev['state']} at "
             f"{prev['sha'][:12]}; check that each item you raised then was addressed."
         )
+
+    async def _prior_replies(self, snap: _Snapshot, seat: str) -> tuple[int, dict[str, Any] | None]:
+        """prior_rounds for a reply_review seat: 1 + the other heads of this PR
+        where `seat` gave a ruling, and the latest of those rulings."""
+        async with open_session(self._state.sessionmaker) as session:
+            rows = (
+                await session.execute(
+                    select(ReviewStep.outcome, ReviewStep.finished_at, ReviewRun.sha)
+                    .join(ReviewRun, ReviewRun.id == ReviewStep.run_id)
+                    .where(
+                        ReviewRun.repo == snap.repo,
+                        ReviewRun.pr == snap.pr,
+                        ReviewRun.sha != snap.sha,
+                        ReviewStep.seat == seat,
+                    )
+                )
+            ).all()
+        ruled = [(when, r.sha, r.outcome["reply_verdict"])
+                 for r in rows
+                 if (when := _aware(r.finished_at)) is not None and (r.outcome or {}).get("reply_verdict")]
+        if not ruled:
+            return 1, None
+        _, sha, ruling = max(ruled, key=lambda r: r[0])
+        return 1 + len({r[1] for r in ruled}), {"state": ruling, "sha": sha}
 
     async def _prepass_text(self, snap: _Snapshot) -> str:
         """The reply of the latest earlier pre-pass seat that passed, for the next
@@ -1134,8 +1195,9 @@ class ReviewEngine:
                 # task's end. Read it once before giving up on her.
                 late = await self._posted_review(snap)
                 # Stop the seat either way, so a retry doesn't run beside it (two
-                # reviews posted on one PR).
-                self.abort_task(step.task_id, "review posted" if late else "review step timed out")
+                # reviews posted on one PR). The abort is recorded on the step,
+                # and _check_seats checks that it took (issue 503).
+                snap = self._abort_step_task(snap, "review posted" if late else "review step timed out", now)
                 if late is not None:
                     await self._collect_review(snap, late, read_after="timeout")
                     return
@@ -1778,15 +1840,208 @@ class ReviewEngine:
             return
         log.warning("review.github_unreadable", run_id=snap.run_id, what=what, waited_s=round(waited), error=repr(exc))
 
-    def abort_task(self, task_id: str | None, reason: str) -> int:
+    def abort_task(
+        self, task_id: str | None, reason: str, *, run_id: str | None = None, idx: int | None = None,
+        now: datetime | None = None,
+    ) -> int:
         """Signal a seat's running task to stop, through the abort graph (the
-        same path as POST /admin/tasks/{id}/abort). 0 if it isn't running."""
+        same path as POST /admin/tasks/{id}/abort). 0 if it isn't running.
+
+        The signal is in-process only: it ends a task whose seat runs here and
+        observes it, and nothing reads it on a dispatch to a seat over HTTP
+        (issue 508). So the task is also kept until _check_seats sees it end,
+        or says the abort didn't take (issue 503). `run_id` and `idx` name the
+        step to mark; without them the check only logs."""
         if not task_id:
             return 0
         signalled = int(self._state.dispatch_router.abort_coordinator.abort(task_id, reason=reason))
         if signalled:
             log.info("review.seat_aborted", task_id=task_id, reason=reason)
+        known = self._aborts.get(task_id)
+        self._aborts[task_id] = _Abort(
+            run_id=run_id if run_id is not None else (known.run_id if known else None),
+            idx=idx if idx is not None else (known.idx if known else None),
+            reason=reason,
+            at=now or datetime.now(UTC),
+            run_ended=known.run_ended if known else False,
+        )
         return signalled
+
+    def _abort_step_task(self, snap: _Snapshot, reason: str, now: datetime) -> _Snapshot:
+        """Abort the step's running task, and return the snapshot with the abort
+        in the step's outcome (`aborts`), for the write that ends or retries the
+        step to keep (issue 503)."""
+        step = snap.step
+        assert step is not None and step.task_id
+        self.abort_task(step.task_id, reason, run_id=snap.run_id, idx=step.idx, now=now)
+        outcome = _with_abort(dict(step.outcome or {}), step.task_id, reason, now)
+        return replace(snap, step=replace(step, outcome=outcome))
+
+    # -- seat tasks the engine let go of (issue 503)
+
+    async def _check_seats(self, now: datetime) -> None:
+        """Abort the live tasks `_abort_let_go` finds, check that each abort
+        took, and flag a task that runs far past `step_timeout_s`."""
+        try:
+            await self._abort_let_go(now)
+            await self._check_aborts(now)
+            await self._check_overdue(now)
+        except Exception as exc:  # noqa: BLE001 -- a check, never a reason to stop the tick
+            log.warning("review.seat_check_failed", error=repr(exc))
+
+    async def _abort_let_go(self, now: datetime) -> None:
+        """A live task that a run no longer waits on is told to stop: one named
+        by a step that isn't running in a running run (the run stopped, was
+        canceled or failed with the seat still working), or one this engine
+        already aborted (a timed-out attempt) whose run has since ended without
+        that step passing. The second signal is a no-op in the abort graph, but
+        the step records why the run let the task go, and the grace starts
+        again. A step that passed on a late review (issue 500) keeps the
+        abort it had."""
+        from sqlalchemy import or_
+
+        async with open_session(self._state.sessionmaker) as session:
+            named = (
+                await session.execute(
+                    select(ReviewStep.task_id, ReviewStep.run_id, ReviewStep.idx, ReviewRun.state, ReviewStep.state)
+                    .join(ReviewRun, ReviewRun.id == ReviewStep.run_id)
+                    .join(Conversation, Conversation.task_id == ReviewStep.task_id)
+                    .where(
+                        Conversation.state.in_(_LIVE_TASK),
+                        or_(ReviewRun.state != "running", ReviewStep.state != "running"),
+                    )
+                )
+            ).all()
+            owners = {str(t): (str(r), int(i), str(rs), str(ss)) for t, r, i, rs, ss in named}
+            loose = [t for t, a in self._aborts.items() if t not in owners and a.run_id and a.idx is not None]
+            live_loose = set(
+                (
+                    await session.execute(
+                        select(Conversation.task_id).where(
+                            Conversation.task_id.in_(loose), Conversation.state.in_(_LIVE_TASK)
+                        )
+                    )
+                ).scalars()
+            ) if loose else set()
+            for task_id in live_loose:
+                abort = self._aborts[task_id]
+                found = (
+                    await session.execute(
+                        select(ReviewRun.state, ReviewStep.state)
+                        .join(ReviewRun, ReviewRun.id == ReviewStep.run_id)
+                        .where(ReviewStep.run_id == abort.run_id, ReviewStep.idx == abort.idx)
+                    )
+                ).first()
+                if found is not None:
+                    assert abort.run_id is not None and abort.idx is not None
+                    owners[task_id] = (abort.run_id, abort.idx, str(found[0]), str(found[1]))
+        for task_id, (run_id, idx, run_state, step_state) in owners.items():
+            known = self._aborts.get(task_id)
+            ended = run_state != "running"
+            if known is not None and (known.run_ended or not ended or step_state == "passed"):
+                continue  # already told, and nothing has changed since
+            reason = f"review run {run_state}" if ended else "review step ended"
+            self.abort_task(task_id, reason, run_id=run_id, idx=idx, now=now)
+            self._aborts[task_id].run_ended = ended
+            await self._mark(run_id, idx, lambda o, t=task_id, r=reason: _with_abort(o, t, r, now))
+
+    async def _check_aborts(self, now: datetime) -> None:
+        """Each aborted task that has ended is dropped, its step marked
+        `took: true`. One still live `ABORT_GRACE_S` after the abort is logged
+        once and its step marked `took: false`; it is kept, so a late end still
+        flips the mark."""
+        if not self._aborts:
+            return
+        async with open_session(self._state.sessionmaker) as session:
+            live = set(
+                (
+                    await session.execute(
+                        select(Conversation.task_id).where(
+                            Conversation.task_id.in_(list(self._aborts)), Conversation.state.in_(_LIVE_TASK)
+                        )
+                    )
+                ).scalars()
+            )
+        for task_id, abort in list(self._aborts.items()):
+            if task_id not in live:
+                del self._aborts[task_id]
+                log.info("review.abort_took", task_id=task_id, run_id=abort.run_id, reason=abort.reason,
+                         late=abort.reported)
+                await self._mark_took(abort, task_id, True)
+                continue
+            waited = (now - abort.at).total_seconds()
+            if waited > ABORT_GRACE_S and not abort.reported:
+                abort.reported = True
+                log.warning(
+                    "review.abort_not_taken", task_id=task_id, run_id=abort.run_id, reason=abort.reason,
+                    waited_s=round(waited),
+                )
+                await self._mark_took(abort, task_id, False)
+
+    async def _check_overdue(self, now: datetime) -> None:
+        """A task this engine dispatched (its caller is `dispatch_sub`) that is
+        still live `OVERDUE_FACTOR * step_timeout_s` after its dispatch is
+        logged once, and its step, if one is known, gets the task in
+        `outcome.overdue`. Found by the task's row, so a task this engine never
+        aborted (one let go before a restart of the engine) is found too. A
+        flagged task that is no longer live is dropped from `_overdue`, whether
+        or not it was aborted, so the set holds only live tasks."""
+        bound = OVERDUE_FACTOR * self._cfg.step_timeout_s
+        async with open_session(self._state.sessionmaker) as session:
+            rows = (
+                await session.execute(
+                    select(Conversation.task_id, Conversation.target_agent, Conversation.created_at).where(
+                        Conversation.caller_agent == self._cfg.dispatch_sub, Conversation.state.in_(_LIVE_TASK)
+                    )
+                )
+            ).all()
+            self._overdue &= {str(task_id) for task_id, _, _ in rows}
+            fresh = []
+            for task_id, seat, created in rows:
+                dispatched = _aware(created)
+                if task_id in self._overdue or dispatched is None:
+                    continue
+                age = (now - dispatched).total_seconds()
+                if age > bound:
+                    fresh.append((str(task_id), str(seat), age))
+            steps = {
+                str(t): (str(r), int(i))
+                for t, r, i in (
+                    await session.execute(
+                        select(ReviewStep.task_id, ReviewStep.run_id, ReviewStep.idx).where(
+                            ReviewStep.task_id.in_([t for t, _, _ in fresh])
+                        )
+                    )
+                ).all()
+            } if fresh else {}
+        for task_id, seat, age in fresh:
+            self._overdue.add(task_id)
+            abort = self._aborts.get(task_id)
+            where = (abort.run_id, abort.idx) if abort and abort.run_id and abort.idx is not None else steps.get(task_id)
+            log.warning(
+                "review.task_overdue", task_id=task_id, seat=seat, age_s=round(age),
+                step_timeout_s=self._cfg.step_timeout_s, run_id=where[0] if where else None,
+            )
+            if where is not None:
+                await self._mark(where[0], where[1], lambda o, t=task_id: _with_overdue(o, t))
+
+    async def _mark_took(self, abort: _Abort, task_id: str, took: bool) -> None:
+        if abort.run_id is None or abort.idx is None:
+            return
+        await self._mark(abort.run_id, abort.idx, lambda o: _with_took(o, task_id, took))
+
+    async def _mark(self, run_id: str, idx: int, change: Any) -> None:
+        """Rewrite one step's outcome with `change(outcome)`, read fresh."""
+        async with open_session(self._state.sessionmaker) as session:
+            current = (
+                await session.execute(
+                    select(ReviewStep.outcome).where(ReviewStep.run_id == run_id, ReviewStep.idx == idx)
+                )
+            ).scalar_one_or_none()
+            outcome = change(json.loads(json.dumps(current or {})))
+            await session.execute(
+                update(ReviewStep).where(ReviewStep.run_id == run_id, ReviewStep.idx == idx).values(outcome=outcome)
+            )
 
     def _kind(self, seat: str) -> str:
         return self._cfg.seat_kinds.get(seat, "prepass")
@@ -1814,6 +2069,40 @@ def _message(exc: Exception) -> str:
 def _without_since(outcome: dict[str, Any]) -> dict[str, Any]:
     outcome.pop("github_error_since", None)
     return outcome
+
+
+def _with_abort(outcome: dict[str, Any], task_id: str, reason: str, at: datetime) -> dict[str, Any]:
+    """`outcome` with an abort of `task_id` in `aborts` (issue 503): one entry
+    per task, holding the latest reason and time. `took` comes later."""
+    aborts = [dict(a) for a in outcome.get("aborts") or [] if a.get("task_id") != task_id]
+    aborts.append({"task_id": task_id, "reason": reason, "at": at.isoformat()})
+    return {**outcome, "aborts": aborts}
+
+
+def _with_took(outcome: dict[str, Any], task_id: str, took: bool) -> dict[str, Any]:
+    aborts = [dict(a) for a in outcome.get("aborts") or []]
+    for entry in aborts:
+        if entry.get("task_id") == task_id:
+            entry["took"] = took
+    return {**outcome, "aborts": aborts}
+
+
+def _with_overdue(outcome: dict[str, Any], task_id: str) -> dict[str, Any]:
+    return {**outcome, "overdue": sorted({*(outcome.get("overdue") or []), task_id})}
+
+
+@dataclass
+class _Abort:
+    """A task the engine asked to stop and hasn't yet seen end (issue 503)."""
+
+    run_id: str | None
+    idx: int | None
+    reason: str
+    at: datetime
+    # The abort was sent (again) after the task's run ended.
+    run_ended: bool = False
+    # review.abort_not_taken was logged and the step marked.
+    reported: bool = False
 
 
 @dataclass(frozen=True)

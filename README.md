@@ -58,8 +58,8 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   colleague token aimed at `cabal-core`, the same rule a new SendMessage
   follows (issue #472), then show only the
   caller's own tasks unless it holds `operator` scope (issue #296). The legacy
-  `tasks/get` still checks only that the caller owns the task, not the token's
-  audience. A token whose `aud` already matches the dispatch target is passed on as
+  JSON-RPC `tasks/get` follows the same rule, and shows only tasks on the persona
+  in the path (issue #519). A token whose `aud` already matches the dispatch target is passed on as
   is, with no scope check. Operator tokens cannot impersonate liminal service
   tokens and vice versa. `allow_dev_master_key` defaults to `False`.
 - **liminal integration** — personas that have `[mcp]` wired in their identity.toml

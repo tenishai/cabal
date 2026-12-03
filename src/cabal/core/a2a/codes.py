@@ -17,7 +17,10 @@ Code families:
     705  waiting                (the agent stopped at a step it may not run
                                  yet; metadata.cabal_waiting names the
                                  condition and, optionally, `until`. cabal
-                                 issue 406.)
+                                 issue 406. It may also name tasks to wait
+                                 on, `on_tasks = {ids, event, mode}`, which
+                                 needs `until` as a ceiling: cabal issue
+                                 483, core/waits.py.)
 
 Numbers are intentionally non-contiguous to leave room. State on the wire
 mirrors A2A: 700 → `input-required`, 701/702/703 → `failed`, 704 → `failed`,
