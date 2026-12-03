@@ -68,10 +68,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
 
 from sqlalchemy import delete, func, select
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cabal.core.db import open_session
+from cabal.core.db import dialect_name, open_session, upsert_insert
 
 __all__ = [
     "DelegationBudgetStore",
@@ -170,18 +169,20 @@ class SqliteDelegationBudgetStore:
         from cabal.core.models import DelegationBudget
 
         async with open_session(self.sessionmaker) as session:
-            stmt = sqlite_insert(DelegationBudget).values(
+            stmt = upsert_insert(session, DelegationBudget).values(
                 session_key=session_key,
                 count=count,
                 updated_at=datetime.now(UTC),
             )
             # `max(stored, incoming)` -- SQLite's two-argument max is the scalar
-            # one, not the aggregate. This is where the monotonic property in
-            # the Protocol docstring is actually enforced.
+            # one, not the aggregate; Postgres spells the scalar one `greatest`
+            # (its `max` is only the aggregate). This is where the monotonic
+            # property in the Protocol docstring is actually enforced.
+            larger = func.greatest if dialect_name(session) == "postgresql" else func.max
             stmt = stmt.on_conflict_do_update(
                 index_elements=[DelegationBudget.session_key],
                 set_={
-                    "count": func.max(DelegationBudget.count, stmt.excluded.count),
+                    "count": larger(DelegationBudget.count, stmt.excluded.count),
                     "updated_at": stmt.excluded.updated_at,
                 },
             )

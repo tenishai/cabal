@@ -40,10 +40,9 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
 
 from sqlalchemy import delete, select
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cabal.core.db import open_session
+from cabal.core.db import open_session, upsert_insert
 
 __all__ = [
     "Checkpoint",
@@ -126,7 +125,7 @@ class SqliteCheckpointStore:
         from cabal.core.models import TaskCheckpoint
 
         async with open_session(self.sessionmaker) as session:
-            stmt = sqlite_insert(TaskCheckpoint).values(
+            stmt = upsert_insert(session, TaskCheckpoint).values(
                 task_id=checkpoint.task_id,
                 step_index=checkpoint.step_index,
                 messages_json=checkpoint.messages,

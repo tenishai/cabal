@@ -30,6 +30,7 @@ def upgrade() -> None:
             "idx_conversations_parent",
             ["parent_task_id"],
             sqlite_where=sa.text("parent_task_id IS NOT NULL"),
+            postgresql_where=sa.text("parent_task_id IS NOT NULL"),
         )
     op.create_table(
         "task_subscriptions",

@@ -62,7 +62,7 @@ import structlog
 from fastapi import APIRouter, Header, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import Float, and_, cast, func, or_, select, update
 
 from cabal.config.identity import CabalConfig, resolve_public_url
 from cabal.core import subscriptions
@@ -117,7 +117,7 @@ from cabal.core.broker.router import (
     GuardrailBlocked,
 )
 from cabal.core.bulletin import store as bulletin_store
-from cabal.core.db import open_session
+from cabal.core.db import open_session, sessionmaker_dialect
 from cabal.core.models import Conversation, Event, TaskSubscription
 from cabal.core.routes._dispatch_auth import (
     DispatchRefusal,
@@ -685,7 +685,7 @@ async def _replay(
                     Conversation.caller_agent == sub,
                     Conversation.result_json["contextId"].as_string() == context_id,
                 )
-                .order_by(_STATUS_TIME.desc(), Conversation.task_id.desc())
+                .order_by(_status_time(request).desc(), Conversation.task_id.desc())
                 .limit(1)
             )
         ).scalar_one_or_none()
@@ -888,7 +888,25 @@ def _utc_naive(ts: datetime) -> datetime:
 # Compared as text, the two forms of one instant are unequal. Ordering, the
 # cursor and the timestamp filter therefore all compare julianday(updated_at),
 # which reads both forms as the same number.
+#
+# Postgres (issue 523) stores a real timestamptz, so the same key there is the
+# epoch in seconds as a double. The page token carries whichever number its
+# backend produced; a token is only ever read back by the cabal that issued it.
 _STATUS_TIME = func.julianday(Conversation.updated_at)
+_STATUS_TIME_PG = cast(func.extract("epoch", Conversation.updated_at), Float)
+
+
+def _status_time(request: Request) -> Any:
+    """The sort and cursor key for `updated_at` on this cabal's backend."""
+    return _STATUS_TIME_PG if sessionmaker_dialect(request.app.state.sessionmaker) == "postgresql" else _STATUS_TIME
+
+
+def _status_time_at(request: Request, when: datetime) -> Any:
+    """`when` as a value comparable with `_status_time(request)`."""
+    naive = _utc_naive(when)
+    if sessionmaker_dialect(request.app.state.sessionmaker) == "postgresql":
+        return naive.replace(tzinfo=UTC).timestamp()
+    return func.julianday(naive.isoformat(sep=" "))
 
 
 def _encode_page_token(julian: float, task_id: str) -> str:
@@ -932,6 +950,7 @@ async def _list_tasks(
         return _refuse(claims, request_id)
     is_operator, sub = _owner_filter(claims)
     page_size = req.page_size or _DEFAULT_PAGE_SIZE
+    status_time = _status_time(request)
 
     # The tasks on this persona, as `_visible` reads them: its own, and a group
     # task of any group it is in, whichever member runs it (cabal issue 314: an
@@ -953,8 +972,7 @@ async def _list_tasks(
     if req.status is not None and req.status != "TASK_STATE_UNSPECIFIED":
         where.append(Conversation.state == STATE_FROM_V1[req.status])
     if req.status_timestamp_after is not None:
-        after = _utc_naive(req.status_timestamp_after).isoformat(sep=" ")
-        where.append(_STATUS_TIME >= func.julianday(after))
+        where.append(status_time >= _status_time_at(request, req.status_timestamp_after))
     if req.context_id:
         # The contextId is in the stored Task; a task still in flight has no
         # stored Task yet, so it cannot match (and carries no contextId on the
@@ -966,8 +984,8 @@ async def _list_tasks(
         julian, task_id = cursor
         page_where.append(
             or_(
-                _STATUS_TIME < julian,
-                and_(_STATUS_TIME == julian, Conversation.task_id < task_id),
+                status_time < julian,
+                and_(status_time == julian, Conversation.task_id < task_id),
             )
         )
     async with open_session(request.app.state.sessionmaker) as session:
@@ -976,9 +994,9 @@ async def _list_tasks(
         ).scalar_one()
         found = (
             await session.execute(
-                select(Conversation, _STATUS_TIME)
+                select(Conversation, status_time)
                 .where(*page_where)
-                .order_by(_STATUS_TIME.desc(), Conversation.task_id.desc())
+                .order_by(status_time.desc(), Conversation.task_id.desc())
                 .limit(page_size + 1)
             )
         ).all()
