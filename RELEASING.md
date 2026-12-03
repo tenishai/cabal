@@ -30,6 +30,15 @@ uv pip compile --index tenish=https://pypi.tenish.ai/simple release.in
 It must resolve with no conflict. Then install the
 result where it is going and run it. The index asks for a token during the limited release.
 
+Then list the work waiting on this release: every issue, PR or brief held "until a cabal
+release carrying X" (search open issues and PRs in tenishai/ergon and tenishai/agents for
+the previous version, and ask the primus for held briefs). For each one, show it can be
+built on the candidate the way its downstream calls it, not only that the version set
+installs. cabal 0.6.0 shipped push subscriptions in the server while `cbl dispatch` had no
+option to send one, and ergon only reaches cabal through `cbl`; ergon issue 57, which was
+waiting on that release, couldn't be built, and 0.6.1 followed the same day. Put the list,
+with what you ran for each, in the release PR body.
+
 ## The release PR
 
 One pull request, titled `release: cabal X.Y.Z`, as #388 (0.4.0) and #415 (0.5.0rc1) were. It
