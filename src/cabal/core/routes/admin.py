@@ -943,7 +943,7 @@ async def get_secrets(
     if not persona_norm or not handler_norm:
         raise HTTPException(400, detail="persona and handler must be non-empty")
 
-    # 1) Backend-stored (Fernet-encrypted SQLite by default).
+    # 1) Backend-stored (Fernet-encrypted in cabal's database by default).
     db_creds = await request.app.state.secrets_backend.get(
         persona=persona_norm, handler=handler_norm
     )

@@ -1,8 +1,8 @@
-"""CheckpointStore Protocol + default SQLite implementation.
+"""CheckpointStore Protocol + the default implementation on cabal's own database.
 
 cabal#2 MVP cut — single Protocol with three methods (save, load, drop),
-default SQLite-backed impl. Future backends (Postgres, Redis, in-memory)
-plug in by satisfying the Protocol; persona code does not change. Same
+default impl on cabal's database (SQLite, or Postgres per issue 523). Future
+backends (Redis, in-memory) plug in by satisfying the Protocol; persona code does not change. Same
 Protocol-over-impl shape as `SecretsBackend` and `LLMClient`.
 
 What gets checkpointed
@@ -111,10 +111,11 @@ class NoOpCheckpointStore:
 
 @dataclass(slots=True)
 class SqliteCheckpointStore:
-    """Default CheckpointStore — writes to the same SQLite DB as the rest
-    of cabal core. New backends (Postgres for multi-node, Redis for
-    high-frequency writes, in-memory for tests) implement the Protocol
-    directly.
+    """Default CheckpointStore — writes to the same database as the rest of
+    cabal core: SQLite, or Postgres when `CABAL_DB_URL` names it (issue 523).
+    The name is kept from when SQLite was the only backend. New backends
+    (Redis for high-frequency writes, in-memory for tests) implement the
+    Protocol directly.
     """
 
     sessionmaker: async_sessionmaker[AsyncSession]

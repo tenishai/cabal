@@ -915,7 +915,7 @@ def _encode_page_token(julian: float, task_id: str) -> str:
 
 
 def _decode_page_token(token: str) -> tuple[float, str] | None:
-    """The (julianday(updated_at), task_id) cursor, or None for a token that
+    """The (status time, task_id) cursor, or None for a token that
     does not decode to one. A token is not signed, so a caller can write its
     own cursor; it only moves where the page starts, inside the caller's own
     scope."""

@@ -62,7 +62,8 @@ memory = ["tenish-techne>=0.18.2"]
 
 # `postgres` runs cabal on Postgres instead of SQLite (issue 523): asyncpg for
 # the app, psycopg for alembic (sync). Without it cabal is SQLite-only, as
-# before, and a postgres CABAL_DB_URL fails at startup naming the driver.
+# before, and a postgres CABAL_DB_URL fails at startup naming the missing
+# driver and this extra.
 postgres = ["asyncpg>=0.30", "psycopg[binary]>=3.2"]
 
 # Everything wired together, for the canonical platform install.

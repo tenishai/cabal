@@ -553,7 +553,8 @@ def create_app(
         _app.state.engine = engine
         _app.state.sessionmaker = sessionmaker
 
-        # SecretsBackend Protocol — default Fernet+SQLite; future backends
+        # SecretsBackend Protocol — default Fernet on cabal's database (SQLite, or
+        # Postgres per issue 523); future backends
         # (OS keychain, OpenBao, AWS/GCP SM) plug in via the same Protocol.
         from cabal.core.secrets_backend import SqliteFernetBackend
 
@@ -561,8 +562,8 @@ def create_app(
             sessionmaker=sessionmaker, master_key=master_key
         )
 
-        # CheckpointStore Protocol — default SQLite. Same shape: future
-        # backends (Postgres, Redis, in-memory) plug in by satisfying the
+        # CheckpointStore Protocol — default on cabal's database. Same shape:
+        # future backends (Redis, in-memory) plug in by satisfying the
         # Protocol. Wired into individual personas in persona_factory
         # only when the persona opts in via identity.toml.
         from cabal.core.checkpoint import SqliteCheckpointStore

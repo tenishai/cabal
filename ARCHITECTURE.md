@@ -1,8 +1,8 @@
 ---
 card: repo-card:cabal
 updated: 2026-12-02
-anchor: pyproject.toml sha=0f451c9feaa752848a03450e536407b4428e931f
-anchor: src/cabal/core/app.py sha=da93e9740ef4aca3f3036f50311c89fab00153a2
+anchor: pyproject.toml sha=409d10332570a36174cee170ce4ccdca545a06e0
+anchor: src/cabal/core/app.py sha=18aabf385964d8819749cd4a675e63b9b5145504
 ---
 # cabal — repo card
 
@@ -18,7 +18,7 @@ ENTRY:
 SEAMS → card:
 - dispatch-auth  core/routes/_dispatch_auth.py + tasks.py + a2a_jsonrpc.py + auth/jwt.py  (token realms; the one re-mint policy and its doors; dispatch_pairs)  → docs/arch/dispatch-auth.md
 - dispatch-router  core/broker/router.py  (every hop: JWT verify, bookkeeping, trace, guardrails, local vs remote)  → docs/arch/dispatch-router.md
-- secrets  core/secrets_backend.py + secrets.py  (SecretsBackend; Fernet+SQLite; /admin/secrets for liminal)  → docs/arch/secrets.md
+- secrets  core/secrets_backend.py + secrets.py  (SecretsBackend; Fernet on cabal's database, SQLite or Postgres; /admin/secrets for liminal)  → docs/arch/secrets.md
 - liminal-boundary  core/tools/mcp_proxy.py + handlers/  (outbound MCP tools, inbound entry-point handlers)  → docs/arch/liminal-boundary.md
 - techne-memory  core/memory/  (MemoryStore / SessionTracker over techne's API)  → docs/arch/techne-memory.md
 - (uncarded) config/identity.py: identity.toml schema (pydantic, `extra="allow"`: unknown keys and misspelled sections are absorbed silently; unknown TOP-level sections only warn)
