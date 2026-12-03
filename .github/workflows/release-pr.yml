@@ -8,7 +8,9 @@
 # head or the tag it can't read, or a CHANGELOG section it can't find (RELEASING.md,
 # "The release PR"). Either one turns the job red.
 #
-# The check runs on a PR whose title starts "release:", the shape every release PR has.
+# The check runs on a PR whose title starts "release: cabal ", the shape every release PR
+# has (RELEASING.md, "The release PR"). Not any "release:" title: a PR about the release
+# tooling may well be titled "release: ..." and has no dated section to check.
 # It checks the topmost dated section, not [Unreleased]: the release PR renames
 # [Unreleased] to `[X.Y.Z] — date` and opens a fresh, empty [Unreleased] above it, so the
 # dated section is the one being released. A release PR that forgot the rename is
@@ -20,7 +22,7 @@
 # not only on the few release PRs, and it never fails on CHANGELOG content. It does fail
 # when the script can't read a head or the tag (exit 2), which is a fault to fix either way.
 #
-# `edited` is a trigger so that retitling a PR to "release: ..." runs the check.
+# `edited` is a trigger so that retitling a PR to "release: cabal ..." runs the check.
 name: release-pr
 on:
   pull_request:
@@ -71,5 +73,5 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: The release has an Upgrading entry for a moved Alembic head
-        if: ${{ startsWith(github.event.pull_request.title, 'release:') }}
+        if: ${{ startsWith(github.event.pull_request.title, 'release: cabal ') }}
         run: python scripts/check_release_migrations.py
