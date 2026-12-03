@@ -13,6 +13,8 @@
 #   5. the GitHub release: created from CHANGELOG.md if it does not exist yet, with the
 #      SBOM and its checksum as files and the image digest in the text. The wheel is
 #      still published by hand (RELEASING.md).
+#   6. the package, built at the tag, published to PyPI as tenish-cabal
+#      by Trusted Publishing (the `pypi` job, at the end of this file)
 #
 # techne and liminal come from checkouts of the tags the Dockerfile pins (TECHNE_VERSION,
 # LIMINAL_VERSION), handed to the build as the named contexts the Dockerfile already takes,
@@ -310,3 +312,50 @@ jobs:
           gh release upload "$TAG" ../dist/* --clobber
           gh release view "$TAG" --json body --jq .body > body.md
           grep -qF "$DIGEST" body.md || { printf '\n\n%s\n' "$line" >> body.md; gh release edit "$TAG" --notes-file body.md; }
+
+  # The package goes to PyPI last, so a PyPI failure leaves the image and the GitHub
+  # release in place; re-run the workflow from the tag once it is fixed. PyPI takes the
+  # upload by Trusted Publishing: this job alone has `id-token: write` and runs in the
+  # `pypi` environment, and pypi.org trusts this repository, release.yml and that
+  # environment for tenish-cabal. No PyPI token is stored here. The job builds from its own
+  # checkout rather than taking files from the release job, with SOURCE_DATE_EPOCH at the
+  # commit time so a re-run builds the same files, and skip-existing lets that re-run pass.
+  # A dry run from a branch builds and checks the package and uploads nothing.
+  pypi:
+    name: PyPI
+    needs: [checks, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tenish-cabal
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e  # v10.3.2
+
+      - name: Build the sdist and wheel, and check them
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" uv build --out-dir dist
+          ls dist
+          [ "$(ls dist/*.whl | wc -l)" -eq 1 ] && [ "$(ls dist/*.tar.gz | wc -l)" -eq 1 ] \
+            && [ "$(ls dist | wc -l)" -eq 2 ] \
+            || { echo "::error::dist must hold exactly one wheel and one sdist"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            for f in "dist/tenish_cabal-$version-py3-none-any.whl" "dist/tenish_cabal-$version.tar.gz"; do
+              [ -f "$f" ] || { echo "::error::expected $f for tag $GITHUB_REF_NAME"; exit 1; }
+            done
+          fi
+          uvx twine check --strict dist/*
+          (cd dist && sha256sum -- *) | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish to PyPI (a tag only)
+        if: github.ref_type == 'tag'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          skip-existing: true
