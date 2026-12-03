@@ -41,6 +41,7 @@ from cabal.core.broker.router import (
     TaskAlreadyRunning,
 )
 from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token
+from cabal.core.scheduler import serial_busy
 
 router = APIRouter(prefix="/a2a", tags=["a2a"])
 
@@ -120,6 +121,14 @@ async def submit_task(
     dispatch_token = await _resolve_dispatch_token(request, raw_token, target)
     if isinstance(dispatch_token, JSONResponse):
         return dispatch_token
+    # Issue 507: a blocking `cbl dispatch` comes here, so this door refuses a
+    # busy serial agent as the A2A v1 one does. Checked after the token, so an
+    # unauthenticated caller can't tell whether an agent is busy.
+    if (busy := serial_busy(request.app.state, target)) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{target} runs one task at a time and is running {busy}; dispatch with --detach to queue behind it",
+        )
     try:
         return await router_.dispatch(
             target_agent=target,

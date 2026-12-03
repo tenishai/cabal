@@ -59,6 +59,21 @@ def group_members(app_state: Any, group: str) -> list[str] | None:
     return groups.get(group)
 
 
+def serial_agents(app_state: Any) -> set[str]:
+    """`[cabal] serial_agents` (issue 507): agents that run one task at a time."""
+    identity = getattr(app_state, "identity", None)
+    return set(identity.cabal.serial_agents) if identity is not None else set()
+
+
+def serial_busy(app_state: Any, agent: str) -> str | None:
+    """The id of a task `agent` is running when it is a serial agent (issue 507),
+    else None: what a blocking dispatch to it is refused over."""
+    if agent not in serial_agents(app_state):
+        return None
+    running = [t.task_id for t in app_state.dispatch_router.running.list() if t.target_agent == agent]
+    return running[0] if running else None
+
+
 def task_visible(
     row: Conversation | None,
     agent_name: str,
@@ -195,6 +210,12 @@ class Scheduler:
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
 
+    def wake(self) -> None:
+        """Tick now rather than at the next poll: a task was queued for a serial
+        agent, or a task ended and may have freed one (issue 507). The same
+        event as `poke()`, under the name issue 507's callers use."""
+        self._wake.set()
+
     async def start(self) -> None:
         if self._task is not None:
             return
@@ -233,9 +254,11 @@ class Scheduler:
         A group row (cabal issue 423) starts on its group's first member that
         is registered and has nothing running (`busy`); the claim moves the
         row's target to that member. While every member is busy it is
-        skipped, and later rows can still start."""
+        skipped, and later rows can still start. A row for a serial agent
+        (issue 507) is skipped the same way while that agent is busy."""
         from cabal.core.bulletin import store as bulletin_store
 
+        serial = serial_agents(self._state)
         async with open_session(self._state.sessionmaker) as session:
             candidates = (
                 await session.execute(
@@ -248,6 +271,9 @@ class Scheduler:
             for row in candidates:
                 values: dict[str, Any] = {"state": "submitted", "updated_at": datetime.now(UTC)}
                 problem: str | None = None
+                if row.target_group is None and row.target_agent in serial and row.target_agent in busy:
+                    log.debug("schedule.agent_busy", task_id=row.task_id, target=row.target_agent)
+                    continue
                 if row.target_group is not None:
                     members = group_members(self._state, row.target_group)
                     if not members:

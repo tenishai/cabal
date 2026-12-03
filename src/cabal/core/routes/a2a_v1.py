@@ -131,6 +131,8 @@ from cabal.core.scheduler import (
     cancel_scheduled,
     group_members,
     parse_not_before,
+    serial_agents,
+    serial_busy,
     task_visible,
 )
 
@@ -432,6 +434,28 @@ async def _send_message(
     asked_for = not_before  # the caller's own start time, if any
     if group is not None and not_before is None:
         not_before = datetime.now(UTC)
+    # Issue 507: a serial agent runs one task at a time. A detached task sent
+    # here goes through the Scheduler and starts only once the agent is idle; a
+    # blocking one is refused while it's busy, as on POST /a2a/tasks (a blocking
+    # `cbl dispatch`). The legacy JSON-RPC route, streaming, resume_local, the
+    # review engine and the Notifier don't consult serial_agents.
+    queued_serial = False
+    if group is None and agent_name in serial_agents(request.app.state):
+        if cfg is not None and cfg.return_immediately:
+            if not_before is None:
+                not_before = datetime.now(UTC)
+                queued_serial = True
+        elif (busy := serial_busy(request.app.state, agent_name)) is not None:
+            return _error(
+                request_id,
+                a2a_error(
+                    UNSUPPORTED_OPERATION,
+                    message=(
+                        f"{agent_name} runs one task at a time and is running {busy}; "
+                        "send with returnImmediately to queue behind it"
+                    ),
+                ),
+            )
     # The caller's own claims: what a scheduled task (issue 406) and a 705
     # "waiting" reply's continuation run under. Never the token itself.
     verified = verify_caller(request, raw_token)
@@ -520,6 +544,9 @@ async def _send_message(
                     target_agent=agent_name, task=task, caller_jwt=token,
                     not_before=not_before, claims=schedule_claims, target_group=group,
                 )
+                scheduler = getattr(request.app.state, "scheduler", None)
+                if queued_serial and scheduler is not None:  # due now: don't wait for the next poll
+                    scheduler.wake()
             elif detach:
                 # The start phase runs here, so auth is checked and the task's
                 # row exists before the reply; the run phase goes to the

@@ -92,6 +92,12 @@ class CabalConfig(_Open):
     # The longest a `POST /admin/token/mint-service` token may last, in days
     # (#403). A longer request is cut to this; the response's expires_at shows it.
     service_token_max_ttl_days: int = Field(default=365, ge=1, le=365)
+    # Agents that run one task at a time (issue 507), e.g. a coder with one fixed
+    # worktree. A detached A2A v1 SendMessage to one of them waits as `scheduled`
+    # until it has nothing running; a blocking one, or a POST /a2a/tasks (a
+    # blocking `cbl dispatch`), is refused while it's busy. Other doors don't
+    # check; see the issue 507 note in routes/a2a_v1.py.
+    serial_agents: list[str] = Field(default_factory=list)
 
 
 #: Keyword names cabal itself binds on the way to the provider. An

@@ -856,6 +856,12 @@ def create_app(
         scheduler = Scheduler(app_state=_app.state, interval_seconds=cabal_cfg.schedule_poll_seconds)
         _app.state.scheduler = scheduler
         await scheduler.start()
+        # A serial agent's next task starts when its running one ends (issue 507).
+        from cabal.core.scheduler import serial_agents
+
+        dispatch_router.running.on_remove.append(
+            lambda t: scheduler.wake() if t.target_agent in serial_agents(_app.state) else None
+        )
 
         # Push notifications (issue 482): every end-state write announces the
         # task through the Bookkeeper's on_end, and a task leaving the running
