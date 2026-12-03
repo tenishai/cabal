@@ -73,5 +73,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: The release has an Upgrading entry for a moved Alembic head
-        if: ${{ startsWith(github.event.pull_request.title, 'release: cabal ') }}
+        # Quoted: "release: cabal " holds a colon and a space, which a plain YAML
+        # scalar reads as a mapping, and GitHub then rejects the whole file.
+        if: "${{ startsWith(github.event.pull_request.title, 'release: cabal ') }}"
         run: python scripts/check_release_migrations.py
