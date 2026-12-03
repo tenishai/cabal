@@ -201,8 +201,8 @@ async def test_a_revoked_pass_cannot_buy_a_gateway_token(
 async def test_json_rpc_tasks_get_refuses_a_revoked_token(
     app: FastAPI, client: AsyncClient
 ) -> None:
-    """tasks/get verifies the token on its own path, not through the
-    dispatch door, so it needs (and has) its own check."""
+    """tasks/get reaches the revocation check through task_reader and
+    verify_caller, the check the v1 read doors share (issue 519)."""
     old = await _colleague_token(app, now=_earlier())
     send = {
         "jsonrpc": "2.0",

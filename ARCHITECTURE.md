@@ -2,7 +2,7 @@
 card: repo-card:cabal
 updated: 2026-11-30
 anchor: pyproject.toml sha=07d84016bff8832c83b8209e377e3885b73a59bb
-anchor: src/cabal/core/app.py sha=fbc80f4bc96e38fa53e7696903dbd4a8dbde9a44
+anchor: src/cabal/core/app.py sha=3451ff6903197c657cd05f949897ef6f32c5baf8
 ---
 # cabal — repo card
 
