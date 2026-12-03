@@ -584,6 +584,7 @@ def dispatch_detached(
     message_text: str,
     context_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    notify_url: str | None = None,
 ) -> dict[str, Any]:
     """SendMessage with returnImmediately (#277): returns the v1.0 Task, in
     `submitted`, once the daemon has authorised it and recorded it. The persona
@@ -598,6 +599,9 @@ def dispatch_detached(
     if context_id:
         message["contextId"] = context_id
     params: dict[str, Any] = {"message": message, "configuration": {"returnImmediately": True}}
+    if notify_url:
+        # One subscriber, stored in the task's own transaction (cabal issue 482).
+        params["configuration"]["taskPushNotificationConfig"] = {"url": notify_url}
     if metadata:
         # The request's metadata, which SendMessage makes the task's (routes/a2a_v1.py).
         params["metadata"] = metadata

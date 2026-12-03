@@ -106,7 +106,9 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   yet. Get, List and Delete read and remove a task's subscriptions. The url
   names a cabal agent (`cabal:agent/<name>`) or a command the operator names
   under `[notify.commands]` in identity.toml (`cabal:command/<name>`). An outside
-  webhook gets `-32003`. Each persona has a signed
+  webhook gets `-32003`. From the CLI it is
+  `cbl dispatch --detach --notify <agent>|command:<name>`, one subscriber per
+  dispatch. Each persona has a signed
   v1.0 card at `/agents/{name}/.well-known/agent-card.json` once `public_url` is
   set. The legacy routes (`/agents/{name}`, its `/stream`, `/a2a/tasks`) still
   serve clients that send no `A2A-Version`; a request that sends one gets `-32009`

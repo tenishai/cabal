@@ -266,6 +266,32 @@ def parse_when(value: str, now: datetime | None = None) -> str:
     return when.isoformat()
 
 
+def _notify_url(value: str) -> str:
+    """`--notify` target (`<agent>` or `command:<name>`) to its push url, or a
+    BadParameter before any request is made."""
+    kind, sep, name = value.partition(":")
+    if not sep:
+        kind, name = "agent", value
+    elif kind != "command":
+        raise typer.BadParameter(
+            f"{value!r}: use <agent> or command:<name>", param_hint="--notify"
+        )
+    if not name or "/" in name or any(ch.isspace() for ch in name) or ":" in name:
+        raise typer.BadParameter(
+            f"{value!r}: the name must be non-empty, with no '/', ':' or whitespace",
+            param_hint="--notify",
+        )
+    url = f"cabal:{kind}/{name}"
+    from cabal.core.a2a.v1 import push_target  # the server's own check, so the limits can't drift
+
+    if push_target(url) is None:
+        raise typer.BadParameter(
+            f"{value!r}: the server refuses this name (too long; the limit is in push_target)",
+            param_hint="--notify",
+        )
+    return url
+
+
 @app.command("dispatch")
 def dispatch(
     target: str = typer.Argument(
@@ -315,9 +341,23 @@ def dispatch(
             "It waits as `scheduled`; `cbl task <id> --cancel` cancels it before it starts."
         ),
     ),
+    notify: str | None = typer.Option(
+        None,
+        "--notify",
+        help=(
+            "Tell this subscriber when the task settles (needs --detach): an agent "
+            "name, or command:<name> for a [notify.commands] entry. One subscriber "
+            "per dispatch."
+        ),
+    ),
 ) -> None:
     """Send a one-shot A2A Task and print the response."""
     extra = _metadata_option(metadata)
+    notify_url: str | None = None
+    if notify is not None:
+        if not detach:
+            raise typer.BadParameter("needs --detach", param_hint="--notify")
+        notify_url = _notify_url(notify)
     if not_before is not None:
         if not detach:
             raise typer.BadParameter("needs --detach", param_hint="--not-before")
@@ -343,7 +383,12 @@ def dispatch(
             extra = {"metadata": {**extra.get("metadata", {}), "cabal_group": group}}
         if detach:
             task = api.dispatch_detached(
-                token=token, target=target, message_text=message, context_id=context, **extra
+                token=token,
+                target=target,
+                message_text=message,
+                context_id=context,
+                **extra,
+                **({"notify_url": notify_url} if notify_url else {}),
             )
             if raw:
                 typer.echo(json.dumps(task, indent=2))
@@ -353,6 +398,8 @@ def dispatch(
                 suffix = f", starts at {when}" if when else ""
                 if group is not None:
                     suffix += f", for the next idle member of {group}"
+                if notify is not None:
+                    suffix += f", notifies {notify}"
                 typer.echo(f"{task['id']} [{_state_name(task)}{suffix}]")
             return
         response = api.dispatch(
