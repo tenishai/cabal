@@ -187,12 +187,14 @@ def test_a_tag_with_no_migrations_directory_is_handled(tmp_path):
         ("down_revision = 'aaa111'\n", "no module-level `revision`"),
         ("revision = 'bbb222'\n", "no module-level `down_revision`"),
         ("revision = make_id()\ndown_revision = 'aaa111'\n", "`revision` is not a literal"),
+        ("revision = {[]: 1}\ndown_revision = 'aaa111'\n", "`revision` is not a literal"),
+        ("revision = " + "-" * 200000 + "1\ndown_revision = 'aaa111'\n", "not readable Python"),
         ("revision = 7\ndown_revision = 'aaa111'\n", "`revision` is not a non-empty string"),
         ("revision = 'bbb222'\ndown_revision = ('aaa111', 'zzz999')\n", "revises zzz999, which is not there"),
         ("revision = 'aaa111'\ndown_revision = None\n", "revision aaa111 is defined twice"),
         ("revision = 'bbb222'\nrevision = 'ccc333'\ndown_revision = 'aaa111'\n", "assigned more than once"),
     ],
-    ids=["syntax", "no-revision", "no-down", "not-literal", "not-str", "dangling", "duplicate", "reassigned"],
+    ids=["syntax", "no-revision", "no-down", "not-literal", "unhashable", "too-deep", "not-str", "dangling", "duplicate", "reassigned"],
 )
 def test_a_revision_file_the_tag_parser_cant_read_is_an_error_not_a_pass(repo, source, message):
     repo.write(VERSIONS / "bbb222_bad.py", source)
