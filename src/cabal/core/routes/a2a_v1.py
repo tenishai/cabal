@@ -16,9 +16,11 @@ with `WWW-Authenticate: Bearer`). Then:
   it, for the operator), newest status first, a page at a time (#268).
 - `CancelTask` cancels a task this process dispatched through the
   `AbortCoordinator`, waits up to `CANCEL_WAIT_SECONDS` for its dispatch to
-  record the end, and returns the task as it then stands. A task sent to a
-  remote agent is cancelled there too: the router tells the agent to stop and
-  the task's reason says whether it confirmed (issue 508). A finished task and
+  record the end, and returns the task as it then stands. For a task sent to
+  a remote agent, the router tells the agent to stop (issue 508); the task
+  ends canceled only once the agent confirms it, and otherwise stays as the
+  agent reports it (an agent with no cancel route, such as a cabal peer or
+  daedalus before 0.11.0, never confirms). A finished task and
   one with nothing running behind it get TaskNotCancelableError (-32002); a
   task the caller may not see gets TaskNotFoundError (#268).
 - `SendMessage` may carry `configuration.taskPushNotificationConfig`: the

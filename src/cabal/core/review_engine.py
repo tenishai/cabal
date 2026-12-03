@@ -50,8 +50,9 @@ engine restart, so after one a live task that no step names (a timed-out
 attempt) is flagged overdue but not aborted. The abort is the
 AbortGraph signal: it ends a task whose seat runs in this process, and for
 a seat cabal dispatches to over HTTP the router sends the agent a cancel
-(issue 508). A seat whose agent doesn't confirm it stopped stays marked,
-which is what tells the operator it is wedged.
+(issue 508). The task ends only if the agent confirms it stopped; one that
+doesn't confirm stays live and is marked, which is what tells the operator
+the seat is wedged.
 
 The merge gate (step 5) merges an approved run once CI is green at its sha,
 pinned to it, and refuses when the base changed one of the PR's files. With the
@@ -1849,8 +1850,9 @@ class ReviewEngine:
         same path as POST /admin/tasks/{id}/abort). 0 if it isn't running.
 
         The signal ends a task whose seat runs here, and for a seat over HTTP
-        the router sends the agent a cancel (issue 508), which it may not
-        confirm. So the task is also kept until _check_seats sees it end,
+        the router sends the agent a cancel (issue 508), and the task stays
+        live unless the agent confirms. So the task is also kept until
+        _check_seats sees it end,
         or says the abort didn't take (issue 503). `run_id` and `idx` name the
         step to mark; without them the check only logs."""
         if not task_id:
