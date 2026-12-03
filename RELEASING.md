@@ -81,7 +81,7 @@ its wording, but keep the head's id in it. A release with no migration says
 CHANGELOG.
 
 In CI, `.github/workflows/release-pr.yml` runs the check on a PR whose title starts
-`release:`, against the topmost dated section. That is the section the PR is releasing,
+`release: cabal ` (with the trailing space), against the topmost dated section. That is the section the PR is releasing,
 since it has already renamed `[Unreleased]`. On every other PR to main, the same job only
 writes the draft line to its summary. The job is not one of the checks the ruleset
 requires, so read it before you merge a release PR. A red `release-migrations` has one of
