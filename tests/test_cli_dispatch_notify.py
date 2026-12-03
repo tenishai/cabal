@@ -3,6 +3,8 @@ SendMessage that creates the task, so a fast task cannot settle before it exists
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from typer.testing import CliRunner
 
@@ -11,6 +13,12 @@ from cabal.cli.main import app as cli_app
 from cabal.core.a2a.v1 import SendMessageConfigurationV1
 
 runner = CliRunner()
+
+
+def _plain(output: str) -> str:
+    """Typer boxes and colours usage errors on CI's terminal; keep the words."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", text).split())
 
 
 @pytest.fixture
@@ -88,7 +96,7 @@ def test_group_target_sends_the_config_to_the_resolved_member(wire) -> None:
 def test_notify_without_detach_is_refused_with_no_request(wire) -> None:
     result = runner.invoke(cli_app, ["dispatch", "--notify", "alice", "echo", "hi"])
     assert result.exit_code == 2
-    assert "--notify" in result.output and "needs --detach" in result.output
+    assert "--notify" in _plain(result.output) and "needs --detach" in _plain(result.output)
     assert wire == []
 
 
@@ -96,7 +104,7 @@ def test_notify_without_detach_is_refused_with_no_request(wire) -> None:
 def test_malformed_target_is_refused_with_no_request(wire, bad) -> None:
     result = runner.invoke(cli_app, ["dispatch", "--detach", "--notify", bad, "echo", "hi"])
     assert result.exit_code == 2, result.output
-    assert "--notify" in result.output
+    assert "--notify" in _plain(result.output)
     assert wire == []
 
 
