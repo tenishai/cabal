@@ -6,6 +6,10 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- `cbl dispatch --detach --notify <agent>|command:<name>` subscribes one push notification in the SendMessage that creates the task, so a fast task cannot settle before the subscription exists (tenishai/ergon#57). A second subscriber goes through `CreateTaskPushNotificationConfig`.
+
 ## [0.6.0] — 2026-12-03
 
 ### Upgrading
