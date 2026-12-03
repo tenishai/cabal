@@ -37,7 +37,8 @@ Deferred (called out in the handler docstring as follow-ups):
     worker pattern; sync stub returns "UNRELATED" today)
   - Temporal knowledge graph (graph_nodes + graph_edges with
     valid_from/valid_until; separate subsystem)
-  - Postgres backend (SQLite-only for v1)
+  - Postgres backend for this store (it stays SQLite-only; cabal core's own
+    database can be Postgres, issue 523)
   - Background write-worker (sync write path for v1)
 
 The Archivist owns its own SQLite database — entries are too richly

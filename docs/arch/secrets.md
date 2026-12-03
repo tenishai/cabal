@@ -1,11 +1,11 @@
 ---
 card: arch-card:cabal-secrets
-updated: 2026-11-23
-anchor: src/cabal/core/secrets_backend.py sha=efab23f140e315ec24c695f392b73a7e80c92b71
+updated: 2026-12-02
+anchor: src/cabal/core/secrets_backend.py sha=4c90db6cfa666f54bf1cf163765d6a04c934aeb8
 anchor: src/cabal/core/secrets.py sha=d071247288bc276cc285844b863fc3b314f33195
-anchor: src/cabal/core/routes/admin.py sha=7a5e62c53051ec87b63894c440918d8595884e7b
+anchor: src/cabal/core/routes/admin.py sha=43ab9b4406fb69ed2c6733cecab12f9358822996
 ---
-# secrets — the platform's solo credential store (Fernet + SQLite)
+# secrets — the platform's solo credential store (Fernet, on cabal's SQLite or Postgres database)
 
 WHAT / SEAM: `SecretsBackend` Protocol (core/secrets_backend.py `SecretsBackend`; async get/set/unset/list_entries/purge_for, keyed by (persona, handler)). ONE impl: `SqliteFernetBackend`, a thin wrapper over the module functions in core/secrets.py (set_secret/unset_secret/get_secrets_for/list_secret_entries/purge_secrets_for, `SecretEntry`, `merge_with_env`). Table `secrets` = models.py `Secret` (name PK, value_encrypted bytes, purpose). Encrypted with the same `CABAL_MASTER_KEY` that protects signing keys (core/auth/master_key.py).
 OPS / FLOW:

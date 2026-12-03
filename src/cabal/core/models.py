@@ -90,6 +90,7 @@ class Agent(Base):
             "idx_agents_name_active",
             "name",
             sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
         ),
         Index("idx_agents_status", "status"),
     )
@@ -159,6 +160,7 @@ class Conversation(Base):
             "idx_conversations_escalation",
             "cabal_escalated_from",
             sqlite_where=text("cabal_escalated_from IS NOT NULL"),
+            postgresql_where=text("cabal_escalated_from IS NOT NULL"),
         ),
         Index("idx_conversations_state", "state"),
         Index("idx_conversations_schedule", "state", "not_before"),
@@ -166,6 +168,7 @@ class Conversation(Base):
             "idx_conversations_parent",
             "parent_task_id",
             sqlite_where=text("parent_task_id IS NOT NULL"),
+            postgresql_where=text("parent_task_id IS NOT NULL"),
         ),
     )
 

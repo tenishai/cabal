@@ -4,8 +4,9 @@ Reads DB URL from `CABAL_DB_URL` env var (or `<state_root>/data/cabal.db`, see c
 the SQLAlchemy metadata from `cabal.core.models.Base`, and runs migrations in
 either offline (--sql) or online mode.
 
-Online mode uses the sync SQLite driver (`sqlite:///`) — Alembic's run_migrations
-loop is synchronous, and async drivers don't add anything for schema DDL.
+Online mode uses a sync driver (`sqlite:///`, or `postgresql+psycopg://` on
+Postgres, issue 523) — Alembic's run_migrations loop is synchronous, and async
+drivers don't add anything for schema DDL.
 """
 
 from __future__ import annotations
@@ -29,8 +30,9 @@ def _resolve_url() -> str:
     """Pick the migration URL.
 
     Order: explicit override in alembic.ini > CABAL_DB_URL env > default file.
-    Always returned as a *sync* SQLite URL (sqlite:///) because Alembic's
-    runtime is sync; the app's runtime uses sqlite+aiosqlite separately.
+    Always returned as a *sync* URL (`sqlite:///` or `postgresql+psycopg://`)
+    because Alembic's runtime is sync; the app's runtime uses aiosqlite or
+    asyncpg separately (`cabal.core.db.sync_db_url`).
     """
     explicit = config.get_main_option("sqlalchemy.url")
     if explicit:
