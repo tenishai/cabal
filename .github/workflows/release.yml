@@ -321,7 +321,8 @@ jobs:
   # `pypi` environment, and pypi.org trusts this repository, release.yml and that
   # environment for tenish-cabal. No PyPI token is stored here. The job builds from its own
   # checkout rather than taking files from the release job, with SOURCE_DATE_EPOCH at the
-  # commit time so a re-run builds the same files, and skip-existing lets that re-run pass.
+  # commit time so a re-run builds the same wheel (the sdist keeps file mtimes, so its hash
+  # can differ), and skip-existing lets that re-run pass.
   # A dry run from a branch builds and checks the package and uploads nothing.
   pypi:
     name: PyPI
