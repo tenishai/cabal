@@ -286,6 +286,7 @@ async def test_push_notif_the_subscription_is_written_in_the_rows_transaction(
     [
         ("https://hooks.example/x", "echo", -32003),  # an outside webhook: not cabal's to call
         ("cabal:command/not-named", "echo", -32602),  # only a command the operator named
+        ("cabal:agent/ghost", "echo", -32602),  # only an agent that is registered (issue 483)
         ("cabal:agent/", "echo", -32003),
     ],
 )
@@ -368,6 +369,8 @@ async def test_push_notif_create_subscribes_to_a_task_that_has_not_settled(
     assert webhook["error"]["code"] == -32003
     no_task = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"url": "cabal:command/wake"})).json()
     assert no_task["error"]["code"] == -32602
+    ghost = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"taskId": task_id, "url": "cabal:agent/ghost"})).json()
+    assert ghost["error"]["code"] == -32602 and "no agent 'ghost' is registered" in ghost["error"]["message"]
     assert [s.config_id for s in await _subs(papp, task_id)] == ["c1"]
 
     gated.release.set()

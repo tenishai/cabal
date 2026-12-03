@@ -50,6 +50,11 @@ log = structlog.get_logger(__name__)
 CANCEL_REMOTE_TIMEOUT_S = 4.0
 
 
+def _no_groups(_group: str) -> list[str] | None:
+    """A router built without `[groups]`: no group names any member."""
+    return None
+
+
 class DispatchError(RuntimeError):
     """Routing-layer failures: missing target, JWT invalid, transport error."""
 
@@ -214,6 +219,7 @@ class DispatchRouter:
         revocations: RevocationList | None = None,
         running: RunningTasks | None = None,
         max_wait_continuations: int = 5,
+        group_members: Callable[[str], list[str] | None] | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._bookkeeper = bookkeeper
@@ -228,6 +234,12 @@ class DispatchRouter:
         # cabal issue 405 — the dispatches running now, and the drain flag.
         self._running = running or RunningTasks()
         self._max_wait_continuations = max_wait_continuations
+        #: `[groups]` (cabal issue 423): a group's members, or None for a group
+        #: the config doesn't name. Read live (the app passes
+        #: `scheduler.group_members` over its state, so a config reload counts).
+        #: A wait on tasks (`broker/waiting.py`, cabal issue 483) uses it to see
+        #: a group task as GetTask does. None means no groups (a bare router).
+        self.group_members: Callable[[str], list[str] | None] = group_members or _no_groups
         self._local: dict[str, LocalHandler] = {}
         # Capability tags per agent — populated at startup from identity.toml.
         # Used by select_by_capabilities() for late-binding task dispatch.

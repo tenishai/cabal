@@ -706,6 +706,7 @@ def create_app(
         # Subject-wide token revocations (2026-09-24): loaded once the
         # migrations have run, shared by every verification site.
         from cabal.core.auth.revocations import RevocationList
+        from cabal.core.scheduler import group_members as _group_members
 
         revocations = await RevocationList.load(sessionmaker)
         _app.state.revocations = revocations
@@ -725,6 +726,9 @@ def create_app(
             max_wait_continuations=(
                 identity.cabal if identity is not None else CabalConfig()
             ).max_wait_continuations,
+            # cabal issue 483: a wait on tasks sees a group task as GetTask
+            # does, from `[groups]` as it stands (an identity reload counts).
+            group_members=lambda group: _group_members(_app.state, group),
         )
         # Issue 508: a cancel sent to a remote agent goes with a fresh token.
         from cabal.core.routes._dispatch_auth import cancel_token

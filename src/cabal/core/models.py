@@ -225,6 +225,55 @@ class TaskSubscription(Base):
     )
 
 
+# ---------- task_waits (cabal issue 483) ------------------------------------
+
+
+class TaskWait(Base):
+    """A 705 wait on other tasks' outcomes (`cabal_waiting.on_tasks`).
+
+    `waiting_task_id` is the agent's task that stopped to wait; it reads
+    `completed` with `cabal_continued_by` naming `follow_up_task_id`, a
+    `scheduled` task at `until` (the ceiling). The wait and both rows are
+    written in one transaction (`core/waits.py`).
+
+    `state` is `pending` until the wait fires, then `fired`. It fires once, by
+    a conditional update: on an outcome (`woke_by` `event`, and the follow-up's
+    `not_before` is moved to now) or at the ceiling, when the Scheduler starts
+    the follow-up (`woke_by` `ceiling`). It is `closed` when the follow-up
+    ended without starting (canceled, or refused at its start). `task_ids` is
+    the awaited ids, each moved to its continuation when an awaited task
+    continues itself (705 with `until`). `seen_json` maps each awaited task
+    that settled while the wait was pending to its settle key. Once the wait
+    has fired, a push notice for a settle recorded here is suppressed
+    (`subscriptions.settle`); while it is pending, none is.
+    """
+
+    __tablename__ = "task_waits"
+    __table_args__ = (Index("ix_task_waits_state", "state"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    waiting_task_id: Mapped[str] = mapped_column(
+        String, ForeignKey("conversations.task_id", ondelete="CASCADE"), nullable=False
+    )
+    follow_up_task_id: Mapped[str] = mapped_column(
+        String, ForeignKey("conversations.task_id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    agent: Mapped[str] = mapped_column(String, nullable=False)
+    task_ids: Mapped[list] = mapped_column(JSON, nullable=False)
+    event: Mapped[str] = mapped_column(String, nullable=False)
+    mode: Mapped[str] = mapped_column(String, nullable=False)
+    until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    condition: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False, default="pending")
+    woke_by: Mapped[str | None] = mapped_column(String)
+    reason: Mapped[str | None] = mapped_column(Text)
+    seen_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    fired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 # ---------- events -----------------------------------------------------------
 
 
