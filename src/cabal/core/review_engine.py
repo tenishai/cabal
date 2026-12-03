@@ -20,6 +20,11 @@ Collecting a seat depends on its kind (`seat_kinds`):
   PR with `commit_id` equal to the run's sha. APPROVED passes, CHANGES_REQUESTED
   ends the run as `changes`; no such review is a failure. The seat's reply and
   exit code are not read.
+- "reply_review": a review seat that doesn't post (issue 514). The outcome is the
+  ruling in her reply's verdict (`parse_reply_review`): LGTM passes, Needs Minor
+  or Needs Major Changes ends the run as `changes`; no ruling, or two different
+  ones, is a failure. It is briefed like a github_review seat. Its LGTM is never
+  an approval the merge gate counts, because nothing is on the PR.
 
 A seat that fails (dispatch error, no verdict, timeout) is retried once, then
 fails the run. A github_review seat's reviews are read once more before it
@@ -81,8 +86,21 @@ log = structlog.get_logger(__name__)
 
 #: A conversation in one of these hasn't ended.
 _LIVE_TASK = frozenset({"submitted", "working", "scheduled"})
+# Seats briefed as reviewers: the round's notes and the last passing pre-pass reply.
+_REVIEW_KINDS = frozenset({"github_review", "reply_review"})
 _VERDICT = re.compile(r"^##\s*Verdict\b", re.MULTILINE)
 _COUNT = re.compile(r"(\d+)\s+(wrong|risky)\b", re.IGNORECASE)
+# A review's ruling, in the forms tenishai/agents scripts/check_review_verdict.sh reads:
+# `## Verdict: LGTM`, `**Verdict: LGTM**`, `**Verdict:** LGTM`, or a `## Verdict`
+# heading whose section holds `**LGTM**`.
+_RULING = r"(LGTM|Needs Minor Changes|Needs Major Changes)"
+_RULING_LINES = (
+    re.compile(rf"^#{{1,3}}[ \t]*Verdict[ \t]*:[ \t]*\**[ \t]*{_RULING}", re.MULTILINE | re.IGNORECASE),
+    re.compile(rf"^[ \t]*\*\*[ \t]*Verdict[ \t]*:[ \t]*{_RULING}", re.MULTILINE | re.IGNORECASE),
+    re.compile(rf"^[ \t]*\*\*[ \t]*Verdict[ \t]*:?[ \t]*\*\*[ \t]*:?[ \t]*{_RULING}", re.MULTILINE | re.IGNORECASE),
+)
+_VERDICT_HEADING = re.compile(r"^#{1,3}[ \t]*Verdict[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_BOLD_RULING = re.compile(rf"\*\*[ \t]*{_RULING}", re.IGNORECASE)
 MAX_ATTEMPTS = 2
 
 
@@ -520,6 +538,24 @@ def parse_prepass(text: str) -> dict[str, int] | None:
     return {"wrong": counts["wrong"], "risky": counts.get("risky", 0)}
 
 
+def parse_reply_review(text: str) -> str | None:
+    """The ruling in a review reply's verdict ("LGTM", "Needs Minor Changes" or
+    "Needs Major Changes"), or None when it has none, or more than one different
+    ruling: an unreadable verdict must never pass as LGTM."""
+    found = [m.group(1) for rx in _RULING_LINES for m in rx.finditer(text)]
+    for heading in _VERDICT_HEADING.finditer(text):
+        section = text[heading.end():]
+        nxt = re.search(r"^#{1,3}\s", section, re.MULTILINE)
+        match = _BOLD_RULING.search(section[: nxt.start()] if nxt else section)
+        if match is not None:
+            found.append(match.group(1))
+    rulings = {r.lower() for r in found}
+    if len(rulings) != 1:
+        return None
+    return {"lgtm": "LGTM", "needs minor changes": "Needs Minor Changes",
+            "needs major changes": "Needs Major Changes"}[rulings.pop()]
+
+
 _CI_OK = frozenset({"success", "neutral", "skipped"})
 
 
@@ -949,9 +985,10 @@ class ReviewEngine:
                 await self._collect_review(snap, late, read_after="retry")
                 return
         notes = ""
-        if self._kind(step.seat) == "github_review":
+        reviewer = self._kind(step.seat) in _REVIEW_KINDS
+        if reviewer:
             notes = await self._round_notes(snap, step.seat)
-        prepass = await self._prepass_text(snap) if self._kind(step.seat) == "github_review" else ""
+        prepass = await self._prepass_text(snap) if reviewer else ""
         try:
             prepared = await self._prepare(snap, step.seat, notes, prepass)
             task_id = await self._dispatch(step.seat, prepared["brief"], prepared.get("metadata") or {})
@@ -987,15 +1024,19 @@ class ReviewEngine:
         log.info("review.seat_started", run_id=snap.run_id, seat=step.seat, task_id=task_id)
 
     async def _round_notes(self, snap: _Snapshot, seat: str) -> str:
-        login = self._cfg.review_logins.get(seat)
-        if not login:
-            return ""
-        try:
-            reviews = await self._gh.reviews(snap.repo, snap.pr)
-        except Exception as exc:  # noqa: BLE001 -- notes are a courtesy, not a gate
-            log.warning("review.reviews_unreadable", run_id=snap.run_id, error=repr(exc))
-            return ""
-        round_, prev = prior_rounds(reviews, login, snap.sha)
+        if self._kind(seat) == "reply_review":
+            # Her rulings were never posted (issue 516): read them from earlier runs.
+            round_, prev = await self._prior_replies(snap, seat)
+        else:
+            login = self._cfg.review_logins.get(seat)
+            if not login:
+                return ""
+            try:
+                reviews = await self._gh.reviews(snap.repo, snap.pr)
+            except Exception as exc:  # noqa: BLE001 -- notes are a courtesy, not a gate
+                log.warning("review.reviews_unreadable", run_id=snap.run_id, error=repr(exc))
+                return ""
+            round_, prev = prior_rounds(reviews, login, snap.sha)
         async with open_session(self._state.sessionmaker) as session:
             # A retried run (issue 505) is already past this count at its head:
             # keep the larger round, so the retry still reads as round N+1.
@@ -1009,6 +1050,30 @@ class ReviewEngine:
             f"This is round {round_}. Your round {round_ - 1} verdict was {prev['state']} at "
             f"{prev['sha'][:12]}; check that each item you raised then was addressed."
         )
+
+    async def _prior_replies(self, snap: _Snapshot, seat: str) -> tuple[int, dict[str, Any] | None]:
+        """prior_rounds for a reply_review seat: 1 + the other heads of this PR
+        where `seat` gave a ruling, and the latest of those rulings."""
+        async with open_session(self._state.sessionmaker) as session:
+            rows = (
+                await session.execute(
+                    select(ReviewStep.outcome, ReviewStep.finished_at, ReviewRun.sha)
+                    .join(ReviewRun, ReviewRun.id == ReviewStep.run_id)
+                    .where(
+                        ReviewRun.repo == snap.repo,
+                        ReviewRun.pr == snap.pr,
+                        ReviewRun.sha != snap.sha,
+                        ReviewStep.seat == seat,
+                    )
+                )
+            ).all()
+        ruled = [(when, r.sha, r.outcome["reply_verdict"])
+                 for r in rows
+                 if (when := _aware(r.finished_at)) is not None and (r.outcome or {}).get("reply_verdict")]
+        if not ruled:
+            return 1, None
+        _, sha, ruling = max(ruled, key=lambda r: r[0])
+        return 1 + len({r[1] for r in ruled}), {"state": ruling, "sha": sha}
 
     async def _prepass_text(self, snap: _Snapshot) -> str:
         """The reply of the latest earlier pre-pass seat that passed, for the next
@@ -1116,6 +1181,20 @@ class ReviewEngine:
                 await self._finish(snap, "stopped", f"{step.seat} found {counts['wrong']} wrong")
                 return
             await self._end_step(snap, "passed", counts)
+            await self._advance_after(snap)
+            return
+        if kind == "reply_review":
+            ruling = parse_reply_review(_reply_text(row)) if row is not None and row.state == "completed" else None
+            if ruling is None:
+                why = "no verdict" if row is None or row.state == "completed" else f"task {row.state}"
+                await self._step_failed(snap, why, step.workspace)
+                return
+            # "reply_verdict", not "verdict": the merge gate counts only a verdict
+            # posted on the PR, and this one isn't.
+            await self._end_step(snap, "passed", {"reply_verdict": ruling})
+            if ruling != "LGTM":
+                await self._finish(snap, "changes", None)
+                return
             await self._advance_after(snap)
             return
         login = self._cfg.review_logins.get(step.seat, "")
