@@ -128,6 +128,12 @@ image reports the version and has no fixable high or critical vulnerability (apa
 to `ghcr.io/tenishai/cabal` under `vX.Y.Z` and the short sha, for amd64 and arm64, with an
 SBOM and provenance. It then creates the GitHub release from the CHANGELOG section if none
 exists, attaches the image SBOM and its checksum, and writes the image digest into the text.
+Last, its `pypi` job builds the sdist and wheel at the tag, checks them with `twine check
+--strict`, and uploads them to pypi.org as `tenish-cabal` by Trusted Publishing, in the
+`pypi` environment, with no token stored in the repository. That needs a trusted publisher
+on pypi.org for `tenish-cabal` (owner `tenishai`, repository `cabal`, workflow `release.yml`,
+environment `pypi`), set up once by a PyPI owner of the project; without it the upload fails
+and the image and GitHub release stand. A re-run skips files PyPI already has.
 A failed run is re-run from the tag with `gh workflow run release.yml --ref vX.Y.Z`. If
 the image for that tag is already on ghcr, the re-run does not build or push it again (a
 rebuild would get a new digest under the same tag). It checks the published image, scans it
@@ -137,8 +143,8 @@ GitHub release with its digest. The existence check fails the run on any answer 
 
 Before the tag, dry-run the workflow from main: `gh workflow run release.yml --ref main`. It
 runs `test.yml` and the arm64 job, builds the image, checks the version inside it, scans it, makes the SBOM, and
-runs the existence check against `v<version>` with the release's token, and publishes
-nothing. The scan depends on that day's vulnerability feed, so do this the same
+runs the existence check against `v<version>` with the release's token, builds and checks
+the sdist and wheel (the `pypi` job), and publishes nothing. The scan depends on that day's vulnerability feed, so do this the same
 day as the tag; a failure found on the tag means a new version, since a tag is never moved.
 A scan failure has two answers: move the package to a fixed version, or, when the vulnerable
 code can't be reached in the image, add an entry to `.grype.yaml` that names the advisory, the
