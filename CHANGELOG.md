@@ -6,13 +6,22 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-03
+
 ### Added
 
 - `cbl dispatch --detach --notify <agent>|command:<name>` subscribes one push notification in the SendMessage that creates the task, so a fast task cannot settle before the subscription exists (tenishai/ergon#57). A second subscriber goes through `CreateTaskPushNotificationConfig`.
+- Groundwork for running cabal on Postgres (issue #523, the first of seven PRs). The code that assumed SQLite now takes the backend from `CABAL_DB_URL`, and a `postgres` extra (`asyncpg`, `psycopg[binary]`) supplies the drivers. Postgres is not supported yet: the rest of issue #523 is still to come, so don't point a real install at it. SQLite stays the default and behaves as before.
+- A release tag publishes the sdist and wheel to pypi.org as `tenish-cabal` by Trusted Publishing, from `release.yml` (PR #525). It needs a trusted publisher on pypi.org for this repository, `release.yml` and the `pypi` environment (RELEASING.md).
 
 ### Security
 
 - The release workflow builds the PyPI package in a `pypi-build` job with no upload token and publishes it from a `pypi` job that only downloads those files. Before, `uv build` and `twine` (unpinned packages from PyPI) ran in the job holding `id-token: write`, where they could have minted the `tenish-cabal` upload token. No release had published through that job yet.
+
+### Upgrading
+
+- **No database migrations.** Migrations `167ac846783f` and `e8a2c5d71f40` gained Postgres arguments for their partial indexes; SQLite ignores them, so an existing database is not touched and the Alembic head doesn't move.
+- No config changes. `--notify` is a `cbl` option: the push subscriptions it sends are a 0.6.0 server feature, so a 0.6.1 `cbl` works against a 0.6.0 daemon.
 
 ## [0.6.0] — 2026-12-03
 

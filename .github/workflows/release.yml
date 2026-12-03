@@ -324,8 +324,8 @@ jobs:
   # PyPI, and none of that code may run where an upload token can be minted. `pypi` holds
   # `id-token: write` and runs in the `pypi` environment, and only downloads those files
   # and publishes them; the upload needs a trusted publisher on pypi.org for tenish-cabal
-  # naming this repository, release.yml and that environment (RELEASING.md). No PyPI token is stored here. The build sets SOURCE_DATE_EPOCH to
-  # the commit time, so a re-run with the same build backend builds the same wheel (the
+  # naming this repository, release.yml and that environment (RELEASING.md). No PyPI
+  # token is stored here. The build sets SOURCE_DATE_EPOCH to the commit time, so a re-run with the same build backend builds the same wheel (the
   # sdist keeps file mtimes, and a new setuptools changes the wheel's metadata), and
   # skip-existing lets that re-run pass.
   # A dry run from a branch builds and checks the package and uploads nothing.

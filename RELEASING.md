@@ -30,6 +30,15 @@ uv pip compile --index tenish=https://pypi.tenish.ai/simple release.in
 It must resolve with no conflict. Then install the
 result where it is going and run it. The index asks for a token during the limited release.
 
+Then list the work waiting on this release: every issue, PR or brief held "until a cabal
+release carrying X" (search open issues and PRs in tenishai/ergon and tenishai/agents for
+the previous version, and ask the primus for held briefs). For each one, show it can be
+built on the candidate the way its downstream calls it, not only that the version set
+installs. cabal 0.6.0 shipped push subscriptions in the server while `cbl dispatch` had no
+option to send one, and ergon only reaches cabal through `cbl`; ergon issue 57, which was
+waiting on that release, couldn't be built, and 0.6.1 followed the same day. Put the list,
+with what you ran for each, in the release PR body.
+
 ## The release PR
 
 One pull request, titled `release: cabal X.Y.Z`, as #388 (0.4.0) and #415 (0.5.0rc1) were. It
@@ -129,13 +138,13 @@ to `ghcr.io/tenishai/cabal` under `vX.Y.Z` and the short sha, for amd64 and arm6
 SBOM and provenance. It then creates the GitHub release from the CHANGELOG section if none
 exists, attaches the image SBOM and its checksum, and writes the image digest into the text.
 Last, its `pypi-build` job builds the sdist and wheel at the tag and checks them with
-`twine check --strict`, with no token it could use, and its `pypi` job uploads those files
-to pypi.org as `tenish-cabal` by Trusted Publishing, in the `pypi` environment, with no
-token stored in the repository. The publishing job runs nothing of its own: the build
-fetches unpinned packages from PyPI, so it is kept away from the upload token. That needs a trusted publisher
-on pypi.org for `tenish-cabal` (owner `tenishai`, repository `cabal`, workflow `release.yml`,
-environment `pypi`), set up once by a PyPI owner of the project; without it the upload fails
-and the image and GitHub release stand. A re-run skips files PyPI already has.
+`twine check --strict`, with no upload token, and its `pypi` job uploads those files to
+pypi.org as `tenish-cabal` by Trusted Publishing, in the `pypi` environment, with no token
+stored in the repository. The publishing job runs nothing of its own: the build fetches
+unpinned packages from PyPI, so it is kept away from the upload token. That needs a
+trusted publisher on pypi.org for `tenish-cabal` (owner `tenishai`, repository `cabal`,
+workflow `release.yml`, environment `pypi`), set up once by a PyPI owner of the project;
+without it the upload fails and the image and GitHub release stand. A re-run skips files PyPI already has.
 A failed run is re-run from the tag with `gh workflow run release.yml --ref vX.Y.Z`. If
 the image for that tag is already on ghcr, the re-run does not build or push it again (a
 rebuild would get a new digest under the same tag). It checks the published image, scans it
