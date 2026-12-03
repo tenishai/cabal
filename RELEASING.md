@@ -1,9 +1,11 @@
 # Releasing cabal
 
 A cabal release is a version bump in a pull request, a tag on the merge commit, the image
-on ghcr, a GitHub release carrying the wheel, and the wheel on the tenish package index. The
-tag starts `.github/workflows/release.yml`, which builds and publishes the image and creates
-the GitHub release; the wheel is still done by hand. This file records what 0.4.0 and
+on ghcr, a GitHub release carrying the wheel, and the wheel on the tenish package index and
+on pypi.org. The tag starts `.github/workflows/release.yml`, which builds and publishes the
+image, creates the GitHub release, and publishes the sdist and wheel to pypi.org as
+`tenish-cabal` by Trusted Publishing (its `pypi` job). The wheel on the GitHub release and on
+the tenish index is still done by hand. This file records what 0.4.0 and
 0.5.0rc1 actually did, plus the image workflow added after 0.5.0.
 
 Release order across the suite: techne first, then liminal, then cabal. cabal's `mcp`,
@@ -170,6 +172,7 @@ anyone to install it.
 
 ## Not yet
 
-The wheel is built and published by hand. The image carries liminal at the tag the
+The wheel on the GitHub release and on the tenish index is built and published by hand;
+only pypi.org gets it from the workflow. The image carries liminal at the tag the
 Dockerfile's `LIMINAL_VERSION` names, checked out from tenishai/liminal like techne, so a
 liminal release that cabal should ship needs a `LIMINAL_VERSION` bump here before the tag.

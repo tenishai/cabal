@@ -11,8 +11,9 @@
 #   4. the multi-arch image, published to ghcr under the tag and the short commit sha,
 #      with an SBOM and build provenance attached
 #   5. the GitHub release: created from CHANGELOG.md if it does not exist yet, with the
-#      SBOM and its checksum as files and the image digest in the text. The wheel is
-#      still published by hand (RELEASING.md).
+#      SBOM and its checksum as files and the image digest in the text. The wheel on the
+#      GitHub release and on pypi.tenish.ai is still published by hand (RELEASING.md);
+#      pypi.org gets it from step 6.
 #   6. the package, built at the tag, published to PyPI as tenish-cabal
 #      by Trusted Publishing (the `pypi` job, at the end of this file)
 #
@@ -33,8 +34,9 @@
 # The `arm64` job builds from the checkout every time, a re-run of a published tag included
 # (it never pushes), as test.yml does: if the world has moved since the tag, the run says so.
 #
-# A dry run, from a branch, does steps 1 and 3, makes the SBOM and checksums, and runs the
-# existence check against the version's tag, and publishes nothing:
+# A dry run, from a branch, does steps 1 and 3, makes the SBOM and checksums, runs the
+# existence check against the version's tag, builds and checks the package (the `pypi`
+# job), and publishes nothing:
 #   gh workflow run release.yml --ref main
 name: release
 on:
