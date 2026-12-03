@@ -14,8 +14,10 @@
 #      SBOM and its checksum as files and the image digest in the text. The wheel on the
 #      GitHub release and on pypi.tenish.ai is still published by hand (RELEASING.md);
 #      pypi.org gets it from step 6.
-#   6. the package, built at the tag, published to PyPI as tenish-cabal
-#      by Trusted Publishing (the `pypi` job, at the end of this file)
+#   6. the package, built at the tag with no upload token (the `pypi-build` job) and
+#      published to PyPI as tenish-cabal by Trusted Publishing (the `pypi` job, which
+#      holds the token and only publishes; both at the end of this file). The upload
+#      needs a trusted publisher on pypi.org (RELEASING.md).
 #
 # techne and liminal come from checkouts of the tags the Dockerfile pins (TECHNE_VERSION,
 # LIMINAL_VERSION), handed to the build as the named contexts the Dockerfile already takes,
