@@ -108,6 +108,21 @@ def test_malformed_target_is_refused_with_no_request(wire, bad) -> None:
     assert wire == []
 
 
+@pytest.mark.parametrize("prefix", ["", "command:"])
+def test_name_over_the_server_limit_is_refused_with_no_request(wire, prefix) -> None:
+    result = runner.invoke(cli_app, ["dispatch", "--detach", "--notify", prefix + "a" * 65, "echo", "hi"])
+    assert result.exit_code == 2, result.output
+    assert "--notify" in _plain(result.output)
+    assert wire == []
+
+
+@pytest.mark.parametrize("prefix,kind", [("", "agent"), ("command:", "command")])
+def test_name_at_the_server_limit_is_accepted(wire, prefix, kind) -> None:
+    result = runner.invoke(cli_app, ["dispatch", "--detach", "--notify", prefix + "a" * 64, "echo", "hi"])
+    assert result.exit_code == 0, result.output
+    assert wire[0]["params"]["configuration"]["taskPushNotificationConfig"]["url"] == f"cabal:{kind}/" + "a" * 64
+
+
 def test_no_notify_leaves_the_params_as_they_were(wire) -> None:
     result = runner.invoke(cli_app, ["dispatch", "--detach", "echo", "hi"])
     assert result.exit_code == 0, result.output

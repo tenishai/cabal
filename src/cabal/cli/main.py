@@ -281,7 +281,15 @@ def _notify_url(value: str) -> str:
             f"{value!r}: the name must be non-empty, with no '/', ':' or whitespace",
             param_hint="--notify",
         )
-    return f"cabal:{kind}/{name}"
+    url = f"cabal:{kind}/{name}"
+    from cabal.core.a2a.v1 import push_target  # the server's own check, so the limits can't drift
+
+    if push_target(url) is None:
+        raise typer.BadParameter(
+            f"{value!r}: the server refuses this name (too long; the limit is in push_target)",
+            param_hint="--notify",
+        )
+    return url
 
 
 @app.command("dispatch")
