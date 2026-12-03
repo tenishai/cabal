@@ -103,10 +103,17 @@ def previous_tag(repo: Path) -> str:
 # ---- the tag's head: parsed from git, never run ------------------------------
 
 
+# What ast.parse and ast.literal_eval raise on a file they can't read. literal_eval raises
+# TypeError on an unhashable key (`{[]: 1}`), and both raise MemoryError or RecursionError
+# on deep nesting; any of them escaping would exit 1 with a traceback, which reads as a
+# missing Upgrading entry, not as a check that couldn't run.
+_UNREADABLE = (ValueError, TypeError, SyntaxError, MemoryError, RecursionError)
+
+
 def _literal(node: ast.expr, name: str, path: str):
     try:
         return ast.literal_eval(node)
-    except ValueError as exc:
+    except _UNREADABLE as exc:
         raise CheckError(f"{path}: `{name}` is not a literal") from exc
 
 
@@ -116,6 +123,8 @@ def parse_revision_file(source: str, path: str) -> Revision:
         tree = ast.parse(source, filename=path)
     except SyntaxError as exc:
         raise CheckError(f"{path}: not valid Python ({exc.msg}, line {exc.lineno})") from exc
+    except _UNREADABLE as exc:
+        raise CheckError(f"{path}: not readable Python ({type(exc).__name__})") from exc
     found: dict[str, object] = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign):
