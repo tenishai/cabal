@@ -45,10 +45,20 @@ the task settles, cabal tells the subscriber once.
   settle the last process never got to, or a run the drain cut off), and
   re-runs every notice that failed in the last process (a command that didn't
   exit 0). `start()` then delivers them.
+- **Waits (cabal issue 483).** `settle()` also looks again at every pending
+  wait the task bears on (`core/waits.py`), and the sweep at every pending
+  wait, before the subscriptions. A wait that fires wakes the Scheduler. A
+  settle that a wait took in before it fired is not told to a subscriber the
+  wait's follow-up already tells (`_suppress_told`), so no one hears it
+  twice. A settle a wait took in while it stays pending is told as usual:
+  its follow-up may not start until the ceiling.
+- **An agent target exists.** `requested_checked` refuses a
+  `cabal:agent/<name>` with no active agent of that name (`check_target`), as
+  `requested` refuses an unknown `cabal:command/<name>`.
 
 Declared background work, in the shape cabal issue 260 asks for:
-    what: one short asyncio task per settle and per delivery pass; no loop
-          and no timer
+    what: one short asyncio task per settle and per delivery pass, the waits
+          reconciled inside the settle; no loop and no timer
     started by: the app lifespan, after the Scheduler; stopped before the
           detached drain
     reason: tell a dispatcher its task settled without it polling
@@ -129,6 +139,31 @@ def requested(cfg: TaskPushNotificationConfigV1, *, commands: dict[str, list[str
         kind=kind, target=name, url=cfg.url, config_id=cfg.id or None,
         token=cfg.token or None, context_id=cfg.context_id or None,
     )
+
+
+async def check_target(session: AsyncSession, req: Requested) -> None:
+    """Raise Invalid when `req` names an agent with no active registration.
+    The router resolves a dispatch target the same way
+    (`bulletin_store.get_active`, `DispatchRouter._prepare`), so a notice to
+    an agent this refuses could never be sent."""
+    from cabal.core.bulletin import store as bulletin_store
+
+    if req.kind == "agent" and await bulletin_store.get_active(session, req.target) is None:
+        raise Invalid(f"no agent {req.target!r} is registered")
+
+
+async def requested_checked(
+    cfg: TaskPushNotificationConfigV1,
+    *,
+    commands: dict[str, list[str]],
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> Requested:
+    """`requested`, and its agent target checked against the registered
+    agents (`check_target`): what the door calls at subscribe time."""
+    req = requested(cfg, commands=commands)
+    async with open_session(sessionmaker) as session:
+        await check_target(session, req)
+    return req
 
 
 def stored_claims(claims: dict[str, Any]) -> dict[str, Any]:
@@ -253,12 +288,25 @@ async def is_settled(session: AsyncSession, row: Conversation) -> bool:
     return row.state in SETTLE_STATES and not await open_children(session, row.task_id)
 
 
-async def settle(sessionmaker: async_sessionmaker[AsyncSession], task_id: str, *, depth: int = 0) -> int:
-    """The one place a task's subscriptions become due (cabal issue 482).
+async def settle(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    task_id: str,
+    *,
+    depth: int = 0,
+    woke: list[str] | None = None,
+) -> int:
+    """The one place a task's subscriptions become due (cabal issue 482),
+    and its waits are looked at again (cabal issue 483, `core/waits.py`).
 
     Call it after any write that may have ended a task's turn; calling it
     again for the same settle changes nothing. Returns how many subscriptions
-    it made due, its parent's included."""
+    it made due, its parent's included. The ids of the waits it fired, its
+    parent's included, are added to `woke`."""
+    from cabal.core import waits
+
+    fired = await waits.reconcile(sessionmaker, task_id)
+    if woke is not None:
+        woke.extend(fired)
     made_due = 0
     parent: str | None = None
     async with open_session(sessionmaker) as session:
@@ -273,6 +321,7 @@ async def settle(sessionmaker: async_sessionmaker[AsyncSession], task_id: str, *
                 if moved:
                     return 0
             key = settle_key(row)
+            await _suppress_told(session, row, key)
             result = await session.execute(
                 update(TaskSubscription)
                 .where(
@@ -289,8 +338,54 @@ async def settle(sessionmaker: async_sessionmaker[AsyncSession], task_id: str, *
             if made_due:
                 log.info("push.settled", task_id=task_id, state=row.state, due=made_due)
     if parent and depth < MAX_DEPTH:
-        made_due += await settle(sessionmaker, parent, depth=depth + 1)
+        made_due += await settle(sessionmaker, parent, depth=depth + 1, woke=woke)
     return made_due
+
+
+async def _suppress_told(session: AsyncSession, row: Conversation, key: str) -> None:
+    """A fired wait's follow-up already tells these subscribers about this
+    settle (cabal issue 483, `waits.told_by_follow_up`): their notice is
+    recorded as suppressed, not sent. A wait still pending suppresses
+    nothing. The
+    row is treated as an accepted notice's is (`Notifier._accepted`): it goes
+    once the task has ended, and waits for the next settle after
+    `input-required`."""
+    from cabal.core import waits
+
+    told = await waits.told_by_follow_up(session, row, key)
+    if not told:
+        return
+    subs = (
+        await session.execute(
+            select(TaskSubscription).where(
+                TaskSubscription.task_id == row.task_id,
+                TaskSubscription.state == PENDING,
+                (TaskSubscription.delivered_key.is_(None)) | (TaskSubscription.delivered_key != key),
+            )
+        )
+    ).scalars().all()
+    for sub in subs:
+        wait_id = told.get(sub.subscriber)
+        if wait_id is None:
+            continue
+        if row.state in TERMINAL_STATES:
+            await session.execute(delete(TaskSubscription).where(TaskSubscription.id == sub.id))
+        else:
+            await session.execute(
+                update(TaskSubscription)
+                .where(TaskSubscription.id == sub.id)
+                .values(delivered_key=key, updated_at=datetime.now(UTC))
+            )
+        session.add(
+            Event(
+                task_id=row.task_id,
+                event_type="push_notice_suppressed",
+                payload_json={
+                    "subscription": sub.id, "target": sub.target, "state": row.state, "wait": wait_id,
+                },
+            )
+        )
+        log.info("push.suppressed", subscription=sub.id, task_id=row.task_id, wait=wait_id)
 
 
 async def _follow_continuation(session: AsyncSession, task_id: str, continuation: str) -> bool:
@@ -470,30 +565,47 @@ class Notifier:
         """Also a delivery pass when nothing became due: the run that just
         ended may have been what kept a queued notice's subscriber busy."""
         try:
-            await settle(self._sessionmaker, task_id)
+            woke: list[str] = []
+            await settle(self._sessionmaker, task_id, woke=woke)
+            self._wake_scheduler(woke)
             await self.deliver_due()
         except Exception as exc:  # noqa: BLE001 -- the next startup sweep settles it
             log.warning("push.settle_failed", task_id=task_id, error=repr(exc))
 
     async def settled(self, task_id: str) -> int:
         """Settle `task_id` and deliver what became due."""
-        due = await settle(self._sessionmaker, task_id)
+        woke: list[str] = []
+        due = await settle(self._sessionmaker, task_id, woke=woke)
+        self._wake_scheduler(woke)
         if due:
             await self.deliver_due()
         return due
+
+    def _wake_scheduler(self, woke: list[str]) -> None:
+        """A wait fired (cabal issue 483): its follow-up is due now, so the
+        Scheduler looks without waiting for its next poll."""
+        scheduler = getattr(self._state, "scheduler", None)
+        if woke and scheduler is not None:
+            scheduler.poke()
 
     # -- passes
 
     async def sweep(self) -> int:
         """At startup: every notice that failed in the last process is due
-        again, and every pending subscription whose task settled while no
-        one was looking is settled. Returns how many are due."""
+        again, every pending wait is looked at again (cabal issue 483), and
+        every pending subscription whose task settled while no one was looking
+        is settled. Returns how many notices are due."""
+        from cabal.core import waits
+
         async with open_session(self._sessionmaker) as session:
             await session.execute(
                 update(TaskSubscription)
                 .where(TaskSubscription.state == FAILED)
                 .values(state=DUE, updated_at=datetime.now(UTC))
             )
+        # Before the subscriptions: a wait a settle fires records it, so the
+        # notices its follow-up already gives are suppressed.
+        self._wake_scheduler(await waits.sweep(self._sessionmaker))
         await self._settle_pending()
         async with open_session(self._sessionmaker) as session:
             due = (
@@ -515,8 +627,10 @@ class Notifier:
                     .distinct()
                 )
             ).scalars().all()
+        woke: list[str] = []
         for task_id in task_ids:
-            await settle(self._sessionmaker, task_id)
+            await settle(self._sessionmaker, task_id, woke=woke)
+        self._wake_scheduler(woke)
 
     async def deliver_due(self) -> int:
         """Send every due notice that can go now. Returns how many were accepted."""
