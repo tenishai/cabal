@@ -195,7 +195,7 @@ Cabal is on PyPI as `tenish-cabal` (Python 3.12 or newer):
 pip install tenish-cabal
 ```
 
-Extras: `[memory]` adds techne, `[mcp]` adds liminal, `[tui]` the terminal UI. The quickstarts below work from a clone, which also holds the compose files and scripts the package doesn't ship.
+Extras: `[memory]` adds techne, `[mcp]` adds liminal, `[tui]` the terminal UI, `[postgres]` the Postgres drivers (Postgres support is in progress, issue 523; SQLite is the default and needs no extra), `[full]` memory and mcp together. The quickstarts below work from a clone, which also holds the compose files and scripts the package doesn't ship.
 
 ## Quickstart (development)
 
