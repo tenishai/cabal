@@ -94,8 +94,9 @@ class CabalConfig(_Open):
     service_token_max_ttl_days: int = Field(default=365, ge=1, le=365)
     # Agents that run one task at a time (issue 507), e.g. a coder with one fixed
     # worktree. A detached A2A v1 SendMessage to one of them waits as `scheduled`
-    # until it has nothing running; a blocking one is refused while it's busy.
-    # Only that door checks; see the issue 507 note in routes/a2a_v1.py.
+    # until it has nothing running; a blocking one, or a POST /a2a/tasks (a
+    # blocking `cbl dispatch`), is refused while it's busy. Other doors don't
+    # check; see the issue 507 note in routes/a2a_v1.py.
     serial_agents: list[str] = Field(default_factory=list)
 
 

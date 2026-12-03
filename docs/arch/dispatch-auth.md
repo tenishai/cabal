@@ -1,7 +1,7 @@
 ---
 card: arch-card:cabal-dispatch-auth
 updated: 2026-12-01
-anchor: src/cabal/core/routes/tasks.py sha=515fdcfda3a9e3e227d9e0a9376cdce06877bfec
+anchor: src/cabal/core/routes/tasks.py sha=3a6db8e273156b5f75b9ad9be02cc59224332b29
 anchor: src/cabal/core/routes/a2a_jsonrpc.py sha=b29937edbf06d9bf3c9cae2b01b5b74e7a5c344f
 anchor: src/cabal/core/auth/jwt.py sha=8cbd68a906674ec1646bfefbf96af2d8bb56bb45
 anchor: src/cabal/core/dispatch_pairs.py sha=c580d7a9995a6e97fda673b030f5495cc056e366

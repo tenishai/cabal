@@ -129,6 +129,7 @@ from cabal.core.scheduler import (
     group_members,
     parse_not_before,
     serial_agents,
+    serial_busy,
     task_visible,
 )
 
@@ -431,29 +432,26 @@ async def _send_message(
         not_before = datetime.now(UTC)
     # Issue 507: a serial agent runs one task at a time. A detached task sent
     # here goes through the Scheduler and starts only once the agent is idle; a
-    # blocking one is refused while it's busy. This door only: the legacy
-    # JSON-RPC route, streaming, resume_local, the review engine and the
-    # Notifier don't consult serial_agents.
+    # blocking one is refused while it's busy, as on POST /a2a/tasks (a blocking
+    # `cbl dispatch`). The legacy JSON-RPC route, streaming, resume_local, the
+    # review engine and the Notifier don't consult serial_agents.
     queued_serial = False
     if group is None and agent_name in serial_agents(request.app.state):
         if cfg is not None and cfg.return_immediately:
             if not_before is None:
                 not_before = datetime.now(UTC)
                 queued_serial = True
-        else:
-            running = [t.task_id for t in request.app.state.dispatch_router.running.list()
-                       if t.target_agent == agent_name]
-            if running:
-                return _error(
-                    request_id,
-                    a2a_error(
-                        UNSUPPORTED_OPERATION,
-                        message=(
-                            f"{agent_name} runs one task at a time and is running {running[0]}; "
-                            "send with returnImmediately to queue behind it"
-                        ),
+        elif (busy := serial_busy(request.app.state, agent_name)) is not None:
+            return _error(
+                request_id,
+                a2a_error(
+                    UNSUPPORTED_OPERATION,
+                    message=(
+                        f"{agent_name} runs one task at a time and is running {busy}; "
+                        "send with returnImmediately to queue behind it"
                     ),
-                )
+                ),
+            )
     # The caller's own claims: what a scheduled task (issue 406) and a 705
     # "waiting" reply's continuation run under. Never the token itself.
     verified = verify_caller(request, raw_token)

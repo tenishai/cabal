@@ -114,6 +114,33 @@ async def test_a_blocking_dispatch_to_a_busy_serial_agent_is_refused(sapp: FastA
 
 
 @pytest.mark.asyncio
+async def test_a_blocking_cbl_dispatch_to_a_busy_serial_agent_is_refused(sapp: FastAPI, sclient: AsyncClient) -> None:
+    """POST /a2a/tasks is what `cbl dispatch` without --detach sends (cli/client.py)."""
+    token = await _token(sapp)
+    task = {"id": "t-507", "status": {"state": "submitted", "message": {
+        "role": "user", "parts": [{"kind": "text", "text": "work"}]}}}
+    _busy(sapp, "echo")
+    r = await sclient.post("/a2a/tasks", json={"target": "echo", "task": task},
+                           headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 409, r.text
+    assert "echo runs one task at a time and is running busy-echo" in r.json()["detail"]
+    _idle(sapp, "echo")
+    r = await sclient.post("/a2a/tasks", json={"target": "echo", "task": task},
+                           headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_the_tasks_route_checks_the_token_before_saying_an_agent_is_busy(sclient: AsyncClient, sapp: FastAPI) -> None:
+    _busy(sapp, "echo")
+    task = {"id": "t-x", "status": {"state": "submitted", "message": {
+        "role": "user", "parts": [{"kind": "text", "text": "work"}]}}}
+    r = await sclient.post("/a2a/tasks", json={"target": "echo", "task": task})
+    assert r.status_code == 401, r.text
+    assert "busy-echo" not in r.text
+
+
+@pytest.mark.asyncio
 async def test_an_agent_not_listed_still_runs_tasks_side_by_side(sapp: FastAPI, sclient: AsyncClient) -> None:
     _busy(sapp, "tck")
     task_id = (await _send(sclient, await _token(sapp), to="tck")).json()["result"]["task"]["id"]

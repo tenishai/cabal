@@ -65,6 +65,15 @@ def serial_agents(app_state: Any) -> set[str]:
     return set(identity.cabal.serial_agents) if identity is not None else set()
 
 
+def serial_busy(app_state: Any, agent: str) -> str | None:
+    """The id of a task `agent` is running when it is a serial agent (issue 507),
+    else None: what a blocking dispatch to it is refused over."""
+    if agent not in serial_agents(app_state):
+        return None
+    running = [t.task_id for t in app_state.dispatch_router.running.list() if t.target_agent == agent]
+    return running[0] if running else None
+
+
 def task_visible(
     row: Conversation | None,
     agent_name: str,
