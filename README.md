@@ -58,8 +58,8 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   colleague token aimed at `cabal-core`, the same rule a new SendMessage
   follows (issue #472), then show only the
   caller's own tasks unless it holds `operator` scope (issue #296). The legacy
-  `tasks/get` still checks only that the caller owns the task, not the token's
-  audience. A token whose `aud` already matches the dispatch target is passed on as
+  JSON-RPC `tasks/get` follows the same rule, and shows only tasks on the persona
+  in the path (issue #519). A token whose `aud` already matches the dispatch target is passed on as
   is, with no scope check. Operator tokens cannot impersonate liminal service
   tokens and vice versa. `allow_dev_master_key` defaults to `False`.
 - **liminal integration** — personas that have `[mcp]` wired in their identity.toml
@@ -186,6 +186,16 @@ With liminal 0.6.0 or later, `/healthz` shows each of these handlers as
 handler always shows it, since it reads no env var). Older liminal ignores
 the handlers' `status()` and shows them `ready`. The tools stay listed either
 way, because a persona's `tool_extras` can still name a corpus.
+
+## Install
+
+Cabal is on PyPI as `tenish-cabal` (Python 3.12 or newer):
+
+```bash
+pip install tenish-cabal
+```
+
+Extras: `[memory]` adds techne, `[mcp]` adds liminal, `[tui]` the terminal UI. The quickstarts below work from a clone, which also holds the compose files and scripts the package doesn't ship.
 
 ## Quickstart (development)
 
@@ -599,4 +609,4 @@ have had AI help.
 
 Copyright (c) 2026 tenish and the cabal contributors
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/tenishai/cabal/blob/main/LICENSE).

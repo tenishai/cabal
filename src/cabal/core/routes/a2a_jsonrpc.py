@@ -42,8 +42,6 @@ from cabal.core.a2a.jsonrpc import (
 from cabal.core.a2a.types import Task, TaskStatus
 from cabal.core.a2a.v1_errors import VERSION_NOT_SUPPORTED, a2a_error
 from cabal.core.a2a.version import requested_version
-from cabal.core.auth.jwt import JWTError, verify
-from cabal.core.auth.revocations import refusal
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
@@ -55,7 +53,11 @@ from cabal.core.broker.router import (
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.db import open_session
 from cabal.core.models import Conversation
-from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token, is_operator_token
+from cabal.core.routes._dispatch_auth import (
+    DispatchRefusal,
+    dispatch_token,
+    task_reader,
+)
 
 router = APIRouter(prefix="/agents", tags=["a2a"])
 
@@ -163,7 +165,7 @@ async def per_agent_jsonrpc(
     if rpc_req.method == "message/send":
         return await _message_send(request, agent_name, raw_token, rpc_req)
     if rpc_req.method == "tasks/get":
-        return await _tasks_get(request, raw_token, rpc_req)
+        return await _tasks_get(request, agent_name, raw_token, rpc_req)
     if rpc_req.method == "message/stream":
         # SSE streaming response — handled by a separate endpoint that
         # returns text/event-stream rather than JSON.
@@ -452,7 +454,7 @@ async def _message_send(
 
 
 async def _tasks_get(
-    request: Request, raw_token: str, rpc_req: JSONRPCRequest
+    request: Request, agent_name: str, raw_token: str, rpc_req: JSONRPCRequest
 ) -> JSONRPCResponse:
     if rpc_req.params is None:
         return make_error_response(
@@ -465,22 +467,17 @@ async def _tasks_get(
             id=rpc_req.id, code=ERROR_INVALID_PARAMS, message=f"invalid params: {exc}"
         )
 
-    try:
-        claims = verify(
-            raw_token,
-            key_set=request.app.state.jwks_provider(),
-            expected_audience=None,
-        )
-    except JWTError as exc:
-        return make_error_response(
-            id=rpc_req.id, code=ERROR_UNAUTHORIZED, message=str(exc)
-        )
-    if (why := refusal(getattr(request.app.state, "revocations", None), claims)) is not None:
-        return make_error_response(id=rpc_req.id, code=ERROR_UNAUTHORIZED, message=why)
+    # Issue 519: the same rule as the A2A v1 GetTask. The token must be one
+    # that may read tasks on this path (task_reader, issue 296), and the task
+    # must be on this persona and the caller's, or the caller the operator
+    # (_visible). Anything else answers as a missing id, so the answer never
+    # says a task exists.
+    from cabal.core.routes.a2a_v1 import _visible
 
-    caller_sub = claims.get("sub")
-    # Operator scope counts only on a cabal-core token (cabal#453 review).
-    is_operator = is_operator_token(claims)
+    claims = await task_reader(request, raw_token, agent_name)
+    if isinstance(claims, DispatchRefusal):
+        code = ERROR_INTERNAL if claims.kind == "internal" else ERROR_UNAUTHORIZED
+        return make_error_response(id=rpc_req.id, code=code, message=claims.message)
 
     sessionmaker = request.app.state.sessionmaker
     async with open_session(sessionmaker) as session:
@@ -488,14 +485,9 @@ async def _tasks_get(
             select(Conversation).where(Conversation.task_id == params.id)
         )
         row = result.scalar_one_or_none()
-    if row is None:
+    if row is None or not _visible(row, agent_name, claims, request.app.state):
         return make_error_response(
             id=rpc_req.id, code=ERROR_AGENT_NOT_FOUND, message=f"task {params.id!r} not found"
-        )
-    # Owner scoping: caller must be the task owner or have operator scope.
-    if not is_operator and caller_sub != row.caller_agent:
-        return make_error_response(
-            id=rpc_req.id, code=ERROR_UNAUTHORIZED, message="access denied"
         )
     if row.result_json is None:
         # Task is still in flight; return what we know
