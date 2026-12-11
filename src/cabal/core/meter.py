@@ -9,8 +9,12 @@ With `[meter]` on, ergon points the agent's model base URL at
           <------------- response, unchanged but decompressed -----
 
 The key names the agent (identity.toml keeps only its SHA-256). The agent's
-running task, from `RunningTasks`, names what the call is charged to, and the
-task's root is found by following the verified caller up the running list. The
+running task, from `RunningTasks`, names what the call is charged to. The
+task's root is found by walking `conversations.parent_task_id` up from the
+task's row (issue 533), cached per task, so a task still finds its root after
+the root task has ended. A task with no row, or a row with no parent and no
+`root_budget`, falls back to following the verified caller up the running
+list, as before. The
 usage is read from the response: Anthropic's `message_start` and
 `message_delta` stream events or a JSON body's `usage`, and OpenAI's `usage`
 block. Only input and output tokens are charged; cache tokens are recorded and
@@ -25,6 +29,15 @@ call is forwarded, counted in the agent's `ambiguous` row, and charged to
 nothing (Rich, 2026-11-16: no refusal of a second task). A call while the agent
 runs nothing is counted as `unattributed`.
 
+A root may carry its own budget for its whole tree (`conversations.root_budget`,
+set by an operator's `cabal_root_budget`, issue 533). A call charged to such a
+root is refused once the input and output tokens of every `meter_spend` row
+charged to it, plus the calls settled since those were read, reach the budget.
+The sum is read from the table once per root and kept up to date in memory, so
+the budget holds after the root task ends and after a restart, and it applies
+with or without `task_budget` (measure-only mode included). The config's
+`task_budget` and `root_budget` work as before, on the running-list root.
+
 With `task_budget` set, a task whose budget is spent has its calls refused with
 a 400 `invalid_request_error`: measured on Claude Code 2.1.325, a 400 stops it at
 once, while 429 and 5xx are retried for about three minutes. The check is made
@@ -36,7 +49,9 @@ The key travels in the URL path, so `install_access_log_filter` redacts it from
 uvicorn's access log; identity.toml keeps only its SHA-256.
 
 Declared state, in the shape cabal issue 260 asks for:
-    what: per-task budgets (an own BudgetGuard, in memory) and `meter_spend` rows
+    what: per-task budgets (an own BudgetGuard, in memory), `meter_spend` rows,
+          and caches of each running task's persisted root and each budgeted
+          root's budget and spend (in memory, rebuilt from the rows on a miss)
     written by: the /meter route (calls), RunningTasks.on_remove (task end)
     reason: measure what federated workers spend instead of trusting their reports
 """
@@ -51,13 +66,13 @@ import logging
 import re
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -65,7 +80,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from cabal.config.identity import MeterConfig
 from cabal.core.db import open_session
 from cabal.core.llm.budget import BudgetExhaustedError, BudgetGuard
-from cabal.core.models import MeterSpend
+from cabal.core.models import Conversation, MeterSpend
 from cabal.core.running import RunningTask, RunningTasks, _subject_agents
 
 log = structlog.get_logger(__name__)
@@ -94,7 +109,7 @@ _HOP = frozenset(
 )
 #: The most of a non-streamed body kept for reading its usage.
 _JSON_CAP = 16 * 1024 * 1024
-#: How far up the running list a root is looked for.
+#: How far up the running list, or the persisted parent chain, a root is looked for.
 _ROOT_DEPTH = 16
 
 
@@ -242,12 +257,75 @@ class UsageReader:
 
 @dataclass(frozen=True)
 class Charge:
-    """Who a call is charged to."""
+    """Who a call is charged to. `root_id` is the root the spend row is
+    charged to: the persisted one when there is one (issue 533).
+    `budget_root` is the running-list root, which the config's
+    `task_budget`/`root_budget` are kept against, as before issue 533."""
 
     agent: str
     kind: str
     task_id: str = ""
     root_id: str | None = None
+    budget_root: str | None = None
+
+
+@dataclass(frozen=True)
+class TreeRoot:
+    """A task's root found from the persisted parent chain (issue 533)."""
+
+    root_id: str
+    root_budget: int | None
+
+
+async def persisted_root(session: AsyncSession, task_id: str) -> TreeRoot | None:
+    """Walk `conversations.parent_task_id` up from `task_id`, at most
+    _ROOT_DEPTH steps. None when the task has no row, or has no parent and no
+    `root_budget` of its own: the persisted chain says nothing about it then.
+    A parent with no row (an in-process leg cabal didn't record) is the root."""
+    seen = {task_id}
+    current = task_id
+    budget: int | None = None
+    moved = False
+    for _ in range(_ROOT_DEPTH):
+        found = (
+            await session.execute(
+                select(Conversation.parent_task_id, Conversation.root_budget).where(
+                    Conversation.task_id == current
+                )
+            )
+        ).first()
+        if found is None:
+            if not moved:
+                return None
+            budget = None
+            break
+        parent, budget = found
+        if not parent or parent in seen:
+            break
+        seen.add(parent)
+        current = parent
+        moved = True
+    if not moved and budget is None:
+        return None
+    return TreeRoot(current, budget)
+
+
+async def root_spend(session: AsyncSession, root_id: str) -> dict[str, int]:
+    """What the `meter_spend` rows charged to `root_id` add up to."""
+    row = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(MeterSpend.input_tokens), 0),
+                func.coalesce(func.sum(MeterSpend.output_tokens), 0),
+                func.coalesce(func.sum(MeterSpend.cache_write_tokens), 0),
+                func.coalesce(func.sum(MeterSpend.cache_read_tokens), 0),
+                func.coalesce(func.sum(MeterSpend.calls), 0),
+                func.coalesce(func.sum(MeterSpend.refused_calls), 0),
+            ).where(MeterSpend.root_id == root_id)
+        )
+    ).one()
+    keys = ("input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens", "calls", "refused_calls")
+    return {k: int(v) for k, v in zip(keys, row, strict=True)}
 
 
 def _error(message: str, status: int = 400) -> JSONResponse:
@@ -279,6 +357,13 @@ class Meter:
         self._open: dict[str, str] = {}
         #: Roots given `root_budget` here, dropped when the root task ends.
         self._roots: set[str] = set()
+        #: task id -> its persisted root, or None for a row that names none
+        #: (issue 533). Kept while the task runs; a row's parent never changes.
+        self._tree_root: dict[str, TreeRoot | None] = {}
+        #: root id -> input + output tokens charged to it, for roots with a
+        #: persisted budget: the rows' sum when first read, plus every call
+        #: settled here since.
+        self._root_spent: dict[str, int] = {}
         self._write_lock = asyncio.Lock()
         self._pending: set[asyncio.Task[None]] = set()
         running.on_remove.append(self.task_ended)
@@ -331,7 +416,48 @@ class Meter:
         if len(tasks) > 1:
             return Charge(agent, KIND_AMBIGUOUS)
         task = tasks[0]
-        return Charge(agent, KIND_TASK, task.task_id, self.root_of(task))
+        root = self.root_of(task)
+        return Charge(agent, KIND_TASK, task.task_id, root, budget_root=root)
+
+    async def _tree_root_of(self, task_id: str) -> TreeRoot | None:
+        if task_id in self._tree_root:
+            return self._tree_root[task_id]
+        async with open_session(self.sessionmaker) as session:
+            if await session.get(Conversation, task_id) is None:
+                return None  # no row yet: not cached, a later call looks again
+            found = await persisted_root(session, task_id)
+        if self.running.get(task_id) is not None:  # dropped again in task_ended
+            self._tree_root[task_id] = found
+        return found
+
+    async def resolve(self, charge: Charge) -> tuple[Charge, int | None]:
+        """The charge with its persisted root (issue 533), and that root's
+        budget. A task the persisted chain says nothing about keeps its
+        running-list root and has no root budget."""
+        if charge.kind != KIND_TASK:
+            return charge, None
+        found = await self._tree_root_of(charge.task_id)
+        if found is None:
+            return charge, None
+        return replace(charge, root_id=found.root_id), found.root_budget
+
+    async def admit_root(self, charge: Charge, budget: int | None) -> str | None:
+        """None if the root's own budget (issue 533) lets the call go, else why not."""
+        if budget is None or charge.root_id is None:
+            return None
+        root = charge.root_id
+        if root not in self._root_spent:
+            async with open_session(self.sessionmaker) as session:
+                spend = await root_spend(session, root)
+            # Another call may have read it while this one waited.
+            self._root_spent.setdefault(root, spend["input_tokens"] + spend["output_tokens"])
+        spent = self._root_spent[root]
+        if spent >= budget:
+            return (
+                f"cabal meter: root task {root!r} has spent its token budget "
+                f"({spent} of {budget} input + output tokens)"
+            )
+        return None
 
     # -- budget -----------------------------------------------------------
 
@@ -339,7 +465,7 @@ class Meter:
         """None if the call may go, else why it is refused."""
         if charge.kind != KIND_TASK or self.config.task_budget is None:
             return None
-        task, root = charge.task_id, charge.root_id or charge.task_id
+        task, root = charge.task_id, charge.budget_root or charge.task_id
         if task not in self._open:
             try:
                 self._open_budget(task, root)
@@ -377,6 +503,7 @@ class Meter:
         log.info("meter.budget_opened", task_id=task, root_id=root, allotment=allotment)
 
     def task_ended(self, task: RunningTask) -> None:
+        self._tree_root.pop(task.task_id, None)
         root = self._open.pop(task.task_id, None)
         if root is not None:
             if root != task.task_id and root in self._roots:
@@ -402,7 +529,8 @@ class Meter:
         metered = request.method == "POST"
         charge = self.charge_for(agent) if metered else None
         if charge is not None:
-            refusal = self.admit(charge)
+            charge, root_budget = await self.resolve(charge)
+            refusal = await self.admit_root(charge, root_budget) or self.admit(charge)
             if refusal is not None:
                 log.warning("meter.refused", agent=agent, task_id=charge.task_id, reason=refusal)
                 self._spawn(self._record(charge, None, refused=True))
@@ -442,6 +570,8 @@ class Meter:
                         and charge.task_id in self._open
                     ):
                         self.budget.refund(charge.task_id, usage.charged, reserved=0)
+                    if usage is not None and charge.root_id is not None and charge.root_id in self._root_spent:
+                        self._root_spent[charge.root_id] += usage.charged
                     self._spawn(self._record(charge, usage))
 
         return StreamingResponse(relay(), status_code=resp.status_code, headers=out_headers)

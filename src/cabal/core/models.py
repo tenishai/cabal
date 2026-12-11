@@ -141,6 +141,10 @@ class Conversation(Base):
     # child under it have ended (`core/subscriptions.py`). Not a foreign key: the
     # parent may be a task this cabal didn't record (an in-process fan-out leg).
     parent_task_id: Mapped[str | None] = mapped_column(String)
+    # cabal issue 533 — an operator's token budget for this root task's whole
+    # tree (`cabal_root_budget`): the meter refuses a model call once the
+    # `meter_spend` rows charged to this root reach it. Set only on a root.
+    root_budget: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )

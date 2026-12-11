@@ -30,9 +30,11 @@ log = structlog.get_logger(__name__)
 class Staged:
     """What a dispatch's `conversations` row is written with besides the task
     (cabal issue 482): the task it was dispatched from inside of, and the
-    caller's push subscription. `push` is a `subscriptions.Requested`."""
+    caller's push subscription. `push` is a `subscriptions.Requested`.
+    `root_budget` is an operator's token budget for the task's tree (issue 533)."""
 
     parent_task_id: str | None = None
+    root_budget: int | None = None
     push: Any = None
     claims: dict[str, Any] | None = None
 
@@ -73,10 +75,13 @@ class Bookkeeper:
         # The row first: a pending row isn't found by get, and the
         # subscription's foreign key needs it.
         await session.flush()
-        if staged.parent_task_id is not None:
+        if staged.parent_task_id is not None or staged.root_budget is not None:
             row = await session.get(Conversation, task_id)
             assert row is not None  # added or updated in this session just before
-            row.parent_task_id = staged.parent_task_id
+            if staged.parent_task_id is not None:
+                row.parent_task_id = staged.parent_task_id
+            if staged.root_budget is not None:
+                row.root_budget = staged.root_budget
         if staged.push is not None:
             from cabal.core import subscriptions
 

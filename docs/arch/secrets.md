@@ -1,9 +1,9 @@
 ---
 card: arch-card:cabal-secrets
-updated: 2026-12-02
+updated: 2026-12-11
 anchor: src/cabal/core/secrets_backend.py sha=4c90db6cfa666f54bf1cf163765d6a04c934aeb8
 anchor: src/cabal/core/secrets.py sha=d071247288bc276cc285844b863fc3b314f33195
-anchor: src/cabal/core/routes/admin.py sha=43ab9b4406fb69ed2c6733cecab12f9358822996
+anchor: src/cabal/core/routes/admin.py sha=d5d024b890b39b49d8ed2840205d81a8bea3f931
 ---
 # secrets — the platform's solo credential store (Fernet, on cabal's SQLite or Postgres database)
 

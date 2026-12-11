@@ -761,6 +761,44 @@ async def task_graph(
     return {"task_id": task_id, "tree": coordinator.dump(task_id)}
 
 
+@router.get("/tasks/{task_id}/tree")
+async def task_tree(
+    request: Request,
+    task_id: str,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Issue 533: a task tree as cabal persisted it. `task_id` may be any task
+    in the tree; the answer is about its root (`conversations.parent_task_id`
+    walked up, as the meter walks it): the root's `root_budget`, the metered
+    spend charged to it (`meter_spend` rows with that `root_id`), and its open
+    descendants (working, input-required, submitted, scheduled), walked to the
+    same depth as `open_children`. 404 for a task cabal has no row for."""
+    from cabal.core.meter import persisted_root, root_spend
+    from cabal.core.subscriptions import open_descendants
+
+    _require_operator_claims(request, extract_bearer(authorization))
+    async with open_session(request.app.state.sessionmaker) as session:
+        row = await session.get(Conversation, task_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"no task {task_id!r}")
+        found = await persisted_root(session, task_id)
+        root_id = found.root_id if found is not None else task_id
+        root = await session.get(Conversation, root_id)
+        spend = await root_spend(session, root_id)
+        open_rows = await open_descendants(session, root_id)
+    return {
+        "task_id": task_id,
+        "root_id": root_id,
+        "root_state": root.state if root is not None else None,
+        "root_budget": root.root_budget if root is not None else None,
+        "spend": spend,
+        "open": [
+            {"task_id": r.task_id, "agent": r.target_agent, "state": r.state, "parent_task_id": r.parent_task_id}
+            for r in open_rows
+        ],
+    }
+
+
 def _snippet(result_json: Any, max_chars: int = 120) -> str | None:
     """Pull a short text snippet from the persisted Task body."""
     try:

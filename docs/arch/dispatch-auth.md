@@ -1,12 +1,12 @@
 ---
 card: arch-card:cabal-dispatch-auth
-updated: 2026-12-01
-anchor: src/cabal/core/routes/tasks.py sha=3a6db8e273156b5f75b9ad9be02cc59224332b29
-anchor: src/cabal/core/routes/a2a_jsonrpc.py sha=7a25b78b06dfa824778e920985585f05695436cb
+updated: 2026-12-11
+anchor: src/cabal/core/routes/tasks.py sha=0b3941e3fafad04f6a3af9c45697bc8a018335f0
+anchor: src/cabal/core/routes/a2a_jsonrpc.py sha=3eb5fd9c5a2e5a4ba40ddce0336c06fee8e65ac6
 anchor: src/cabal/core/auth/jwt.py sha=8cbd68a906674ec1646bfefbf96af2d8bb56bb45
 anchor: src/cabal/core/dispatch_pairs.py sha=c580d7a9995a6e97fda673b030f5495cc056e366
 anchor: src/cabal/core/routes/auth.py sha=30b30950711d878f6b5adfc7d54865aa9afc3573
-anchor: src/cabal/core/routes/_dispatch_auth.py sha=41fecdb84df93c68e0b942198b36e8ed287ceb2d
+anchor: src/cabal/core/routes/_dispatch_auth.py sha=d8d234acccfaa582d5e257dda7690a7c2bee824b
 ---
 # dispatch-auth — JWT realms, scopes, and the re-mint doors
 
@@ -28,7 +28,7 @@ INVARIANTS:
 - A token with no `sub` is refused (401), not re-minted as "operator" (cabal#184).
 - A SCHEDULED START HAS NO TOKEN (cabal issue 406). `scheduled_dispatch_token(state, target, claims)` runs the same policy (`_mint_for`) on the claims stored when the task was scheduled: refuse if past their `exp`, check the revocation list against THEM (a fresh token would pass a cutoff the original fails), then, unless the stored `aud` already was the target's, scope, sub and pairs; a fresh token is minted either way. The aud-matched case skips those because the live door would accept that token as it is, and the `exp` check bounds it to the window in which it would. Never store a token for later instead.
 - THE REVIEW ENGINE DISPATCHES AS ITSELF (cabal issue 399). `review_dispatch_token(state, target, sub)` puts operator-scoped claims with `[review] dispatch_sub` (default `cabal:reviews`) through `_mint_for`, the same policy as any caller, and returns the claims for the task to run under. The engine runs only when the operator sets `[review] enabled`, which is what grants it operator scope; a run's `requested_by` is recorded and never used to dispatch.
-- The `cabal_` metadata prefix is cabal's on an inbound task (cabal#401): every door (REST /a2a/tasks, JSON-RPC message/send and message/stream, v1 SendMessage) passes caller metadata through `core/a2a/inbound.inbound_metadata`, which drops every `cabal_*` key except `cabal_delegation_depth`, `cabal_trace_id` and `cabal_not_before` (CALLER_DECLARED; the last is honoured only by v1 SendMessage, and refused on every other door). So a caller can't set its own token budget, place its task under another in the AbortGraph, or skip SESSION_START. A new door must call it too.
+- The `cabal_` metadata prefix is cabal's on an inbound task (cabal#401): every door (REST /a2a/tasks, JSON-RPC message/send and message/stream, v1 SendMessage) passes caller metadata through `core/a2a/inbound.inbound_metadata`, which drops every `cabal_*` key except `cabal_delegation_depth`, `cabal_trace_id` and `cabal_not_before` (CALLER_DECLARED; the last is honoured only by v1 SendMessage, and refused on every other door). So a caller can't set its own token budget, place its task under another in the AbortGraph, or skip SESSION_START. A new door must call it too. One exception (issue 533): an operator-scope token (`is_operator_token`, scope and aud cabal-core) also keeps `cabal_parent_task` and `cabal_root_budget` (OPERATOR_DECLARED). Every door reaches this through `_dispatch_auth.inbound_tree`, called after `dispatch_token` accepts the token: it filters the metadata and, for the operator, `inbound.operator_tree` checks the keys (the parent must have a `conversations` row; the budget must be a positive int, on a root only) and the door stages them for the task's row (`parent_task_id`, `root_budget`) through the Bookkeeper. A key that fails is refused in the door's wire form (REST 400, JSON-RPC and v1 -32602, the stream door's SSE error), never dropped. The TUI's in-process client takes no caller metadata, so it has nothing to filter.
 - Re-mint hard-codes scope=["dispatch"]; the caller's operator scope does not survive into the router (open, cabal#164). A router-level guard cannot ask "is this the operator?".
 - dispatch_pairs: EMPTY TABLE = OPEN (D-018). Room syncs the whole set atomically with PUT /admin/dispatch-pairs (operator), which logs the stored count, as a `dispatch_pairs.replaced_empty` warning when it is zero (cabal#315). Operators skip the check. WHY: deploy-safe; cabal stores policy, kobo decides it. GET /directory applies the same pairs to a colleague via `dispatch_pairs.allowed_targets` (None = empty table = everyone), so it lists only targets re-mint would allow; operators see the full roster (cabal#321).
 - 401 = no/bad signature, expired, revoked; 403 = valid token, wrong audience or scope (D-017), uniformly across guards. Admin guards all go through `admin._require_scope`; /auth/liminal-token still inlines its own gate (noted in its docstring as a follow-up).

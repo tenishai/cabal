@@ -993,12 +993,41 @@ def tasks_cmd(
     scheduled: bool = typer.Option(
         False, "--scheduled", help="List the tasks waiting for their start time instead."
     ),
+    tree: str | None = typer.Option(
+        None, "--tree", metavar="TASK_ID",
+        help="Show the tree TASK_ID is in: its root's budget, spend so far and open tasks.",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
     """The tasks running now, oldest first, and whether cabal is draining
     (cabal issue 405). Exits 0 either way: read the list, not the exit code.
-    `--scheduled` lists the tasks waiting to start (issue 406). Past tasks
-    are `cbl conversations list`."""
+    `--scheduled` lists the tasks waiting to start (issue 406). `--tree`
+    shows a task tree (issue 533). Past tasks are `cbl conversations list`."""
+    if tree is not None:
+        body = _call_admin(api.task_tree, token=_operator_token(), task_id=tree)
+        if as_json:
+            typer.echo(json.dumps(body, indent=2))
+            return
+        spend = body.get("spend", {})
+        budget = body.get("root_budget")
+        charged = spend.get("input_tokens", 0) + spend.get("output_tokens", 0)
+        typer.echo(f"root {body['root_id']} ({body.get('root_state') or '?'})")
+        typer.echo(
+            f"spent {charged} input + output tokens"
+            + (f" of {budget}" if budget is not None else " (no root budget)")
+            + f" in {spend.get('calls', 0)} calls; cache write {spend.get('cache_write_tokens', 0)},"
+            f" cache read {spend.get('cache_read_tokens', 0)}"
+        )
+        rows = body.get("open", [])
+        if not rows:
+            typer.echo("(no open tasks under the root)")
+            return
+        header = f"{'TASK':<36} {'AGENT':<22} STATE"
+        typer.echo(header)
+        typer.echo("-" * len(header))
+        for r in rows:
+            typer.echo(f"{r['task_id']:<36.36} {r['agent']:<22.22} {r['state']}")
+        return
     if scheduled:
         body = _call_admin(api.scheduled_tasks, token=_operator_token())
         if as_json:

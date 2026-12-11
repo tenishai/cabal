@@ -402,3 +402,87 @@ async def test_meter_app_filters_the_access_log(metered) -> None:
     from cabal.core.meter import MeterKeyFilter
 
     assert any(isinstance(f, MeterKeyFilter) for f in logging.getLogger("uvicorn.access").filters)
+
+
+# ---- a persisted root budget (issue 533) ------------------------------------------
+
+
+async def _conv(app: FastAPI, task_id: str, state: str = "working", **kw) -> None:
+    from cabal.core.bulletin import store as bulletin_store
+    from cabal.core.models import Conversation
+
+    async with app.state.sessionmaker() as s:
+        echo = await bulletin_store.get_active(s, "echo")
+        assert echo is not None
+        s.add(Conversation(task_id=task_id, target_agent="echo", target_generation=echo.generation,
+                           state=state, **kw))
+        await s.commit()
+
+
+async def test_a_persisted_root_budget_holds_after_the_root_ended(metered) -> None:
+    """Measure-only (no task_budget): the root's row carries the budget, the root task has
+    ended and is not running, and its leg's calls are refused once the summed spend reaches it."""
+    app, c, upstream = metered
+    await _conv(app, "root-1", state="completed", root_budget=20)
+    await _conv(app, "wake-2", state="completed", parent_task_id="root-1")
+    await _conv(app, "leg-1", parent_task_id="wake-2")
+    _run(app, "leg-1", "wright1")
+    for _ in range(2):  # 12 each: 0 then 12 spent, both under 20
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    r = await _call(c)
+    assert r.status_code == 400
+    assert "root task 'root-1' has spent its token budget (24 of 20" in r.json()["error"]["message"]
+    assert len(upstream.requests) == 2
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.task_id, row.root_id, row.calls, row.refused_calls) == ("leg-1", "root-1", 2, 1)
+
+
+async def test_a_persisted_root_budget_survives_a_restart(metered, tmp_path: Path) -> None:
+    app, c, upstream = metered
+    await _conv(app, "root-1", state="completed", root_budget=20)
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    await _conv(app, "leg-2", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    for _ in range(2):
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+
+    # A new process on the same database: the budget and the spend come from the rows.
+    db_url = os.environ["CABAL_DB_URL"].replace("sqlite://", "sqlite+aiosqlite://", 1)
+    restarted = create_app(agent="all", config_path="identity.toml", db_url=db_url)
+    async with restarted.router.lifespan_context(restarted):
+        meter = restarted.state.meter
+        await meter.client.aclose()
+        meter.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        _run(restarted, "leg-2", "wright2")
+        async with AsyncClient(transport=ASGITransport(app=restarted), base_url="http://test") as c2:
+            r = await _call(c2, KEY2)
+        assert r.status_code == 400
+        assert "root task 'root-1'" in r.json()["error"]["message"]
+        assert len(upstream.requests) == 2
+        await _settled(restarted)
+
+
+async def test_a_root_without_a_budget_is_charged_but_never_refused(metered) -> None:
+    app, c, _ = metered
+    await _conv(app, "root-1", state="completed")
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    for _ in range(3):
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.root_id, row.calls) == ("root-1", 3)
+
+
+async def test_a_task_with_no_row_keeps_the_running_list_root(metered) -> None:
+    """The fallback: no conversations rows, so the root is found up the running list."""
+    app, c, _ = metered
+    _run(app, "root-1", "primus")
+    _run(app, "leg-1", "wright1", caller="agent:primus")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert row.root_id == "root-1"

@@ -20,6 +20,7 @@ import structlog
 from fastapi import Request
 
 from cabal.core import dispatch_pairs
+from cabal.core.a2a.inbound import Tree, inbound_metadata, operator_tree
 from cabal.core.auth.jwt import JWTError, mint, verify
 from cabal.core.auth.keys import load_active_signing_key
 from cabal.core.auth.revocations import refusal
@@ -92,6 +93,24 @@ def is_operator_token(claims: dict[str, Any]) -> bool:
     return claims.get("aud") == _CORE_AUDIENCE and "operator" in (
         claims.get("cabal_scope") or []
     )
+
+
+async def inbound_tree(
+    request: Request, raw_token: str, metadata: dict[str, Any] | None
+) -> tuple[dict[str, Any], Tree]:
+    """A dispatch's metadata as cabal accepts it, and its place in the task tree
+    (issue 533): `(inbound_metadata(...), inbound.Tree)`. Every network door calls
+    this after `dispatch_token` has accepted the token.
+
+    An operator-scope token (`is_operator_token`, scope and audience both) keeps
+    `cabal_parent_task` and `cabal_root_budget` and has them checked; any other
+    caller has every reserved key dropped (#401) and gets an empty tree. Raises
+    `inbound.TreeRefused` for an operator's key that can't be honoured."""
+    claims = verify_caller(request, raw_token)
+    operator = not isinstance(claims, DispatchRefusal) and is_operator_token(claims)
+    kept = inbound_metadata(metadata, operator=operator)
+    tree = await operator_tree(request.app.state.sessionmaker, kept, operator=operator)
+    return kept, tree
 
 
 #: Scopes whose `cabal-core` token may read tasks on any persona's path (#296),

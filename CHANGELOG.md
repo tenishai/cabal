@@ -6,6 +6,17 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- A run is one task tree (issue #533). An operator-scope token may send `cabal_parent_task` to put a dispatch under any task cabal has recorded, and `cabal_root_budget` (a positive int) to give a root a token budget for its whole tree, on every dispatch door (POST /a2a/tasks, JSON-RPC message/send and message/stream, A2A v1.0 SendMessage). A parent cabal has no row for, or a bad budget, is refused, not dropped. From any other caller both keys are still dropped (#401).
+- A push notice task is recorded under the parent of the task it reports on (#533), so a run's later wakes stay in its tree.
+- The meter finds a task's root from the persisted `conversations.parent_task_id` chain, and refuses a call once the spend charged to a root reaches its `root_budget`, with or without `task_budget`, after the root task has ended and across a restart (#533). The config's `task_budget` and `root_budget` are unchanged.
+- `GET /admin/tasks/{id}/tree` and `cbl tasks --tree <id>` (operator only) show a task's root, its `root_budget`, the metered spend charged to it and its open descendants (#533).
+
+### Upgrading
+
+- **Database migration: the schema moves from `b4d7e2a9c615` to `a5c3e9d17b42`.** cabal applies it when it starts, so back up the database first. `a5c3e9d17b42` adds a nullable `conversations.root_budget` column and changes no existing row.
+
 ## [0.6.1] — 2026-12-03
 
 ### Added

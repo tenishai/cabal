@@ -66,7 +66,7 @@ from sqlalchemy import Float, and_, cast, func, or_, select, update
 
 from cabal.config.identity import CabalConfig, resolve_public_url
 from cabal.core import subscriptions
-from cabal.core.a2a.inbound import inbound_metadata
+from cabal.core.a2a.inbound import TreeRefused
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.a2a.v1 import (
     STATE_FROM_V1,
@@ -122,6 +122,7 @@ from cabal.core.models import Conversation, Event, TaskSubscription
 from cabal.core.routes._dispatch_auth import (
     DispatchRefusal,
     dispatch_token,
+    inbound_tree,
     is_operator_token,
     task_reader,
     verify_caller,
@@ -468,9 +469,16 @@ async def _send_message(
         for k in ("sub", "cabal_persona", "cabal_scope", "cabal_operator", "aud", "iat", "exp")
         if k in verified
     }
+    # #401: the cabal_ prefix is cabal's. Issue 533: an operator may put the
+    # task under any recorded task and give a root a budget.
+    try:
+        metadata, tree = await inbound_tree(request, raw_token, req.metadata)
+    except TreeRefused as exc:
+        return _params_error(request_id, str(exc))
     # The task the caller is running now, if it is an agent dispatching from
-    # inside one (issue 482): this task is its child.
-    parent = subscriptions.parent_for(
+    # inside one (issue 482): this task is its child. An operator's declared
+    # parent (issue 533) is taken as it is.
+    parent = tree.parent or subscriptions.parent_for(
         request.app.state.dispatch_router.running,
         verified.get("sub"),
         (req.metadata or {}).get("cabal_parent_task"),
@@ -500,7 +508,7 @@ async def _send_message(
             "contextId": context_id,
             "status": TaskStatus(state="submitted", message=message),
             "history": history,
-            "metadata": inbound_metadata(req.metadata),
+            "metadata": metadata,
         }
     )
     if asked_for is None:
@@ -534,9 +542,13 @@ async def _send_message(
     # The child link and the subscription are written with the task's row, in
     # its transaction (issue 482): a dispatch refused before the row is
     # written stores neither, and the run's end always finds them.
-    bookkeeper = request.app.state.bookkeeper if parent is not None or push is not None else None
+    staged = parent is not None or push is not None or tree.root_budget is not None
+    bookkeeper = request.app.state.bookkeeper if staged else None
     if bookkeeper is not None:
-        bookkeeper.stage(task.id, Staged(parent_task_id=parent, push=push, claims=verified))
+        bookkeeper.stage(
+            task.id,
+            Staged(parent_task_id=parent, push=push, claims=verified, root_budget=tree.root_budget),
+        )
     try:
         try:
             if not_before is not None:

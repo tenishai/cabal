@@ -647,6 +647,15 @@ def scheduled_tasks(*, token: str) -> dict[str, Any]:
     return resp.json()
 
 
+def task_tree(*, token: str, task_id: str) -> dict[str, Any]:
+    """GET /admin/tasks/{id}/tree (cabal issue 533)."""
+    with make_client() as c:
+        resp = c.get(f"/admin/tasks/{task_id}/tree", headers={"Authorization": f"Bearer {token}"})
+    resp.raise_for_status()
+    body: dict[str, Any] = resp.json()
+    return body
+
+
 def _admin_json(method: str, path: str, *, token: str, **kw: Any) -> dict[str, Any]:
     with make_client() as c:
         resp = c.request(method, path, headers={"Authorization": f"Bearer {token}"}, **kw)
