@@ -369,6 +369,8 @@ max_tokens = 16384
 # enabled = true
 # task_budget = 2000000   # per task; unset = measure only. Over it: a 400.
 # root_budget = 8000000   # all metered tasks under one root; needs task_budget
+# unmeasured_charge = 4096  # tokens charged for a 2xx call with no readable usage,
+#                           # where a budget applies (issue 474); counted either way
 # [meter.agents.wright-secundus]
 # key_sha256 = "<sha256 of the key in the agent's base URL>"
 # upstream = "https://api.anthropic.com"

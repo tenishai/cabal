@@ -129,9 +129,13 @@ class Upstream:
         self.requests: list[httpx.Request] = []
         self.usage = {"input_tokens": 8, "output_tokens": 4, "cache_read_input_tokens": 100}
         self.stream = False
+        #: When set, the response to send instead (issue 474).
+        self.reply: httpx.Response | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if self.reply is not None:
+            return self.reply
         if self.stream:
             return httpx.Response(
                 200, headers={"content-type": "text/event-stream"}, content=ANTHROPIC_STREAM
@@ -140,9 +144,12 @@ class Upstream:
 
 
 def _identity(
-    path: Path, *, task_budget: int | None = None, root_budget: int | None = None
+    path: Path, *, task_budget: int | None = None, root_budget: int | None = None,
+    unmeasured_charge: int | None = None,
 ) -> None:
     lines = ["[meter]", "enabled = true"]
+    if unmeasured_charge is not None:
+        lines.append(f"unmeasured_charge = {unmeasured_charge}")
     if task_budget is not None:
         lines.append(f"task_budget = {task_budget}")
     if root_budget is not None:
@@ -558,3 +565,107 @@ async def test_a_task_never_refused_keeps_its_state(metered) -> None:
     await app.state.bookkeeper.on_dispatch_success(_ended("t-1", "working"), response)
     row = await _conv_row(app, "t-1")
     assert row.state == "completed" and "cabal_reason_code" not in row.result_json.get("metadata", {})
+
+
+# ---- calls whose usage can't be read (issue 474) ------------------------------------
+
+
+def _no_usage() -> httpx.Response:
+    return httpx.Response(200, json={"type": "message", "content": []})
+
+
+@pytest.mark.parametrize("metered", [{"task_budget": 5000}], indirect=True)
+async def test_an_unmeasured_call_is_counted_and_charged_against_the_task_budget(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    _run(app, "t-1", "wright1")
+    for _ in range(2):  # 0 then 4096 spent: both under 5000
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    assert app.state.meter.budget.remaining("t-1") == 5000 - 2 * 4096
+    assert (await _call(c)).status_code == 400
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.calls, row.unmeasured_calls, row.refused_calls, row.input_tokens) == (2, 2, 1, 0)
+
+
+@pytest.mark.parametrize("metered", [{"task_budget": 5000, "unmeasured_charge": 100}], indirect=True)
+async def test_the_unmeasured_charge_is_configurable(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    _run(app, "t-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    assert app.state.meter.budget.remaining("t-1") == 4900
+
+
+async def test_measure_only_counts_an_unmeasured_call_and_never_refuses(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    _run(app, "t-1", "wright1")
+    for _ in range(3):
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.calls, row.unmeasured_calls) == (3, 3)
+
+
+async def test_an_unmeasured_call_counts_against_a_persisted_root_budget_across_a_restart(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    await _conv(app, "root-1", state="completed", root_budget=5000)
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    await _conv(app, "leg-2", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    assert (await _call(c)).status_code == 200  # 4096 charged
+    await _settled(app)
+    assert (await _call(c)).status_code == 200  # 4096 < 5000 when admitted
+    await _settled(app)
+    assert (await _call(c)).status_code == 400
+
+    db_url = os.environ["CABAL_DB_URL"].replace("sqlite://", "sqlite+aiosqlite://", 1)
+    restarted = create_app(agent="all", config_path="identity.toml", db_url=db_url)
+    async with restarted.router.lifespan_context(restarted):
+        meter = restarted.state.meter
+        await meter.client.aclose()
+        meter.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        _run(restarted, "leg-2", "wright2")
+        async with AsyncClient(transport=ASGITransport(app=restarted), base_url="http://test") as c2:
+            r = await _call(c2, KEY2)
+        assert r.status_code == 400  # 2 unmeasured calls x 4096 read back from the rows
+        await _settled(restarted)
+
+
+@pytest.mark.parametrize(
+    "reply, path",
+    [
+        (httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error"}}), "v1/messages"),
+        (
+            httpx.Response(200, headers={"content-type": "text/event-stream"},
+                           content=_sse({"type": "error", "error": {"type": "overloaded_error"}})),
+            "v1/messages",
+        ),
+        (httpx.Response(200, json={"input_tokens": 1234}), "v1/messages/count_tokens"),
+    ],
+    ids=["non-2xx", "error-event", "count_tokens"],
+)
+@pytest.mark.parametrize("metered", [{"task_budget": 5000}], indirect=True)
+async def test_a_failed_call_or_count_tokens_is_not_unmeasured(metered, reply, path) -> None:
+    app, c, upstream = metered
+    upstream.reply = reply
+    _run(app, "t-1", "wright1")
+    await c.post(f"/meter/{KEY}/{path}", json={"model": "m", "messages": []})
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert row.unmeasured_calls == 0
+    assert app.state.meter.budget.remaining("t-1") == 5000
+
+
+def test_claude_code_responses_always_yield_usage() -> None:
+    """The Anthropic Messages shapes Claude Code gets, streamed and not: both are measured."""
+    streamed = UsageReader("text/event-stream")
+    streamed.feed(ANTHROPIC_STREAM)
+    assert streamed.finish() is not None
+    body = UsageReader("application/json")
+    body.feed(json.dumps({"type": "message", "usage": {"input_tokens": 3, "output_tokens": 2}}).encode())
+    assert body.finish() is not None

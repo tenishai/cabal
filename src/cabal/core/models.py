@@ -560,6 +560,10 @@ class MeterSpend(Base):
     root_id: Mapped[str | None] = mapped_column(String)
     calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     refused_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Successful calls whose response carried no usage the meter could read (issue 474).
+    unmeasured_calls: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cache_write_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

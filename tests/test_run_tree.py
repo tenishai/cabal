@@ -250,7 +250,8 @@ async def test_the_tree_route_reads_spend_and_open_descendants(app: FastAPI, cli
     body = r.json()
     assert body["root_id"] == "root-1" and body["root_budget"] == 1000 and body["root_state"] == "completed"
     assert body["spend"] == {"input_tokens": 11, "output_tokens": 7, "cache_write_tokens": 103,
-                             "cache_read_tokens": 204, "calls": 2, "refused_calls": 0}
+                             "cache_read_tokens": 204, "calls": 2, "refused_calls": 0,
+                             "unmeasured_calls": 0}
     assert sorted((o["task_id"], o["state"], o["agent"]) for o in body["open"]) == [
         ("later", "scheduled", "echo"), ("leg-1", "working", "echo")]
 

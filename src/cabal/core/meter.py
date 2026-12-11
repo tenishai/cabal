@@ -20,6 +20,14 @@ usage is read from the response: Anthropic's `message_start` and
 block. Only input and output tokens are charged; cache tokens are recorded and
 never charged (Rich, 2026-11-16).
 
+A successful call whose response carries no usage the meter can read (no
+`usage` block, a body over the cap) is counted in `unmeasured_calls` and, where
+a task or root budget applies, charged `[meter] unmeasured_charge` tokens
+instead of nothing (issue 474). Anthropic's Messages API always reports usage
+(`message_start` and `message_delta` when streaming, the body's `usage`
+otherwise), so Claude Code's calls are measured; a stream that ends in an
+`error` event, a non-2xx answer and `count_tokens` are not unmeasured calls.
+
 PASS-THROUGH ONLY. The agents run on the operator's own logins, and Anthropic's
 terms allow a gateway that forwards `Authorization` and `anthropic-beta`
 unchanged. The meter never reads, logs, stores, adds or swaps a credential.
@@ -213,6 +221,9 @@ class UsageReader:
         self.stream = "event-stream" in content_type
         self.usage = Usage()
         self.seen = False
+        #: An Anthropic `error` event or body was read: the call failed, so
+        #: no usage is expected (issue 474).
+        self.errored = False
         self._buf = bytearray()
         self._capped = False
 
@@ -241,6 +252,8 @@ class UsageReader:
             return
 
     def _take(self, obj: Any) -> None:
+        if isinstance(obj, dict) and obj.get("type") == "error":
+            self.errored = True
         found = usage_from_event(obj)
         if found is not None:
             self.seen = True
@@ -325,11 +338,21 @@ async def root_spend(session: AsyncSession, root_id: str) -> dict[str, int]:
                 func.coalesce(func.sum(MeterSpend.cache_read_tokens), 0),
                 func.coalesce(func.sum(MeterSpend.calls), 0),
                 func.coalesce(func.sum(MeterSpend.refused_calls), 0),
+                func.coalesce(func.sum(MeterSpend.unmeasured_calls), 0),
             ).where(MeterSpend.root_id == root_id)
         )
     ).one()
-    keys = ("input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens", "calls", "refused_calls")
+    keys = (
+        "input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens",
+        "calls", "refused_calls", "unmeasured_calls",
+    )
     return {k: int(v) for k, v in zip(keys, row, strict=True)}
+
+
+def _is_count_tokens(path: str) -> bool:
+    """Anthropic's token-counting call (`/v1/messages/count_tokens`): free, and
+    its body has no `usage` block, so it is never an unmeasured model call."""
+    return path.split("?", 1)[0].rstrip("/").endswith("count_tokens")
 
 
 def _error(message: str, status: int = 400) -> JSONResponse:
@@ -455,8 +478,13 @@ class Meter:
         if root not in self._root_spent:
             async with open_session(self.sessionmaker) as session:
                 spend = await root_spend(session, root)
-            # Another call may have read it while this one waited.
-            self._root_spent.setdefault(root, spend["input_tokens"] + spend["output_tokens"])
+            # Another call may have read it while this one waited. An unmeasured
+            # call counts at the configured charge (issue 474).
+            charged = (
+                spend["input_tokens"] + spend["output_tokens"]
+                + spend["unmeasured_calls"] * self.config.unmeasured_charge
+            )
+            self._root_spent.setdefault(root, charged)
         spent = self._root_spent[root]
         if spent >= budget:
             return (
@@ -583,15 +611,26 @@ class Meter:
                         status=resp.status_code,
                         usage=None if usage is None else usage.__dict__,
                     )
-                    if (
-                        usage is not None
-                        and charge.kind == KIND_TASK
-                        and charge.task_id in self._open
-                    ):
-                        self.budget.refund(charge.task_id, usage.charged, reserved=0)
-                    if usage is not None and charge.root_id is not None and charge.root_id in self._root_spent:
-                        self._root_spent[charge.root_id] += usage.charged
-                    self._spawn(self._record(charge, usage))
+                    unmeasured = (
+                        usage is None
+                        and 200 <= resp.status_code < 300
+                        and not reader.errored
+                        and not _is_count_tokens(path)
+                    )
+                    charged = usage.charged if usage is not None else 0
+                    if unmeasured:
+                        # Issue 474: not free. Charged only where a budget reads it.
+                        charged = self.config.unmeasured_charge
+                        log.warning(
+                            "meter.unmeasured", agent=agent, task_id=charge.task_id,
+                            status=resp.status_code, charged=charged,
+                        )
+                    if (usage is not None or unmeasured) and charge.kind == KIND_TASK:
+                        if charge.task_id in self._open:
+                            self.budget.refund(charge.task_id, charged, reserved=0)
+                        if charge.root_id is not None and charge.root_id in self._root_spent:
+                            self._root_spent[charge.root_id] += charged
+                    self._spawn(self._record(charge, usage, unmeasured=unmeasured))
 
         return StreamingResponse(relay(), status_code=resp.status_code, headers=out_headers)
 
@@ -623,6 +662,7 @@ class Meter:
                 root_id=charge.root_id,
                 calls=0,
                 refused_calls=0,
+                unmeasured_calls=0,
                 input_tokens=0,
                 output_tokens=0,
                 cache_write_tokens=0,
@@ -631,7 +671,9 @@ class Meter:
             session.add(row)
         return row
 
-    async def _record(self, charge: Charge, usage: Usage | None, *, refused: bool = False) -> None:
+    async def _record(
+        self, charge: Charge, usage: Usage | None, *, refused: bool = False, unmeasured: bool = False
+    ) -> None:
         try:
             async with self._write_lock, open_session(self.sessionmaker) as session:
                 row = await self._row(session, charge)
@@ -639,6 +681,8 @@ class Meter:
                     row.refused_calls += 1
                 else:
                     row.calls += 1
+                if unmeasured:
+                    row.unmeasured_calls += 1
                 if usage is not None:
                     row.input_tokens += usage.input
                     row.output_tokens += usage.output
