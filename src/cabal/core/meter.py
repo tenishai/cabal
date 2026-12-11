@@ -43,7 +43,10 @@ a 400 `invalid_request_error`: measured on Claude Code 2.1.325, a 400 stops it a
 once, while 429 and 5xx are retried for about three minutes. The check is made
 before a call and the spend settled when its response ends, so it is not a hard
 cap: every call in flight when the budget runs out was already admitted, and the
-task can overrun by what all of those calls spend.
+task can overrun by what all of those calls spend. A task that had a call
+refused ends `failed` with `cabal_reason_code` 702 (CODE_BUDGET_EXHAUSTED),
+whatever the agent reported (issue 444): the Bookkeeper asks `end_reason` as
+it writes the task's end.
 
 The key travels in the URL path, so `install_access_log_filter` redacts it from
 uvicorn's access log; identity.toml keeps only its SHA-256.
@@ -78,6 +81,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from cabal.config.identity import MeterConfig
+from cabal.core.a2a.codes import CODE_BUDGET_EXHAUSTED, CabalReason
 from cabal.core.db import open_session
 from cabal.core.llm.budget import BudgetExhaustedError, BudgetGuard
 from cabal.core.models import Conversation, MeterSpend
@@ -364,6 +368,8 @@ class Meter:
         #: persisted budget: the rows' sum when first read, plus every call
         #: settled here since.
         self._root_spent: dict[str, int] = {}
+        #: task id -> the last refusal of one of its calls (issue 444), until the task ends.
+        self._refused: dict[str, str] = {}
         self._write_lock = asyncio.Lock()
         self._pending: set[asyncio.Task[None]] = set()
         running.on_remove.append(self.task_ended)
@@ -502,7 +508,18 @@ class Meter:
         self._open[task] = root
         log.info("meter.budget_opened", task_id=task, root_id=root, allotment=allotment)
 
+    def end_reason(self, task_id: str) -> CabalReason | None:
+        """CODE_BUDGET_EXHAUSTED for a task whose calls were refused here (issue
+        444), so a metered leg that stopped on a refusal fails as an in-process
+        one does (`agents/primus.py`). Asked by the Bookkeeper as the task's end
+        is written, which is before `task_ended` forgets it."""
+        why = self._refused.get(task_id)
+        if why is None:
+            return None
+        return CabalReason(code=CODE_BUDGET_EXHAUSTED, message=why)
+
     def task_ended(self, task: RunningTask) -> None:
+        self._refused.pop(task.task_id, None)
         self._tree_root.pop(task.task_id, None)
         root = self._open.pop(task.task_id, None)
         if root is not None:
@@ -533,6 +550,8 @@ class Meter:
             refusal = await self.admit_root(charge, root_budget) or self.admit(charge)
             if refusal is not None:
                 log.warning("meter.refused", agent=agent, task_id=charge.task_id, reason=refusal)
+                if charge.kind == KIND_TASK:
+                    self._refused[charge.task_id] = refusal
                 self._spawn(self._record(charge, None, refused=True))
                 return _error(refusal)
         try:

@@ -486,3 +486,75 @@ async def test_a_task_with_no_row_keeps_the_running_list_root(metered) -> None:
     await _settled(app)
     (row,) = await _rows(app)
     assert row.root_id == "root-1"
+
+
+# ---- a refused task ends budget-exhausted (issue 444) -------------------------------
+
+
+def _ended(task_id: str, state: str = "completed"):
+    from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
+
+    return Task(
+        id=task_id,
+        status=TaskStatus(state=state, message=Message(role="agent", parts=[TextPart(text="API Error: 400")])),
+        metadata={},
+    )
+
+
+async def _conv_row(app: FastAPI, task_id: str):
+    from cabal.core.models import Conversation
+
+    async with app.state.sessionmaker() as s:
+        return await s.get(Conversation, task_id)
+
+
+@pytest.mark.parametrize("metered", [{"task_budget": 10}], indirect=True)
+async def test_a_task_whose_call_was_refused_ends_budget_exhausted(metered) -> None:
+    from cabal.core.a2a.codes import CODE_BUDGET_EXHAUSTED
+
+    app, c, _ = metered
+    await _conv(app, "t-1")
+    entry = _run(app, "t-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    assert (await _call(c)).status_code == 400
+    response = _ended("t-1", "completed")  # what the agent reported
+    await app.state.bookkeeper.on_dispatch_success(_ended("t-1", "working"), response)
+    assert response.status.state == "failed"
+    assert response.metadata["cabal_reason_code"] == CODE_BUDGET_EXHAUSTED
+    row = await _conv_row(app, "t-1")
+    assert row.state == "failed"
+    assert row.result_json["metadata"]["cabal_reason_code"] == CODE_BUDGET_EXHAUSTED
+    assert "token budget" in row.result_json["metadata"]["cabal_reason_message"]
+    app.state.dispatch_router.running.remove("t-1", entry)
+    assert app.state.meter.end_reason("t-1") is None  # forgotten once the task ends
+
+
+async def test_a_root_budget_refusal_also_ends_budget_exhausted(metered) -> None:
+    """A refused call from issue 533's root budget, the meter otherwise measure-only, and
+    the agent's run raising instead of answering."""
+    from cabal.core.a2a.codes import CODE_BUDGET_EXHAUSTED
+
+    app, c, _ = metered
+    await _conv(app, "root-1", state="completed", root_budget=5)
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    assert (await _call(c)).status_code == 400
+    await app.state.bookkeeper.on_dispatch_failure(_ended("leg-1", "working"), RuntimeError("agent exited"))
+    row = await _conv_row(app, "leg-1")
+    assert row.state == "failed"
+    assert row.result_json["metadata"]["cabal_reason_code"] == CODE_BUDGET_EXHAUSTED
+
+
+async def test_a_task_never_refused_keeps_its_state(metered) -> None:
+    app, c, _ = metered
+    await _conv(app, "t-1")
+    _run(app, "t-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    response = _ended("t-1", "completed")
+    await app.state.bookkeeper.on_dispatch_success(_ended("t-1", "working"), response)
+    row = await _conv_row(app, "t-1")
+    assert row.state == "completed" and "cabal_reason_code" not in row.result_json.get("metadata", {})
