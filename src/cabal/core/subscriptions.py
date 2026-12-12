@@ -11,6 +11,10 @@ the task settles, cabal tells the subscriber once.
   `settle()` is the one place a subscription becomes due. A child that ends
   settles its parent again, so a parent with an open child is told about once
   the child ends.
+- **A notice joins the tree** (issue 533). Its task is recorded under the
+  parent of the task it reports on (`conversations.parent_task_id`), when
+  that task has one, so a run's wakes stay in the run's tree and the meter
+  charges them to its root.
 - **A 705 continuation** (`cabal_continued_by`, `broker/waiting.py`) is not a
   settle: the work goes on in the continuation task, so the subscription moves
   to that task.
@@ -284,6 +288,28 @@ async def open_children(session: AsyncSession, task_id: str, depth: int = 0) -> 
     return False
 
 
+#: The states a task in a tree counts as open in (issue 533): running, paused
+#: for an answer, or waiting to start.
+OPEN_STATES = frozenset({"working", "input-required", "submitted", "scheduled"})
+
+
+async def open_descendants(session: AsyncSession, task_id: str, depth: int = 0) -> list[Conversation]:
+    """Every task under `task_id`, at any depth to MAX_DEPTH as `open_children`
+    walks, whose state is in OPEN_STATES (issue 533). Ended tasks are walked
+    through: an ended child may have an open child of its own."""
+    if depth >= MAX_DEPTH:
+        return []
+    children = list(
+        (await session.execute(select(Conversation).where(Conversation.parent_task_id == task_id))).scalars()
+    )
+    found: list[Conversation] = []
+    for child in children:
+        if child.state in OPEN_STATES:
+            found.append(child)
+        found.extend(await open_descendants(session, child.task_id, depth + 1))
+    return found
+
+
 async def is_settled(session: AsyncSession, row: Conversation) -> bool:
     return row.state in SETTLE_STATES and not await open_children(session, row.task_id)
 
@@ -440,6 +466,8 @@ def notice_body(sub: TaskSubscription, row: Conversation | None) -> dict[str, An
 
 
 def notice_task(sub: TaskSubscription, row: Conversation | None) -> Task:
+    """The notice as a task for an agent subscriber. Its parent (issue 533) is
+    not on the task: `Notifier._deliver_agent` stages it for the row."""
     body = notice_body(sub, row)
     state = sub.settled_state or "?"
     text = f"Task {sub.task_id} on {body['agent'] or 'an agent'} settled: {state}."
@@ -663,6 +691,7 @@ class Notifier:
     # -- one notice
 
     async def _deliver_agent(self, sub: TaskSubscription) -> bool:
+        from cabal.core.broker.bookkeeping import Staged
         from cabal.core.broker.router import DispatchError, DrainingError, TaskAlreadyRunning
         from cabal.core.routes._dispatch_auth import DispatchRefusal, scheduled_dispatch_token
 
@@ -681,12 +710,18 @@ class Notifier:
                 return True
             row = await session.get(Conversation, sub.task_id)
             task = notice_task(sub, row)
+            # Issue 533: the notice joins the tree of the task it reports on,
+            # under that task's parent, so a run's later wakes stay in the run.
+            parent = row.parent_task_id if row is not None else None
         token = await scheduled_dispatch_token(self._state, sub.target, sub.claims_json or {})
         if isinstance(token, DispatchRefusal):
             await self._refused(sub, token.message)
             return False
         if not detached.try_reserve():
             return False  # the detached cap: the next run to end frees a slot
+        bookkeeper = getattr(self._state, "bookkeeper", None) if parent is not None else None
+        if bookkeeper is not None:
+            bookkeeper.stage(task.id, Staged(parent_task_id=parent))
         try:
             started, run = await router.start_detached(
                 target_agent=sub.target, target_generation=None, task=task, caller_jwt=token
@@ -706,6 +741,9 @@ class Notifier:
         except BaseException:
             detached.release()
             raise
+        finally:
+            if bookkeeper is not None:
+                bookkeeper.unstage(task.id)
         detached.spawn(started.id, run)
         async with open_session(self._sessionmaker) as session:
             await self._accepted(session, sub, nid)

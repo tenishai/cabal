@@ -904,6 +904,8 @@ def create_app(
             # The key is in the URL path; keep it out of the access log.
             install_access_log_filter()
             _app.state.meter = Meter(meter_cfg, dispatch_router.running, sessionmaker)
+            # Issue 444: a task whose calls the meter refused ends as budget-exhausted.
+            bookkeeper.end_reason.append(_app.state.meter.end_reason)
             log.info(
                 "meter.enabled",
                 agents=sorted(meter_cfg.agents),

@@ -136,6 +136,15 @@ URL is `<cabal>/meter/<key>`: cabal forwards each call to the upstream unchanged
 stores or swaps a credential), reads the token usage and charges input plus output tokens to
 the task the agent is running. With no `task_budget` it only measures; `task_budget` and
 `root_budget` refuse calls with a 400 once the task has spent its budget. Spend is in the `meter_spend` table.
+The config's `root_budget` is per root and kept in memory while the root task runs. For a
+budget that covers a whole run, an operator dispatch can carry `cabal_root_budget` (a
+positive int) on the root and `cabal_parent_task` on each later dispatch: the budget is kept
+on the root's row and holds after the root task ends and across a restart, with or without
+`task_budget`. `GET /admin/tasks/<id>/tree` (`cbl tasks --tree <id>`) shows a root's budget,
+spend so far and open tasks. A successful call whose response carries no usage is counted
+in `unmeasured_calls` and, where a budget applies, charged `[meter] unmeasured_charge`
+tokens (default 4096) rather than nothing. A task that had a call refused ends `failed` with
+reason code 702 (budget exhausted).
 Reach for it when a federated agent's token spend should count against the task that
 started it.
 

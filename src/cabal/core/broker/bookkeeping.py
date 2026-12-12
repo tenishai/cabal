@@ -17,6 +17,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cabal.core.a2a.codes import CabalReason, make_status
 from cabal.core.a2a.types import Task
 from cabal.core.bulletin.store import AgentRow
 from cabal.core.db import open_session
@@ -30,9 +31,11 @@ log = structlog.get_logger(__name__)
 class Staged:
     """What a dispatch's `conversations` row is written with besides the task
     (cabal issue 482): the task it was dispatched from inside of, and the
-    caller's push subscription. `push` is a `subscriptions.Requested`."""
+    caller's push subscription. `push` is a `subscriptions.Requested`.
+    `root_budget` is an operator's token budget for the task's tree (issue 533)."""
 
     parent_task_id: str | None = None
+    root_budget: int | None = None
     push: Any = None
     claims: dict[str, Any] | None = None
 
@@ -56,6 +59,10 @@ class Bookkeeper:
         #: task's turn has committed: the push notifier settles the task here
         #: (cabal issue 482). A listener that raises is logged and skipped.
         self.on_end: list[Callable[[str], None]] = []
+        #: Asked, as a task's end is written, for a reason to give it (issue
+        #: 444): the token meter answers CODE_BUDGET_EXHAUSTED for a task whose
+        #: model calls it refused. The first answer that isn't None is used.
+        self.end_reason: list[Callable[[str], CabalReason | None]] = []
 
     def stage(self, task_id: str, staged: Staged) -> None:
         """Have the next `on_dispatch_start` or `on_dispatch_scheduled` for
@@ -73,16 +80,30 @@ class Bookkeeper:
         # The row first: a pending row isn't found by get, and the
         # subscription's foreign key needs it.
         await session.flush()
-        if staged.parent_task_id is not None:
+        if staged.parent_task_id is not None or staged.root_budget is not None:
             row = await session.get(Conversation, task_id)
             assert row is not None  # added or updated in this session just before
-            row.parent_task_id = staged.parent_task_id
+            if staged.parent_task_id is not None:
+                row.parent_task_id = staged.parent_task_id
+            if staged.root_budget is not None:
+                row.root_budget = staged.root_budget
         if staged.push is not None:
             from cabal.core import subscriptions
 
             await subscriptions.subscribe(
                 session, task_id=task_id, req=staged.push, claims=staged.claims or {}
             )
+
+    def _end_reason(self, task_id: str) -> CabalReason | None:
+        for ask in self.end_reason:
+            try:
+                reason = ask(task_id)
+            except Exception:
+                log.exception("bookkeeping.end_reason_failed", task_id=task_id)
+                continue
+            if reason is not None:
+                return reason
+        return None
 
     def ended(self, task_id: str) -> None:
         """Tell each `on_end` listener that `task_id` may have settled."""
@@ -288,6 +309,15 @@ class Bookkeeper:
     async def on_dispatch_success(self, task: Task, response: Task) -> None:
         from sqlalchemy import update
 
+        if response.status.state in ("completed", "failed"):
+            reason = self._end_reason(task.id)
+            if reason is not None:
+                # Issue 444: in place, so the caller's answer says it too. The
+                # agent's own last words stay in the history it returned.
+                response.status = make_status(reason)
+                response.metadata["cabal_reason_code"] = reason.code
+                response.metadata["cabal_reason_message"] = reason.message
+                log.info("dispatch.end_reason", task_id=task.id, code=reason.code)
         async with open_session(self._sessionmaker) as session:
             await session.execute(
                 update(Conversation)
@@ -316,11 +346,19 @@ class Bookkeeper:
     async def on_dispatch_failure(self, task: Task, error: Exception) -> None:
         from sqlalchemy import update
 
+        values: dict[str, Any] = {"state": "failed", "updated_at": datetime.now(UTC)}
+        reason = self._end_reason(task.id)
+        if reason is not None:  # issue 444: the reason, beside the failure
+            failed = Task(
+                id=task.id,
+                contextId=task.context_id,
+                status=make_status(reason),
+                metadata={"cabal_reason_code": reason.code, "cabal_reason_message": reason.message},
+            )
+            values["result_json"] = failed.model_dump(by_alias=True, exclude_none=True)
         async with open_session(self._sessionmaker) as session:
             await session.execute(
-                update(Conversation)
-                .where(Conversation.task_id == task.id)
-                .values(state="failed", updated_at=datetime.now(UTC))
+                update(Conversation).where(Conversation.task_id == task.id).values(**values)
             )
             session.add(
                 Event(

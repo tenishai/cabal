@@ -22,7 +22,7 @@ from fastapi import APIRouter, Header, HTTPException, Path, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
-from cabal.core.a2a.inbound import inbound_metadata
+from cabal.core.a2a.inbound import Tree, TreeRefused
 from cabal.core.a2a.jsonrpc import (
     ERROR_AGENT_NOT_FOUND,
     ERROR_DRAINING,
@@ -42,6 +42,7 @@ from cabal.core.a2a.jsonrpc import (
 from cabal.core.a2a.types import Task, TaskStatus
 from cabal.core.a2a.v1_errors import VERSION_NOT_SUPPORTED, a2a_error
 from cabal.core.a2a.version import requested_version
+from cabal.core.broker.bookkeeping import Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
@@ -56,6 +57,7 @@ from cabal.core.models import Conversation
 from cabal.core.routes._dispatch_auth import (
     DispatchRefusal,
     dispatch_token,
+    inbound_tree,
     task_reader,
 )
 
@@ -257,6 +259,13 @@ async def per_agent_stream(
 
     from cabal.core.a2a.types import Task, TaskStatus
 
+    # #401 and issue 533, as on every door (`_dispatch_auth.inbound_tree`).
+    try:
+        metadata, tree = await inbound_tree(request, raw_token, params.metadata)
+    except TreeRefused as exc:
+        return StreamingResponse(
+            _sse_error_only(ERROR_INVALID_PARAMS, str(exc)), media_type="text/event-stream"
+        )
     task_id = str(uuid.uuid4())
     # cabal#59 — propagate caller-supplied contextId so the DoomLoopGuardrail
     # can group re-delegations by a stable session key across A2A hops.
@@ -265,7 +274,7 @@ async def per_agent_stream(
             "id": task_id,
             "contextId": params.context_id,
             "status": TaskStatus(state="submitted", message=params.message),
-            "metadata": inbound_metadata(params.metadata),
+            "metadata": metadata,
         }
     )
 
@@ -276,6 +285,8 @@ async def per_agent_stream(
             agent_name,
             dispatch_token,
             rpc_req.id,
+            bookkeeper=None if tree.empty else request.app.state.bookkeeper,
+            tree=tree,
         ),
         media_type="text/event-stream",
     )
@@ -287,14 +298,21 @@ async def _stream_task_events(
     agent_name: str,
     dispatch_token: str,
     request_id: Any,
+    *,
+    bookkeeper: Any = None,
+    tree: Tree | None = None,
 ) -> AsyncIterator[bytes]:
     """SSE frame generator for message/stream.
 
     Delegates to router.dispatch_streaming() so all §6.12 invariants
     (JWT re-verification, bookkeeping, hooks) are enforced by the same
-    path as non-streaming dispatch.
+    path as non-streaming dispatch. An operator's tree placement (issue
+    533) is staged here, inside the generator, so a client that hangs up
+    before the stream starts leaves nothing staged.
     """
     full_text = ""
+    if bookkeeper is not None and tree is not None:
+        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget))
     try:
         async for delta in router_.dispatch_streaming(
             target_agent=agent_name,
@@ -351,6 +369,9 @@ async def _stream_task_events(
             },
         )
         return
+    finally:
+        if bookkeeper is not None:
+            bookkeeper.unstage(task.id)
 
     # The router has already written bookkeeping + fired hooks; emit the
     # final SSE frame so the client gets a well-formed completion event.
@@ -413,6 +434,11 @@ async def _message_send(
         err.id = rpc_req.id
         return err
 
+    # #401 and issue 533, as on every door (`_dispatch_auth.inbound_tree`).
+    try:
+        metadata, tree = await inbound_tree(request, raw_token, params.metadata)
+    except TreeRefused as exc:
+        return make_error_response(id=rpc_req.id, code=ERROR_INVALID_PARAMS, message=str(exc))
     # cabal#59 — propagate caller-supplied contextId so the DoomLoopGuardrail
     # can group re-delegations by a stable session key across A2A hops.
     task = Task(
@@ -420,10 +446,13 @@ async def _message_send(
             "id": str(uuid.uuid4()),
             "contextId": params.context_id,
             "status": TaskStatus(state="submitted", message=params.message),
-            "metadata": inbound_metadata(params.metadata),
+            "metadata": metadata,
         }
     )
 
+    bookkeeper = None if tree.empty else request.app.state.bookkeeper
+    if bookkeeper is not None:
+        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget))
     try:
         response = await request.app.state.dispatch_router.dispatch(
             target_agent=agent_name,
@@ -447,6 +476,9 @@ async def _message_send(
         return make_error_response(id=rpc_req.id, code=ERROR_DRAINING, message=str(exc))
     except DispatchError as exc:
         return make_error_response(id=rpc_req.id, code=ERROR_INTERNAL, message=str(exc))
+    finally:
+        if bookkeeper is not None:
+            bookkeeper.unstage(task.id)
 
     return make_success_response(
         id=rpc_req.id, result=response.model_dump(by_alias=True, exclude_none=True)

@@ -730,6 +730,12 @@ class MeterConfig(_Open):
     # task's `task_budget` is carved out of it when the task makes its first call,
     # so a root that can't cover another task refuses it. Needs `task_budget`.
     root_budget: int | None = Field(default=None, gt=0)
+    # Tokens charged for a successful model call whose response carried no usage
+    # the meter could read (issue 474), while a task or root budget applies, so
+    # such calls aren't free. Counted in `meter_spend.unmeasured_calls` either way.
+    # 4096: about one long answer's input + output, uncached. Anthropic responses
+    # always carry usage, so this only bites a client that hides it.
+    unmeasured_charge: int = Field(default=4096, ge=0)
     agents: dict[str, MeterAgentConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
