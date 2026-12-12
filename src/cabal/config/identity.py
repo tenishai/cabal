@@ -76,6 +76,11 @@ class CabalConfig(_Open):
     # How often the Scheduler looks for scheduled dispatches that are due
     # (cabal issue 406). A task starts up to this long after its time.
     schedule_poll_seconds: float = Field(default=15.0, gt=0)
+    # A due row whose remote agent doesn't answer the Scheduler's probe waits
+    # (issue 531) for up to this long past its start time, then fails. 0 means
+    # no limit. The probe is one GET with this timeout.
+    schedule_agent_wait_seconds: int = Field(default=7 * 24 * 60 * 60, ge=0)
+    schedule_probe_timeout_seconds: float = Field(default=2.0, gt=0)
     # How many times in a row cabal continues an agent that replied "waiting
     # until <time>" (reason 705, issue 406). Past it, the task pauses as
     # input-required for the caller, so an agent can't wait forever.

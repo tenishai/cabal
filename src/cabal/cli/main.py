@@ -992,7 +992,10 @@ def tasks_cmd(
     ),
     scheduled: bool = typer.Option(
         False, "--scheduled",
-        help="List the tasks waiting to start (a start time, a busy agent or group, a held concurrency key) instead.",
+        help=(
+            "List the tasks waiting to start (a start time, a busy agent or group, "
+            "a held concurrency key, an agent that is down) instead."
+        ),
     ),
     tree: str | None = typer.Option(
         None, "--tree", metavar="TASK_ID",
@@ -1049,6 +1052,8 @@ def tasks_cmd(
                 f"{(r.get('concurrency_key') or '-'):<24.24} "
                 f"{r.get('caller_agent') or '-'}"
             )
+            for d in r.get("agents_down") or []:  # issue 531
+                typer.echo(f"  waiting on {d['agent']}: down since {d['down_since']}")
         return
     if not running:
         typer.echo("only --running is supported; for past tasks use `cbl conversations list`", err=True)

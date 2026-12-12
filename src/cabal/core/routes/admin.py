@@ -677,9 +677,18 @@ async def list_scheduled_tasks(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Tasks waiting for their not-before time, soonest first (issue 406)."""
+    """Tasks waiting for their not-before time, soonest first (issue 406).
+    `agents_down` names the agents a task waits on because they don't answer
+    the Scheduler's probe, with when each was first found down (issue 531)."""
     _require_operator_claims(request, extract_bearer(authorization))
     rows = await scheduled_rows(request.app.state.sessionmaker)
+    scheduler = getattr(request.app.state, "scheduler", None)
+
+    def down(r: Any) -> list[dict[str, str]]:
+        # cabal issue 531: the agents it waits on because they don't answer.
+        pairs = scheduler.agents_down(r) if scheduler is not None else []
+        return [{"agent": a, "down_since": since.isoformat()} for a, since in pairs]
+
     return {
         "tasks": [
             {
@@ -696,6 +705,7 @@ async def list_scheduled_tasks(
                 "target_group": r.target_group,
                 # cabal issue 535: starts only while no other task holds this key.
                 "concurrency_key": r.concurrency_key,
+                "agents_down": down(r),
             }
             for r in rows
         ]

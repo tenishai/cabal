@@ -854,7 +854,12 @@ def create_app(
         # Scheduled dispatches (issue 406): rows in `scheduled`, started when due.
         from cabal.core.scheduler import Scheduler
 
-        scheduler = Scheduler(app_state=_app.state, interval_seconds=cabal_cfg.schedule_poll_seconds)
+        scheduler = Scheduler(
+            app_state=_app.state,
+            interval_seconds=cabal_cfg.schedule_poll_seconds,
+            agent_wait_seconds=cabal_cfg.schedule_agent_wait_seconds,
+            probe_timeout_seconds=cabal_cfg.schedule_probe_timeout_seconds,
+        )
         _app.state.scheduler = scheduler
         await scheduler.start()
         # A serial agent's next task starts when its running one ends (issue 507).

@@ -26,6 +26,11 @@ data_dir = "data"
 # while it's busy. The legacy JSON-RPC route, streaming and the review engine don't
 # check. Other agents run side by side.
 # serial_agents = ["wright-secundus", "wright-tertius"]
+# Before a scheduled task starts, cabal sends its remote agent one GET (with this
+# timeout). A task whose agent doesn't connect waits, and fails once it is this many
+# seconds past its start time (0: waits with no limit).
+# schedule_probe_timeout_seconds = 2.0
+# schedule_agent_wait_seconds = 604800
 # Where the operator bootstrap code minted at each start goes: "log" (the daemon
 # log, which `make bootstrap` and the k8s steps read), "file" ($CABAL_HOME/bootstrap_code,
 # owner-only, with only its path logged) or "off" (no code). Logs get copied and
