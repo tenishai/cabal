@@ -6,6 +6,8 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-12
+
 ### Added
 
 - A run is one task tree (issue #533). An operator-scope token may send `cabal_parent_task` to put a dispatch under any task cabal has recorded, and `cabal_root_budget` (a positive int) to give a root a token budget for its whole tree, on every dispatch door (POST /a2a/tasks, JSON-RPC message/send and message/stream, A2A v1.0 SendMessage). A parent cabal has no row for, or a bad budget, is refused, not dropped. From any other caller both keys are still dropped (#401).
@@ -19,11 +21,13 @@ Pull requests and issues are in tenishai/cabal.
 ### Fixed
 
 - **A concurrency key freed while the Scheduler is checking keys wakes it** (#535 follow-up). A holder that ended while a tick was reading which keys are held didn't ask for another tick, so the task queued behind it waited for the next poll (`schedule_poll_seconds`, 15 s by default). It now starts at once. The race showed as an intermittent failure of `test_a_holder_that_fails_or_is_canceled_releases_the_key[canceled]`.
+- **A remote dispatch that fails after the request may have reached the agent tells the agent to stop** (#532). On a transport error other than one raised before the request left cabal (a read timeout at `CABAL_DISPATCH_TIMEOUT_S`, a dropped connection), cabal sends the agent the cancel the abort path uses (#508) before the task fails, and the error names the cancel's outcome. Before, the task failed and the agent's run went on. A refused connection or connect timeout sends no cancel; an HTTP error status from the agent is unchanged.
 
 ### Upgrading
 
 - **Database migration: the schema moves from `b4d7e2a9c615` to `c7f2a9e4b318`.** cabal applies it when it starts, so back up the database first. `a5c3e9d17b42` adds a nullable `conversations.root_budget` column (#533) and a `meter_spend.unmeasured_calls` column defaulting to 0 (#474). `c7f2a9e4b318` adds a nullable, indexed `conversations.concurrency_key` column (#535). Neither changes an existing value.
 - **`[meter] unmeasured_charge` is a new key, default 4096** (#474). It only matters with `task_budget` set or a root carrying `cabal_root_budget`; a measure-only meter charges nothing.
+- No dependency changes: `requirements-sources.txt` and the Dockerfile still pin techne 0.20.0 and liminal 0.12.0.
 
 ## [0.6.1] — 2026-12-03
 
