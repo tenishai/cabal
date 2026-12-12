@@ -88,6 +88,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.auth.jwt import AGENT_SUB_PREFIX
+from cabal.core.broker.bookkeeping import concurrency_key_of
 from cabal.core.db import open_session
 from cabal.core.models import Conversation, Event, TaskSubscription, TaskWait
 from cabal.core.scheduler import task_visible
@@ -217,6 +218,8 @@ async def book(
                 result_json=continuation.model_dump(by_alias=True, exclude_none=True),
                 not_before=until,
                 schedule_json=claims,
+                concurrency_key=concurrency_key_of(continuation),
+                created_at=now,  # sub-second, as the Bookkeeper writes it (issue 535)
             )
         )
         session.add(

@@ -145,6 +145,10 @@ class Conversation(Base):
     # tree (`cabal_root_budget`): the meter refuses a model call once the
     # `meter_spend` rows charged to this root reach it. Set only on a root.
     root_budget: Mapped[int | None] = mapped_column(Integer)
+    # cabal issue 535 — an operator's `cabal_concurrency_key`: at most one task
+    # with a given key is `submitted`, `working` or `input-required` at a time.
+    # A detached dispatch whose key is held waits as a `scheduled` row.
+    concurrency_key: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )
@@ -173,6 +177,13 @@ class Conversation(Base):
             "parent_task_id",
             sqlite_where=text("parent_task_id IS NOT NULL"),
             postgresql_where=text("parent_task_id IS NOT NULL"),
+        ),
+        Index(
+            "idx_conversations_concurrency_key",
+            "concurrency_key",
+            "state",
+            sqlite_where=text("concurrency_key IS NOT NULL"),
+            postgresql_where=text("concurrency_key IS NOT NULL"),
         ),
     )
 

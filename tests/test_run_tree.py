@@ -217,7 +217,7 @@ async def test_bad_operator_keys_are_refused(
 
 def test_operator_keys_survive_the_filter_only_for_the_operator() -> None:
     sent = {"cabal_parent_task": "p", "cabal_root_budget": 5, "cabal_token_budget": 9}
-    assert OPERATOR_DECLARED == {"cabal_parent_task", "cabal_root_budget"}
+    assert OPERATOR_DECLARED == {"cabal_parent_task", "cabal_root_budget", "cabal_concurrency_key"}
     assert inbound_metadata(sent) == {}
     assert inbound_metadata(sent, operator=True) == {"cabal_parent_task": "p", "cabal_root_budget": 5}
 

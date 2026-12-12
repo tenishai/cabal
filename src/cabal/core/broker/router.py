@@ -35,7 +35,7 @@ from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.abort import KIND_DISPATCH, AbortCoordinator, TaskAborted
 from cabal.core.auth.jwt import JWTError, verify
 from cabal.core.auth.revocations import RevocationList, refusal
-from cabal.core.broker.bookkeeping import Bookkeeper
+from cabal.core.broker.bookkeeping import Bookkeeper, concurrency_key_of
 from cabal.core.broker.waiting import handle_waiting
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.bulletin.store import AgentRow
@@ -95,6 +95,25 @@ class TaskAlreadyRunning(DispatchError):
     A client's retry with the same id while the first run is going. Refused
     before anything is written; /a2a/tasks answers 409, since retrying the
     same id can't succeed until the first run ends."""
+
+
+class ConcurrencyKeyHeld(DispatchError):
+    """Another task holds this task's `cabal_concurrency_key` (issue 535).
+
+    Raised by a start before anything is written. A blocking or streaming
+    door refuses the dispatch (409 on /a2a/tasks, ERROR_CONCURRENCY_KEY_HELD
+    on JSON-RPC, UnsupportedOperation on v1); a detached one stores it as a
+    `scheduled` row instead, and the Scheduler puts a claimed row back. Every
+    caller catches it BEFORE DispatchError."""
+
+    def __init__(self, key: str, holder: str) -> None:
+        super().__init__(
+            f"concurrency key {key!r} is held by task {holder}; a task with this key "
+            "starts only once that one has ended. Send with returnImmediately (cbl dispatch "
+            "--detach) to queue behind it"
+        )
+        self.key = key
+        self.holder = holder
 
 
 class CallerJWTError(DispatchError):
@@ -259,6 +278,10 @@ class DispatchRouter:
         #: the hop token lasts five minutes and a task may run for hours. Set by
         #: the app; None (a bare router in tests) reuses the hop token.
         self.cancel_token: Callable[[DispatchContext], Awaitable[str]] | None = None
+        #: Held from a keyed start's check until its row is written (issue
+        #: 535), so two starts with one `cabal_concurrency_key` can't both pass.
+        #: One cabal process per database, as `fail_interrupted` assumes.
+        self._key_lock = asyncio.Lock()
 
     @property
     def abort_coordinator(self) -> AbortCoordinator:
@@ -279,6 +302,29 @@ class DispatchRouter:
                 "cabal is draining before a restart and isn't starting new work; "
                 "retry after it restarts"
             )
+
+    @contextlib.asynccontextmanager
+    async def _key_guard(self, task: Task, *, queued: bool = True) -> AsyncIterator[None]:
+        """Around a start's row write: for a task with a `cabal_concurrency_key`
+        (issue 535), raise ConcurrencyKeyHeld if another task holds the key, and
+        hold `_key_lock` until the row (state `submitted`, which holds the key)
+        is written. A task without a key passes straight through.
+
+        `queued` (a start through a door) also defers to a due `scheduled` row
+        with the key (`scheduler.key_holder`). The Scheduler's own start passes
+        False: the row it claimed is first of its key among the due rows."""
+        key = concurrency_key_of(task)
+        if key is None:
+            yield
+            return
+        from cabal.core.scheduler import key_holder
+
+        async with self._key_lock:
+            holder = await key_holder(self._sessionmaker, key, exclude=task.id, queued=queued)
+            if holder is not None:
+                log.info("dispatch.refused_key_held", task_id=task.id, key=key, holder=holder)
+                raise ConcurrencyKeyHeld(key, holder)
+            yield
 
     def _track(
         self, task: Task, ctx: DispatchContext, *, detached: bool = False, streaming: bool = False
@@ -441,12 +487,13 @@ class DispatchRouter:
         # that starts while the row is being written must still see it.
         entry = self._track(task, ctx, detached=detached)
         try:
-            # cabal#11 — register this invocation in the AbortGraph. Parent comes
-            # from cabal_parent_task (set by Mason fan-out); top-level tasks have none.
-            self._abort.register(
-                task.id, parent_id=task.metadata.get("cabal_parent_task"), kind=KIND_DISPATCH
-            )
-            await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
+            async with self._key_guard(task, queued=not scheduled):
+                # cabal#11 — register this invocation in the AbortGraph. Parent comes
+                # from cabal_parent_task (set by Mason fan-out); top-level tasks have none.
+                self._abort.register(
+                    task.id, parent_id=task.metadata.get("cabal_parent_task"), kind=KIND_DISPATCH
+                )
+                await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
 
             is_session_root = "cabal_session_started" not in task.metadata
             if is_session_root:
@@ -730,7 +777,10 @@ class DispatchRouter:
         # hook. It also contradicted this method's own docstring promise of
         # "Conversation/Event bookkeeping".
         task = _ensure_trace(task)
-        await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
+        # Issue 535: a held key refuses the stream before anything is written,
+        # like the structural refusals above.
+        async with self._key_guard(task):
+            await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
 
         if self._input_guardrails:
             guard_ctx = GuardrailContext(
