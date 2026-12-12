@@ -9,6 +9,9 @@ path skips is the network layer.
 A task's `cabal_concurrency_key` (issue 535) is written to its row's
 `concurrency_key` when the row is created, by `on_dispatch_start` and
 `on_dispatch_scheduled`. A scheduled row keeps the key it was written with.
+Both set `created_at` here, to the microsecond, rather than leave it to the
+server default, which is whole seconds on SQLite: the Scheduler starts same-key
+rows in `created_at` order, and two tasks are often submitted in one second.
 """
 
 from __future__ import annotations
@@ -168,6 +171,7 @@ class Bookkeeper:
                         state=task.status.state,
                         cabal_escalated_from=task.metadata.get("cabal_escalated_from"),
                         concurrency_key=concurrency_key_of(task),
+                        created_at=datetime.now(UTC),
                     )
                 )
             session.add(
@@ -232,6 +236,7 @@ class Bookkeeper:
                     schedule_json=claims,
                     target_group=target_group,
                     concurrency_key=concurrency_key_of(task),
+                    created_at=datetime.now(UTC),
                 )
             )
             session.add(

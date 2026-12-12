@@ -218,6 +218,69 @@ async def test_a_newer_same_key_row_waits_behind_an_older_one_whose_agent_is_bus
     await _until_state(sapp, newer, "completed")
 
 
+class _Asks(_Gated):
+    """An `echo` whose first turn on each task stops with a question; later
+    turns wait for the test, as `_Gated` does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: set[str] = set()
+
+    async def handle_task(self, task: Task) -> Task:
+        if task.id not in self.asked:
+            self.asked.add(task.id)
+            return Task(
+                id=task.id,
+                contextId=task.context_id,
+                status=TaskStatus(
+                    state="input-required", message=Message(role="agent", parts=[TextPart(text="plan A or B?")])
+                ),
+                metadata={},
+            )
+        return await super().handle_task(task)
+
+
+@pytest.mark.asyncio
+async def test_an_answered_holder_starts_before_the_task_queued_behind_it(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    """The asking worker's checkout may be half-edited, so the answered task
+    must go before a newer same-key task, which waits until it ends."""
+    scheduler = app.state.scheduler
+    await scheduler.stop()  # this test's ticks only
+    asks = _Asks()
+    app.state.dispatch_router.register_local(asks)
+    operator = await _operator(app)
+    holder = _task_id(await _v1(client, operator, {"cabal_concurrency_key": KEY}))
+    await _until_state(app, holder, "input-required")
+    waiter = _task_id(await _v1(client, operator, {"cabal_concurrency_key": KEY}))
+    assert (await _row(app, waiter)).state == "scheduled"
+    assert await scheduler.tick() == 0  # the question keeps the key
+    asks.asked.add(waiter)  # the waiter's turn won't ask
+    scheduler._wake.clear()
+    r = await client.post(
+        "/agents/echo/a2a",
+        json={"jsonrpc": "2.0", "id": 9, "method": "SendMessage", "params": {"message": {
+            "messageId": "a-1", "role": "ROLE_USER", "taskId": holder, "parts": [{"text": "plan B"}]}}},
+        headers={"A2A-Version": "1.0", "Authorization": f"Bearer {operator}"},
+    )
+    assert "result" in r.json(), r.text
+    assert (await _row(app, holder)).state == "scheduled"
+    assert scheduler._wake.is_set()  # the answer asked for a tick
+    # Both are due and the key is free; the holder was submitted first.
+    assert await scheduler.tick() == 1
+    await _until_state(app, holder, "working")
+    assert (await _row(app, waiter)).state == "scheduled"
+    assert await scheduler.tick() == 0
+    asks.finish(holder)
+    await _until_state(app, holder, "completed")
+    assert await scheduler.tick() == 1
+    await _until_state(app, waiter, "working")
+    assert asks.started == [holder, waiter]
+    asks.finish(waiter)
+    await _until_state(app, waiter, "completed")
+
+
 @pytest.mark.asyncio
 async def test_a_scheduled_start_that_loses_the_key_waits_again(
     app: FastAPI, client: AsyncClient, monkeypatch: pytest.MonkeyPatch

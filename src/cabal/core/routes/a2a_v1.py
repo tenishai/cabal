@@ -896,6 +896,11 @@ async def _answer_task(
         "dispatch.group_answered" if group is not None else "dispatch.answered",
         task_id=row.task_id, group=group, asked_by=asker, round=rounds,
     )
+    # Issue 535: the answered task released its key by leaving input-required,
+    # and goes first among the rows waiting on it. Tick now, not at the next poll.
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if row.concurrency_key is not None and scheduler is not None:
+        scheduler.wake()
     refreshed = await _load_row(request, row.task_id)
     assert refreshed is not None
     return _result(request_id, {"task": _row_to_v1(refreshed)})

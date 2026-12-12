@@ -29,10 +29,12 @@ once it runs.
   read from the conversations table, not the running list: an
   `input-required` task has left the running list but still holds its key).
   Later rows can still start. Same-key rows start oldest first, and a key
-  claimed in a tick counts as held for the rest of it. A task that ends wakes
-  the loop (`key_released`) when the last scan left a keyed row waiting; an
-  answered `input-required` task, which becomes `scheduled` and so releases
-  its key, is picked up at the next poll.
+  Same-key rows start in the order they were first submitted (`created_at`),
+  and a key claimed in a tick counts as held for the rest of it. An answered
+  `input-required` task becomes `scheduled` again under the same row, so its
+  `created_at` puts it ahead of every same-key task that queued while it held
+  the key, and the answer wakes the loop. A task that ends wakes the loop
+  (`key_released`) when the last scan left a keyed row waiting.
 
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `cabal.schedule_poll_seconds`, or at once
@@ -314,10 +316,11 @@ class Scheduler:
         skipped, and later rows can still start. A row for a serial agent
         (issue 507) is skipped the same way while that agent is busy, and a
         row whose concurrency key (issue 535) is held, by a live task or by a
-        key in `claimed_keys` (claimed earlier in this tick). Rows come
-        oldest first, and a keyed row skipped for a busy agent or group still
-        holds its key against newer rows in the scan, so same-key rows start
-        in order."""
+        key in `claimed_keys` (claimed earlier in this tick). Same-key rows
+        start in the order they were first submitted (`created_at`, not
+        `not_before`): an answered task keeps its place ahead of the tasks
+        that queued behind it, and a newer row waits even while the oldest is
+        passed over for a busy agent or group."""
         from cabal.core.bulletin import store as bulletin_store
 
         serial = serial_agents(self._state)
@@ -331,7 +334,19 @@ class Scheduler:
                 )
             ).scalars().all()
             held: set[str] = set(claimed_keys or ())
-            if any(row.concurrency_key for row in candidates):
+            # The first-submitted due row of each key (issue 535): by created_at,
+            # which an answer (issue 145) leaves alone, so an answered task goes
+            # before the same-key tasks that queued behind it.
+            first_of_key: dict[str, Conversation] = {}
+            for row in candidates:
+                if row.concurrency_key is None:
+                    continue
+                first = first_of_key.get(row.concurrency_key)
+                if first is None or (_aware(row.created_at), row.task_id) < (
+                    _aware(first.created_at), first.task_id
+                ):
+                    first_of_key[row.concurrency_key] = row
+            if first_of_key:
                 held |= await held_keys(session)
             skipped_key = False
             for row in candidates:
@@ -341,10 +356,12 @@ class Scheduler:
                     log.debug("schedule.key_held", task_id=row.task_id, key=row.concurrency_key)
                     skipped_key = True
                     continue
-                if row.concurrency_key is not None:
-                    # Started or passed over (agent or group busy), it goes
-                    # first: a newer row with its key waits behind it.
-                    held.add(row.concurrency_key)
+                if row.concurrency_key is not None and first_of_key[row.concurrency_key] is not row:
+                    # An older row with this key goes first, even one passed
+                    # over below for a busy agent or group.
+                    log.debug("schedule.key_queued", task_id=row.task_id, key=row.concurrency_key)
+                    skipped_key = True
+                    continue
                 if row.target_group is None and row.target_agent in serial and row.target_agent in busy:
                     log.debug("schedule.agent_busy", task_id=row.task_id, target=row.target_agent)
                     continue

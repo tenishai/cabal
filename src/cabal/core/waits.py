@@ -219,6 +219,7 @@ async def book(
                 not_before=until,
                 schedule_json=claims,
                 concurrency_key=concurrency_key_of(continuation),
+                created_at=now,  # sub-second, as the Bookkeeper writes it (issue 535)
             )
         )
         session.add(
