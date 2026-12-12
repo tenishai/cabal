@@ -991,7 +991,8 @@ def tasks_cmd(
         True, "--running/--no-running", help="List the tasks running now (the default)."
     ),
     scheduled: bool = typer.Option(
-        False, "--scheduled", help="List the tasks waiting for their start time instead."
+        False, "--scheduled",
+        help="List the tasks waiting to start (a start time, a busy agent or group, a held concurrency key) instead.",
     ),
     tree: str | None = typer.Option(
         None, "--tree", metavar="TASK_ID",
@@ -1037,7 +1038,7 @@ def tasks_cmd(
         if not rows:
             typer.echo("(no tasks scheduled)")
             return
-        header = f"{'TASK':<36} {'AGENT':<22} {'STARTS':<26} CALLER"
+        header = f"{'TASK':<36} {'AGENT':<22} {'STARTS':<26} {'KEY':<24} CALLER"
         typer.echo(header)
         typer.echo("-" * len(header))
         for r in rows:
@@ -1045,6 +1046,7 @@ def tasks_cmd(
                 f"{r['task_id']:<36.36} "
                 f"{('group:' + r['target_group']) if r.get('target_group') else r['target_agent']:<22.22} "
                 f"{(r.get('not_before') or '?'):<26.26} "
+                f"{(r.get('concurrency_key') or '-'):<24.24} "
                 f"{r.get('caller_agent') or '-'}"
             )
         return

@@ -13,6 +13,13 @@ cabal has a `conversations` row for, and `cabal_root_budget`, a token budget for
 task's whole tree that the meter enforces. `operator_tree` checks them, and every door
 refuses a dispatch whose keys don't pass rather than dropping them: an operator who names
 a parent or a budget is relying on it. From any other caller both are still dropped.
+
+`cabal_concurrency_key` (issue 535) is operator-only on the same terms: a string naming a
+piece of work (ergon sets the PR, `techne-next#241`) of which at most one task may be live.
+It is written to `conversations.concurrency_key`; while another task with the same key is
+`submitted`, `working` or `input-required`, a detached dispatch waits as a `scheduled` row
+and a blocking one is refused (`router.ConcurrencyKeyHeld`). From any other caller it is
+dropped, so a non-operator task never waits on a key.
 """
 
 from __future__ import annotations
@@ -37,7 +44,11 @@ CALLER_DECLARED = frozenset({"cabal_delegation_depth", "cabal_trace_id", "cabal_
 #: The `cabal_*` keys only an operator-scope token may declare (issue 533). A run's
 #: dispatcher (`ergon run`, ergon's ledger) holds an operator token and uses them to keep
 #: every task of a run in one tree with one budget.
-OPERATOR_DECLARED = frozenset({"cabal_parent_task", "cabal_root_budget"})
+#: `cabal_concurrency_key` (issue 535) lets one run hold one live task per piece of work.
+OPERATOR_DECLARED = frozenset({"cabal_parent_task", "cabal_root_budget", "cabal_concurrency_key"})
+
+#: Longest `cabal_concurrency_key` accepted: a repo and PR number fit many times over.
+CONCURRENCY_KEY_MAX = 200
 
 
 def inbound_metadata(metadata: dict[str, Any] | None, *, operator: bool = False) -> dict[str, Any]:
@@ -61,21 +72,25 @@ def inbound_metadata(metadata: dict[str, Any] | None, *, operator: bool = False)
 
 
 class TreeRefused(ValueError):
-    """An operator's `cabal_parent_task` or `cabal_root_budget` can't be honoured. The
-    door answers it as a bad request, in its own wire form."""
+    """An operator's `cabal_parent_task`, `cabal_root_budget` or `cabal_concurrency_key`
+    can't be honoured. The door answers it as a bad request, in its own wire form."""
 
 
 @dataclass(frozen=True)
 class Tree:
     """Where an operator's dispatch goes in the task tree (issue 533): the task it is
     recorded under (`conversations.parent_task_id`), and the budget it gets as a root
-    (`conversations.root_budget`)."""
+    (`conversations.root_budget`). `concurrency_key` (issue 535) is checked here with
+    them; it stays in the task's metadata, which is where the router and the
+    Bookkeeper read it, so it needs no staging."""
 
     parent: str | None = None
     root_budget: int | None = None
+    concurrency_key: str | None = None
 
     @property
     def empty(self) -> bool:
+        """Nothing to stage on the task's row (`Bookkeeper.stage`)."""
         return self.parent is None and self.root_budget is None
 
 
@@ -88,7 +103,8 @@ async def operator_tree(
     `cabal_parent_task` must name a task with a `conversations` row: a parent cabal never
     recorded would put the task in a tree no read can find. `cabal_root_budget` must be a
     positive integer, and only on a root: the meter reads a budget from the root's row
-    alone, so one on a task with a parent would be ignored."""
+    alone, so one on a task with a parent would be ignored. `cabal_concurrency_key` must
+    be a non-empty string of at most CONCURRENCY_KEY_MAX characters."""
     if not operator:
         return Tree()
     from cabal.core.db import open_session
@@ -96,6 +112,11 @@ async def operator_tree(
 
     parent = metadata.get("cabal_parent_task")
     budget = metadata.get("cabal_root_budget")
+    key = metadata.get("cabal_concurrency_key")
+    if key is not None and (not isinstance(key, str) or not key.strip() or len(key) > CONCURRENCY_KEY_MAX):
+        raise TreeRefused(
+            f"cabal_concurrency_key must be a non-empty string of at most {CONCURRENCY_KEY_MAX} characters"
+        )
     if parent is not None:
         if not isinstance(parent, str) or not parent:
             raise TreeRefused("cabal_parent_task must be a task id")
@@ -107,4 +128,4 @@ async def operator_tree(
             raise TreeRefused("cabal_root_budget must be a positive integer (input + output tokens)")
         if parent is not None:
             raise TreeRefused("cabal_root_budget is for a root task; this one has cabal_parent_task")
-    return Tree(parent=parent, root_budget=budget)
+    return Tree(parent=parent, root_budget=budget, concurrency_key=key)

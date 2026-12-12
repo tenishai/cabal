@@ -24,6 +24,16 @@ once it runs.
   claimed at the start (`waits.on_start`), whatever its tasks' state. Either
   way the follow-up's message says why it woke.
 
+- A row with a `concurrency_key` (issue 535) is skipped while another task
+  with that key is `submitted`, `working` or `input-required` (`held_keys`,
+  read from the conversations table, not the running list: an
+  `input-required` task has left the running list but still holds its key).
+  Later rows can still start. Same-key rows start oldest first, and a key
+  claimed in a tick counts as held for the rest of it. A task that ends wakes
+  the loop (`key_released`) when the last scan left a keyed row waiting; an
+  answered `input-required` task, which becomes `scheduled` and so releases
+  its key, is picked up at the next poll.
+
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `cabal.schedule_poll_seconds`, or at once
           when a fired wait pokes it
@@ -72,6 +82,39 @@ def serial_busy(app_state: Any, agent: str) -> str | None:
         return None
     running = [t.task_id for t in app_state.dispatch_router.running.list() if t.target_agent == agent]
     return running[0] if running else None
+
+
+#: The states in which a task holds its `concurrency_key` (issue 535). The design
+#: names `working` and `input-required`; `submitted` is the moment between a
+#: start's row write and the persona call, and counts so two starts can't both
+#: pass the check in that window.
+KEY_HOLDING_STATES = ("submitted", "working", "input-required")
+
+
+async def held_keys(session: AsyncSession) -> set[str]:
+    """Every `concurrency_key` some task holds now (issue 535)."""
+    rows = await session.execute(
+        select(Conversation.concurrency_key)
+        .where(
+            Conversation.concurrency_key.is_not(None),
+            Conversation.state.in_(KEY_HOLDING_STATES),
+        )
+        .distinct()
+    )
+    return {key for (key,) in rows if key}
+
+
+async def key_holder(
+    sessionmaker: async_sessionmaker[AsyncSession], key: str, *, exclude: str | None = None
+) -> str | None:
+    """The id of a task other than `exclude` that holds `key` (issue 535), or None."""
+    async with open_session(sessionmaker) as session:
+        query = select(Conversation.task_id).where(
+            Conversation.concurrency_key == key, Conversation.state.in_(KEY_HOLDING_STATES)
+        )
+        if exclude is not None:
+            query = query.where(Conversation.task_id != exclude)
+        return (await session.execute(query.order_by(Conversation.created_at).limit(1))).scalar()
 
 
 def task_visible(
@@ -209,12 +252,24 @@ class Scheduler:
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
+        #: Whether the last scan skipped a row because its concurrency key was
+        #: held (issue 535): only then does a task's end wake the loop. True
+        #: until the first full scan, which may find such rows from before a restart.
+        self._key_waiting = True
 
     def wake(self) -> None:
         """Tick now rather than at the next poll: a task was queued for a serial
         agent, or a task ended and may have freed one (issue 507). The same
         event as `poke()`, under the name issue 507's callers use."""
         self._wake.set()
+
+    def key_released(self, task_id: str) -> None:
+        """A Bookkeeper `on_end` listener (issue 535): `task_id` may have ended
+        and freed its concurrency key. Ticks now when a keyed row is waiting;
+        otherwise does nothing, so unkeyed work ticks as before."""
+        if self._key_waiting:
+            log.debug("schedule.key_released", task_id=task_id)
+            self.wake()
 
     async def start(self) -> None:
         if self._task is not None:
@@ -247,7 +302,9 @@ class Scheduler:
         483) and its follow-up is due. A poke during a tick runs one more."""
         self._wake.set()
 
-    async def _claim_next(self, now: datetime, busy: set[str]) -> tuple[Conversation, str | None] | None:
+    async def _claim_next(
+        self, now: datetime, busy: set[str], claimed_keys: set[str] | None = None
+    ) -> tuple[Conversation, str | None] | None:
         """The oldest due row it can start, moved to `submitted` by this call,
         with why it must fail instead (or None); or None when there is none.
 
@@ -255,7 +312,12 @@ class Scheduler:
         is registered and has nothing running (`busy`); the claim moves the
         row's target to that member. While every member is busy it is
         skipped, and later rows can still start. A row for a serial agent
-        (issue 507) is skipped the same way while that agent is busy."""
+        (issue 507) is skipped the same way while that agent is busy, and a
+        row whose concurrency key (issue 535) is held, by a live task or by a
+        key in `claimed_keys` (claimed earlier in this tick). Rows come
+        oldest first, and a keyed row skipped for a busy agent or group still
+        holds its key against newer rows in the scan, so same-key rows start
+        in order."""
         from cabal.core.bulletin import store as bulletin_store
 
         serial = serial_agents(self._state)
@@ -268,9 +330,21 @@ class Scheduler:
                     .limit(200)
                 )
             ).scalars().all()
+            held: set[str] = set(claimed_keys or ())
+            if any(row.concurrency_key for row in candidates):
+                held |= await held_keys(session)
+            skipped_key = False
             for row in candidates:
                 values: dict[str, Any] = {"state": "submitted", "updated_at": datetime.now(UTC)}
                 problem: str | None = None
+                if row.concurrency_key is not None and row.concurrency_key in held:
+                    log.debug("schedule.key_held", task_id=row.task_id, key=row.concurrency_key)
+                    skipped_key = True
+                    continue
+                if row.concurrency_key is not None:
+                    # Started or passed over (agent or group busy), it goes
+                    # first: a newer row with its key waits behind it.
+                    held.add(row.concurrency_key)
                 if row.target_group is None and row.target_agent in serial and row.target_agent in busy:
                     log.debug("schedule.agent_busy", task_id=row.task_id, target=row.target_agent)
                     continue
@@ -304,7 +378,10 @@ class Scheduler:
                 if claimed.rowcount == 1:
                     # The ORM update syncs `row` (synchronize_session), so a group
                     # row now carries the member it starts on.
+                    if skipped_key:
+                        self._key_waiting = True
                     return row, problem
+        self._key_waiting = skipped_key
         return None
 
     async def _fail(self, row: Conversation, why: str) -> None:
@@ -328,7 +405,7 @@ class Scheduler:
     async def tick(self, now: datetime | None = None) -> int:
         """Start the due rows there is room for. Returns how many started."""
         from cabal.core import waits
-        from cabal.core.broker.router import DispatchError, DrainingError
+        from cabal.core.broker.router import ConcurrencyKeyHeld, DispatchError, DrainingError
         from cabal.core.routes._dispatch_auth import DispatchRefusal, scheduled_dispatch_token
 
         router = self._state.dispatch_router
@@ -336,15 +413,20 @@ class Scheduler:
         if router.running.draining:
             return 0
         started = 0
+        # Keys claimed in this tick (issue 535): two due rows with one key
+        # can't both start, whatever the database shows between the claims.
+        claimed_keys: set[str] = set()
         while True:
             current = now or datetime.now(UTC)
             if not detached.try_reserve():
                 break
-            claimed = await self._claim_next(current, router.running.busy_agents())
+            claimed = await self._claim_next(current, router.running.busy_agents(), claimed_keys)
             if claimed is None:
                 detached.release()
                 break
             row, problem = claimed
+            if row.concurrency_key is not None:
+                claimed_keys.add(row.concurrency_key)
             if problem is not None:
                 detached.release()
                 await self._fail(row, problem)
@@ -372,6 +454,14 @@ class Scheduler:
                 detached.release()
                 await self._unclaim(row)
                 break
+            except ConcurrencyKeyHeld as exc:
+                # A door started a task with this key between the claim and
+                # this start (issue 535): the row waits again for the key.
+                detached.release()
+                await self._unclaim(row)
+                self._key_waiting = True
+                log.info("schedule.key_taken", task_id=row.task_id, key=exc.key, holder=exc.holder)
+                continue
             except DispatchError as exc:
                 detached.release()
                 await self._fail(row, str(exc))

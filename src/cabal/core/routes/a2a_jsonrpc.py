@@ -25,6 +25,7 @@ from sqlalchemy import select
 from cabal.core.a2a.inbound import Tree, TreeRefused
 from cabal.core.a2a.jsonrpc import (
     ERROR_AGENT_NOT_FOUND,
+    ERROR_CONCURRENCY_KEY_HELD,
     ERROR_DRAINING,
     ERROR_FORBIDDEN,
     ERROR_INTERNAL,
@@ -46,6 +47,7 @@ from cabal.core.broker.bookkeeping import Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
+    ConcurrencyKeyHeld,
     ConfigurationError,
     DispatchError,
     DrainingError,
@@ -341,6 +343,9 @@ async def _stream_task_events(
     except DrainingError as exc:  # before DispatchError, its base (issue 405)
         yield _sse_event("error", {"jsonrpc": "2.0", "id": request_id, "error": {"code": ERROR_DRAINING, "message": str(exc), "partial_text": full_text}})
         return
+    except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
+        yield _sse_event("error", {"jsonrpc": "2.0", "id": request_id, "error": {"code": ERROR_CONCURRENCY_KEY_HELD, "message": str(exc), "partial_text": full_text}})
+        return
     except DispatchError as exc:
         yield _sse_event(
             "error",
@@ -474,6 +479,8 @@ async def _message_send(
         return make_error_response(id=rpc_req.id, code=ERROR_FORBIDDEN, message=str(exc))
     except DrainingError as exc:  # before DispatchError, its base (issue 405)
         return make_error_response(id=rpc_req.id, code=ERROR_DRAINING, message=str(exc))
+    except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
+        return make_error_response(id=rpc_req.id, code=ERROR_CONCURRENCY_KEY_HELD, message=str(exc))
     except DispatchError as exc:
         return make_error_response(id=rpc_req.id, code=ERROR_INTERNAL, message=str(exc))
     finally:

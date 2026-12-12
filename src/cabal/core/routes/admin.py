@@ -694,6 +694,8 @@ async def list_scheduled_tasks(
                 "created_at": r.created_at.isoformat() if r.created_at else None,
                 # cabal issue 423: a group task, which starts on the first idle member.
                 "target_group": r.target_group,
+                # cabal issue 535: starts only while no other task holds this key.
+                "concurrency_key": r.concurrency_key,
             }
             for r in rows
         ]

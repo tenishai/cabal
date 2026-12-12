@@ -863,6 +863,11 @@ def create_app(
         dispatch_router.running.on_remove.append(
             lambda t: scheduler.wake() if t.target_agent in serial_agents(_app.state) else None
         )
+        # A task that ends may free its concurrency key (issue 535). Its end is
+        # announced through the Bookkeeper's on_end on every path: success,
+        # failure, a cancel of a running or an input-required task, a
+        # scheduled start that fails. The Scheduler ticks only if a keyed row waits.
+        bookkeeper.on_end.append(scheduler.key_released)
 
         # Push notifications (issue 482): every end-state write announces the
         # task through the Bookkeeper's on_end, and a task leaving the running

@@ -31,6 +31,10 @@ ERROR_FORBIDDEN = -32002
 ERROR_AGENT_NOT_FOUND = -32003
 # cabal is draining before a restart (issue 405): retry after it restarts.
 ERROR_DRAINING = -32004
+# Another task holds the dispatch's `cabal_concurrency_key` (issue 535). message/send
+# and message/stream can't wait for it: retry once that task has ended, or send
+# through A2A v1.0 SendMessage with returnImmediately to queue behind it.
+ERROR_CONCURRENCY_KEY_HELD = -32005
 
 
 class _Open(BaseModel):

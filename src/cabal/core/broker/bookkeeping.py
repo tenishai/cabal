@@ -5,6 +5,10 @@ just like the HTTP path does. That keeps the audit trail uniform across
 modes: both write a conversation row at dispatch_start, both append events
 on success/failure, both fire lifecycle hooks. The only thing the in-process
 path skips is the network layer.
+
+A task's `cabal_concurrency_key` (issue 535) is written to its row's
+`concurrency_key` when the row is created, by `on_dispatch_start` and
+`on_dispatch_scheduled`. A scheduled row keeps the key it was written with.
 """
 
 from __future__ import annotations
@@ -25,6 +29,14 @@ from cabal.core.models import Conversation, Event
 from cabal.core.observability.event_bus import EventBus
 
 log = structlog.get_logger(__name__)
+
+
+def concurrency_key_of(task: Task) -> str | None:
+    """The task's `cabal_concurrency_key` (issue 535), or None. Only an operator's
+    dispatch keeps it past the door (`a2a/inbound.py`), which checked it is a
+    non-empty string; anything else here is treated as no key."""
+    key = task.metadata.get("cabal_concurrency_key")
+    return key if isinstance(key, str) and key else None
 
 
 @dataclass(frozen=True)
@@ -155,6 +167,7 @@ class Bookkeeper:
                         caller_agent=caller_agent,
                         state=task.status.state,
                         cabal_escalated_from=task.metadata.get("cabal_escalated_from"),
+                        concurrency_key=concurrency_key_of(task),
                     )
                 )
             session.add(
@@ -218,6 +231,7 @@ class Bookkeeper:
                     not_before=not_before,
                     schedule_json=claims,
                     target_group=target_group,
+                    concurrency_key=concurrency_key_of(task),
                 )
             )
             session.add(

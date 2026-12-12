@@ -111,6 +111,7 @@ from cabal.core.broker.bookkeeping import Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
+    ConcurrencyKeyHeld,
     ConfigurationError,
     DispatchError,
     DrainingError,
@@ -131,6 +132,7 @@ from cabal.core.scheduler import (
     announce_end,
     cancel_scheduled,
     group_members,
+    key_holder,
     parse_not_before,
     serial_agents,
     serial_busy,
@@ -475,6 +477,25 @@ async def _send_message(
         metadata, tree = await inbound_tree(request, raw_token, req.metadata)
     except TreeRefused as exc:
         return _params_error(request_id, str(exc))
+    # Issue 535: an operator's concurrency key. While another task holds it, a
+    # detached task waits as a scheduled row due now (the Scheduler starts it
+    # once the key is free) and a blocking one is refused. A task already going
+    # to the Scheduler (a start time, a group, a serial agent) waits there.
+    queued_key = False
+    if tree.concurrency_key is not None and not_before is None:
+        holder = await key_holder(request.app.state.sessionmaker, tree.concurrency_key)
+        if holder is not None:
+            if cfg is not None and cfg.return_immediately:
+                not_before = datetime.now(UTC)
+                queued_key = True
+            else:
+                return _error(
+                    request_id,
+                    a2a_error(
+                        UNSUPPORTED_OPERATION,
+                        message=str(ConcurrencyKeyHeld(tree.concurrency_key, holder)),
+                    ),
+                )
     # The task the caller is running now, if it is an agent dispatching from
     # inside one (issue 482): this task is its child. An operator's declared
     # parent (issue 533) is taken as it is.
@@ -557,18 +578,32 @@ async def _send_message(
                     not_before=not_before, claims=schedule_claims, target_group=group,
                 )
                 scheduler = getattr(request.app.state, "scheduler", None)
-                if queued_serial and scheduler is not None:  # due now: don't wait for the next poll
+                if (queued_serial or queued_key) and scheduler is not None:  # due now: don't wait for the next poll
                     scheduler.wake()
             elif detach:
                 # The start phase runs here, so auth is checked and the task's
                 # row exists before the reply; the run phase goes to the
                 # registry and the client polls GetTask (#277).
-                started, run = await request.app.state.dispatch_router.start_detached(
-                    target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
-                    caller_claims=schedule_claims,
-                )
-                detached.spawn(started.id, run)
-                response = started
+                try:
+                    started, run = await request.app.state.dispatch_router.start_detached(
+                        target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
+                        caller_claims=schedule_claims,
+                    )
+                except ConcurrencyKeyHeld:
+                    # Issue 535: another start took the key after the check
+                    # above. Nothing was written; the task waits for the key.
+                    detached.release()
+                    reserve = False
+                    response = await request.app.state.dispatch_router.schedule(
+                        target_agent=agent_name, task=task, caller_jwt=token,
+                        not_before=datetime.now(UTC), claims=schedule_claims,
+                    )
+                    scheduler = getattr(request.app.state, "scheduler", None)
+                    if scheduler is not None:
+                        scheduler.wake()
+                else:
+                    detached.spawn(started.id, run)
+                    response = started
             else:
                 response = await request.app.state.dispatch_router.dispatch(
                     target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
@@ -588,6 +623,8 @@ async def _send_message(
     except GuardrailBlocked as exc:  # before DispatchError, its base class
         raise forbidden(str(exc)) from exc
     except DrainingError as exc:  # before DispatchError too (issue 405)
+        return _error(request_id, a2a_error(UNSUPPORTED_OPERATION, message=str(exc)))
+    except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
         return _error(request_id, a2a_error(UNSUPPORTED_OPERATION, message=str(exc)))
     except DispatchError as exc:
         return _error(request_id, jsonrpc_error(INTERNAL_ERROR, str(exc)))

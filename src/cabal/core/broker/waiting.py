@@ -33,7 +33,9 @@ and stops, instead of sleeping on the clock.
   task that had already ended.
 - The continuation keeps the caller-declared keys (`cabal_delegation_depth`,
   `cabal_trace_id`): it is the same piece of work, so it runs at the same
-  delegation depth and on the same trace.
+  delegation depth and on the same trace. It keeps an operator's
+  `cabal_concurrency_key` too (issue 535), so it waits for the key like any
+  keyed scheduled row and one live task per key holds across the wait.
 """
 
 from __future__ import annotations
@@ -137,6 +139,9 @@ async def handle_waiting(
         history=history,
         metadata={
             **{k: task.metadata[k] for k in CALLER_DECLARED - {"cabal_not_before"} if k in task.metadata},
+            # One live task per key (issue 535) holds across the wait: the
+            # continuation waits for the key like any keyed scheduled row.
+            **{k: task.metadata[k] for k in ("cabal_concurrency_key",) if k in task.metadata},
             "cabal_continues": task.id,
             "cabal_wait_count": count + 1,
             "cabal_not_before": until.isoformat(),

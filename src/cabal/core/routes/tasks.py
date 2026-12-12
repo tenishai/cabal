@@ -21,7 +21,9 @@ Caller-token semantics:
 Task metadata: every `cabal_*` key a caller may not declare is dropped
 (`a2a/inbound.py`, #401). An operator-scope token may also send
 `cabal_parent_task` and `cabal_root_budget` (issue 533), which go on the
-task's row; a parent cabal has no row for is refused with 400.
+task's row; a parent cabal has no row for is refused with 400. And
+`cabal_concurrency_key` (issue 535): while another task holds the key, this
+blocking door answers 409 (`router.ConcurrencyKeyHeld`).
 
 Phase 1 surface — the A2A JSON-RPC envelope lands in Phase 2 with
 streaming + tasks/get + resubscribe.
@@ -41,6 +43,7 @@ from cabal.core.broker.bookkeeping import Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
+    ConcurrencyKeyHeld,
     DispatchError,
     DrainingError,
     GuardrailBlocked,
@@ -170,6 +173,10 @@ async def submit_task(
         ) from exc
     # A client's own task id that is still running: 409, not a server fault.
     except TaskAlreadyRunning as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # Issue 535: another task holds the operator's concurrency key. This door
+    # only blocks, so it can't wait for the key: 409, as for a busy serial agent.
+    except ConcurrencyKeyHeld as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DispatchError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
