@@ -364,6 +364,11 @@ class Scheduler:
                 ):
                     first_of_key[row.concurrency_key] = row
             if first_of_key:
+                # Set before the read, not only after the loop: a holder that
+                # ends while this read awaits must still wake the next tick,
+                # since `key_released` wakes only while this flag is set. An
+                # end before this line is in the database the read sees.
+                self._key_waiting = True
                 held |= await held_keys(session)
             skipped_key = False
             for row in candidates:
