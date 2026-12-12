@@ -532,3 +532,33 @@ def test_migration_adds_and_drops_concurrency_key(tmp_path, monkeypatch) -> None
     assert "concurrency_key" not in columns and "idx_conversations_concurrency_key" not in indexes
     command.upgrade(cfg, "head")
     assert "concurrency_key" in schema()[0]
+
+
+@pytest.mark.asyncio
+async def test_a_key_released_while_a_tick_reads_held_keys_still_wakes_the_scheduler(
+    app: FastAPI, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The holder ends after the tick has read it as holding the key, before the
+    tick finishes: the row is passed over, so the end must ask for another tick
+    rather than leave the row to the next poll."""
+    import cabal.core.scheduler as scheduler_module
+
+    scheduler = app.state.scheduler
+    await scheduler.stop()
+    await _hold(app)
+    task_id = _task_id(await _v1(client, await _operator(app), {"cabal_concurrency_key": KEY}))
+    real_held_keys = scheduler_module.held_keys
+
+    async def held_then_end(session: Any) -> set[str]:
+        held = await real_held_keys(session)
+        await _end(app, "holder", "canceled")
+        return held
+
+    monkeypatch.setattr(scheduler_module, "held_keys", held_then_end)
+    scheduler._key_waiting = False
+    scheduler._wake.clear()
+    assert await scheduler.tick() == 0
+    assert scheduler._wake.is_set()
+    monkeypatch.setattr(scheduler_module, "held_keys", real_held_keys)
+    assert await scheduler.tick() == 1
+    await _until_state(app, task_id, "completed")
