@@ -38,6 +38,20 @@ once it runs.
   its key (`key_holder(queued=True)`), so a new task can't overtake an
   answered one whose agent is busy.
 
+- Before a claimed row starts, its agent's remote endpoint gets one GET
+  (issue 531, `DispatchRouter.reachable`), sent outside the claim's session
+  and kept for the rest of the tick. Any HTTP answer is up; a failure to
+  connect is down. `local://` and in-process agents aren't probed. A row
+  whose agent is down goes back to `scheduled` with its target restored, and
+  the agent is passed over for the rest of the tick, as a busy serial agent
+  is (a group row tries its other members); a passed-over row keeps its
+  concurrency-key place. Once a row is more than
+  `cabal.schedule_agent_wait_seconds` past its `not_before` (0: no limit)
+  and its agent is still down, it fails with a reason naming the agent. The
+  time each agent was first found down is kept in memory (`agents_down`) for
+  `GET /admin/tasks/scheduled`. An agent that dies between the probe and the
+  POST still fails the task.
+
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `cabal.schedule_poll_seconds`, or at once
           when a fired wait pokes it
@@ -50,7 +64,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import structlog
 from sqlalchemy import ColumnElement, and_, or_, select, update
@@ -264,10 +278,32 @@ async def count_scheduled(sessionmaker: async_sessionmaker) -> int:
         )
 
 
+class _Claimed(NamedTuple):
+    row: Conversation
+    #: Why it must fail instead of starting, or None.
+    problem: str | None
+    #: The row's target before the claim, which rewrites a group row's (issue 531).
+    target_agent: str
+    target_generation: int | None
+
+
 class Scheduler:
-    def __init__(self, *, app_state: Any, interval_seconds: float = 15.0) -> None:
+    def __init__(
+        self,
+        *,
+        app_state: Any,
+        interval_seconds: float = 15.0,
+        agent_wait_seconds: int = 7 * 24 * 60 * 60,
+        probe_timeout_seconds: float = 2.0,
+    ) -> None:
         self._state = app_state
         self._interval = interval_seconds
+        #: Issue 531: how long past `not_before` a row waits for a down agent
+        #: (0: no limit), and the probe's timeout.
+        self._agent_wait = agent_wait_seconds
+        self._probe_timeout = probe_timeout_seconds
+        #: When each agent was first found down; cleared when it answers.
+        self._down_since: dict[str, datetime] = {}
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -275,6 +311,21 @@ class Scheduler:
         #: held (issue 535): only then does a task's end wake the loop. True
         #: until the first full scan, which may find such rows from before a restart.
         self._key_waiting = True
+
+    def agents_down(self, row: Conversation) -> list[tuple[str, datetime]]:
+        """The agents `row` waits on because they are down (issue 531), with
+        when each was first found down: its target, or for a group row every
+        member, once all of them are down. Empty when it isn't waiting on one."""
+        agents = (group_members(self._state, row.target_group) or []) if row.target_group else [row.target_agent]
+        if not agents or any(a not in self._down_since for a in agents):
+            return []
+        return [(a, self._down_since[a]) for a in agents]
+
+    def _past_wait(self, row: Conversation, now: datetime) -> bool:
+        """Whether `row` is more than `schedule_agent_wait_seconds` past its time."""
+        if self._agent_wait <= 0 or row.not_before is None:
+            return False
+        return (now - _aware(row.not_before)).total_seconds() > self._agent_wait
 
     def wake(self) -> None:
         """Tick now rather than at the next poll: a task was queued for a serial
@@ -322,8 +373,12 @@ class Scheduler:
         self._wake.set()
 
     async def _claim_next(
-        self, now: datetime, busy: set[str], claimed_keys: set[str] | None = None
-    ) -> tuple[Conversation, str | None] | None:
+        self,
+        now: datetime,
+        busy: set[str],
+        claimed_keys: set[str] | None = None,
+        down: set[str] | None = None,
+    ) -> _Claimed | None:
         """The oldest due row it can start, moved to `submitted` by this call,
         with why it must fail instead (or None); or None when there is none.
 
@@ -337,10 +392,15 @@ class Scheduler:
         start in the order they were first submitted (`created_at`, not
         `not_before`): an answered task keeps its place ahead of the tasks
         that queued behind it, and a newer row waits even while the oldest is
-        passed over for a busy agent or group."""
+        passed over for a busy agent or group.
+
+        An agent in `down` (issue 531: it didn't answer this tick's probe) is
+        passed over like a busy serial agent, and a group skips it. A row past
+        its wait bound whose agent, or every member, is down is claimed to fail."""
         from cabal.core.bulletin import store as bulletin_store
 
         serial = serial_agents(self._state)
+        down = down or set()
         async with open_session(self._state.sessionmaker) as session:
             candidates = (
                 await session.execute(
@@ -387,6 +447,14 @@ class Scheduler:
                 if row.target_group is None and row.target_agent in serial and row.target_agent in busy:
                     log.debug("schedule.agent_busy", task_id=row.task_id, target=row.target_agent)
                     continue
+                if row.target_group is None and row.target_agent in down:
+                    if not self._past_wait(row, now):
+                        log.debug("schedule.agent_down", task_id=row.task_id, target=row.target_agent)
+                        continue
+                    problem = (
+                        f"agent {row.target_agent!r} did not answer within "
+                        f"schedule_agent_wait_seconds ({self._agent_wait}s) of the start time"
+                    )
                 if row.target_group is not None:
                     members = group_members(self._state, row.target_group)
                     if not members:
@@ -399,16 +467,23 @@ class Scheduler:
                             members = [asked, *(m for m in members if m != asked)]
                         member = None
                         for name in members:
-                            if name in busy:
+                            if name in busy or name in down:
                                 continue
                             agent = await bulletin_store.get_active(session, name)
                             if agent is not None:
                                 member = agent
                                 break
-                        if member is None:
+                        if member is not None:
+                            values |= {"target_agent": member.name, "target_generation": member.generation}
+                        elif all(m in down for m in members) and self._past_wait(row, now):
+                            problem = (
+                                f"no member of group {row.target_group!r} ({', '.join(members)}) answered "
+                                f"within schedule_agent_wait_seconds ({self._agent_wait}s) of the start time"
+                            )
+                        else:
                             log.debug("schedule.group_busy", task_id=row.task_id, group=row.target_group)
                             continue
-                        values |= {"target_agent": member.name, "target_generation": member.generation}
+                original = (row.target_agent, row.target_generation)
                 claimed = await session.execute(
                     update(Conversation)
                     .where(Conversation.task_id == row.task_id, Conversation.state == SCHEDULED)
@@ -419,7 +494,7 @@ class Scheduler:
                     # row now carries the member it starts on.
                     if skipped_key:
                         self._key_waiting = True
-                    return row, problem
+                    return _Claimed(row, problem, *original)
         self._key_waiting = skipped_key
         return None
 
@@ -433,13 +508,39 @@ class Scheduler:
         if done:
             announce_end(self._state, row.task_id)
 
-    async def _unclaim(self, row: Conversation) -> None:
+    async def _unclaim(self, row: Conversation, target: tuple[str, int | None] | None = None) -> None:
+        """Put a claimed row back to `scheduled`; with `target`, restore the
+        target the claim rewrote (a group row's member, issue 531)."""
+        values: dict[str, Any] = {"state": SCHEDULED, "updated_at": datetime.now(UTC)}
+        if target is not None:
+            values |= {"target_agent": target[0], "target_generation": target[1]}
         async with open_session(self._state.sessionmaker) as session:
             await session.execute(
                 update(Conversation)
                 .where(Conversation.task_id == row.task_id, Conversation.state == "submitted")
-                .values(state=SCHEDULED, updated_at=datetime.now(UTC))
+                .values(**values)
             )
+
+    async def _probe(self, agent: str, probed: dict[str, bool | None], now: datetime) -> bool | None:
+        """Whether `agent` answers (issue 531), once per tick (`probed`).
+        The bulletin read closes before the GET goes out. None: not probed
+        (local, or no active row, which the start reports as it always has)."""
+        from cabal.core.bulletin import store as bulletin_store
+
+        if agent in probed:
+            return probed[agent]
+        async with open_session(self._state.sessionmaker) as session:
+            target = await bulletin_store.get_active(session, agent)
+        up = None
+        if target is not None:
+            up = await self._state.dispatch_router.reachable(target, self._probe_timeout)
+        probed[agent] = up
+        if up is False:
+            since = self._down_since.setdefault(agent, now)
+            log.info("schedule.agent_unreachable", agent=agent, down_since=since.isoformat())
+        elif up is True and self._down_since.pop(agent, None) is not None:
+            log.info("schedule.agent_back", agent=agent)
+        return up
 
     async def tick(self, now: datetime | None = None) -> int:
         """Start the due rows there is room for. Returns how many started."""
@@ -455,15 +556,27 @@ class Scheduler:
         # Keys claimed in this tick (issue 535): two due rows with one key
         # can't both start, whatever the database shows between the claims.
         claimed_keys: set[str] = set()
+        # Issue 531: each agent is probed once per tick; one found down is
+        # passed over for the rest of it.
+        probed: dict[str, bool | None] = {}
+        down: set[str] = set()
         while True:
             current = now or datetime.now(UTC)
             if not detached.try_reserve():
                 break
-            claimed = await self._claim_next(current, router.running.busy_agents(), claimed_keys)
+            claimed = await self._claim_next(current, router.running.busy_agents(), claimed_keys, down)
             if claimed is None:
                 detached.release()
                 break
-            row, problem = claimed
+            row, problem = claimed.row, claimed.problem
+            if problem is None and await self._probe(row.target_agent, probed, current) is False:
+                # Back to `scheduled` with its target as booked; its key stays
+                # unclaimed, and as first of its key it still holds newer rows back.
+                detached.release()
+                down.add(row.target_agent)
+                await self._unclaim(row, (claimed.target_agent, claimed.target_generation))
+                log.info("schedule.agent_down", task_id=row.task_id, target=row.target_agent)
+                continue
             if row.concurrency_key is not None:
                 claimed_keys.add(row.concurrency_key)
             if problem is not None:

@@ -6,6 +6,14 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Changed
+
+- **A booked task whose agent is down now waits instead of failing** (issue #531). Before it starts a due `scheduled` row (a `cabal_not_before` booking, an answered task, a wait's follow-up, a queued serial or keyed task), the Scheduler sends the agent's remote endpoint one GET. Any HTTP answer counts as up; a failure to connect counts as down, and the row stays `scheduled` until a later tick finds the agent up. A group task starts on a member that answers. Once a row is more than `[cabal] schedule_agent_wait_seconds` past its start time and its agent is still down, it fails with a reason naming the agent and the wait. A down agent's row keeps its place for its concurrency key. `GET /admin/tasks/scheduled` (`agents_down`) and `cbl tasks --scheduled` show a task waiting on a down agent and when that agent was first found down. In-process (`local://`) agents aren't probed. An agent that stops between the probe and the dispatch still fails the task, as before.
+
+### Upgrading
+
+- **`[cabal] schedule_agent_wait_seconds` (default 604800, 7 days; 0 means no limit) and `[cabal] schedule_probe_timeout_seconds` (default 2.0) are new keys** (#531). The first is how long past its start time a scheduled task waits for a down agent before it fails; the second is the timeout of the Scheduler's reachability GET. A booked task whose agent is down at its start time used to fail at once; it now waits up to the first.
+
 ## [0.7.0] — 2026-12-12
 
 ### Added

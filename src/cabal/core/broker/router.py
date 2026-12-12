@@ -366,6 +366,28 @@ class DispatchRouter:
         self._local.pop(name, None)
         self._capabilities.pop(name, None)
 
+    async def reachable(self, target: AgentRow, probe_timeout: float) -> bool | None:
+        """Whether `target`'s remote endpoint answers one GET within
+        `probe_timeout` seconds (issue 531), for the Scheduler to check before
+        it starts a row. Any HTTP answer, even an error status, is up; a failure to connect (`_NOT_SENT`) is down. Any
+        other transport error counts as up, so the start goes on and fails as
+        it would have. None when not probed: an in-process handler, a
+        `local://` endpoint, or no http client."""
+        if (target.name in self._local and target.kind != "federated") or target.endpoint.startswith("local://"):
+            return None
+        if self._http_client is None:
+            return None
+        try:
+            resp = await self._http_client.get(target.endpoint.rstrip("/"), timeout=probe_timeout)
+        except _NOT_SENT as exc:
+            log.debug("router.probe_down", agent=target.name, error=repr(exc))
+            return False
+        except httpx.HTTPError as exc:
+            log.debug("router.probe_error", agent=target.name, error=repr(exc))
+            return True
+        log.debug("router.probe_up", agent=target.name, status=resp.status_code)
+        return True
+
     # --- capability registry ---------------------------------------------
 
     def register_capabilities(self, agent: str, capabilities: list[str]) -> None:
