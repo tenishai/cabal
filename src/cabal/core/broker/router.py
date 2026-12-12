@@ -56,6 +56,11 @@ def _no_groups(_group: str) -> list[str] | None:
     return None
 
 
+#: Transport errors raised before the request left cabal: the agent never got the
+#: task, so there is nothing to cancel (issue 532).
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
 class DispatchError(RuntimeError):
     """Routing-layer failures: missing target, JWT invalid, transport error."""
 
@@ -1030,7 +1035,15 @@ class DispatchRouter:
                 log.warning("dispatch.remote_cancel_unconfirmed", task_id=task.id, outcome=outcome)
                 resp = await post
         except httpx.HTTPError as exc:
-            raise DispatchError(f"remote dispatch transport error: {exc}") from exc
+            # Issue 532: once the request may have reached the agent (anything but
+            # a failure to connect), the agent may be working on it. Tell it to stop
+            # before the task fails here, or its run goes on as an orphan that a
+            # later CancelTask can't reach (the task is already failed).
+            if isinstance(exc, _NOT_SENT):
+                raise DispatchError(f"remote dispatch transport error: {exc!r}") from exc
+            _, outcome = await self._cancel_remote(ctx, url, task.id, caller_jwt)
+            log.warning("dispatch.remote_failed_cancel_sent", task_id=task.id, error=repr(exc), outcome=outcome)
+            raise DispatchError(f"remote dispatch transport error: {exc!r}; {outcome}") from exc
         finally:
             # Cancelled from outside (a drain shorter than the cancel, say): the
             # request goes with it rather than running on unwatched.

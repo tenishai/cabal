@@ -10,7 +10,7 @@ import pytest
 
 from cabal.core.auth.jwt import mint
 from cabal.core.broker.bookkeeping import Bookkeeper
-from cabal.core.broker.router import DispatchContext, DispatchRouter
+from cabal.core.broker.router import DispatchContext, DispatchError, DispatchRouter
 from tests.test_broker_router import (  # noqa: F401 -- fixtures
     _sample_task,
     archivist_row,
@@ -140,3 +140,82 @@ async def test_cancelling_the_dispatch_itself_drops_the_request(
         await run
     await asyncio.wait_for(agent.cancelled.wait(), 5)
     await client.aclose()
+
+
+# ---- a failed dispatch tells the agent to stop (issue 532) --------------------------------------
+
+
+class _TimingOutAgent:
+    """An agent that takes the task and then never answers in time: the dispatch
+    POST raises `dispatch_error`; the cancel route answers `cancel_reply`."""
+
+    def __init__(self, dispatch_error: Exception, cancel_reply: httpx.Response) -> None:
+        self.dispatch_error = dispatch_error
+        self.cancel_reply = cancel_reply
+        self.seen: list[httpx.Request] = []
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        if request.url.path.endswith("/cancel"):
+            return self.cancel_reply
+        raise self.dispatch_error
+
+
+async def _dispatch_failing(sessionmaker, signing_key, jwks_provider, dispatch_error, cancel_reply):
+    agent = _TimingOutAgent(dispatch_error, cancel_reply)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(agent.handle))
+    router = DispatchRouter(
+        sessionmaker=sessionmaker, bookkeeper=Bookkeeper(sessionmaker),
+        jwks_provider=jwks_provider, http_client=client,
+    )
+    token = mint(signing_key=signing_key, sub="operator:rich", aud="archivist")
+    with pytest.raises(DispatchError) as raised:
+        await router.dispatch(target_agent="archivist", target_generation=None, task=_sample_task(), caller_jwt=token)
+    await client.aclose()
+    return agent, str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ReadTimeout("timed out"), httpx.RemoteProtocolError("Server disconnected")],
+    ids=["read-timeout", "disconnected"],
+)
+@pytest.mark.asyncio
+async def test_a_dispatch_that_fails_after_sending_cancels_the_agents_task(
+    sessionmaker, signing_key, jwks_provider, archivist_row, error
+) -> None:
+    agent, message = await _dispatch_failing(
+        sessionmaker, signing_key, jwks_provider, error,
+        httpx.Response(200, json={"id": "t-001", "status": {"state": "canceled"}}),
+    )
+    assert [r.url.path for r in agent.seen] == ["/a2a/tasks", "/a2a/tasks/t-001/cancel"]
+    assert message.startswith("remote dispatch transport error: ")
+    assert message.endswith("; archivist stopped it")
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_cancel_after_a_failed_dispatch_is_reported(
+    sessionmaker, signing_key, jwks_provider, archivist_row
+) -> None:
+    agent, message = await _dispatch_failing(
+        sessionmaker, signing_key, jwks_provider, httpx.ReadTimeout("timed out"),
+        httpx.Response(404, text="Not Found"),
+    )
+    assert agent.seen[-1].url.path == "/a2a/tasks/t-001/cancel"
+    assert "archivist did not confirm it stopped: HTTP 404" in message
+
+
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ConnectError("refused"), httpx.ConnectTimeout("connect timed out")],
+    ids=["refused", "connect-timeout"],
+)
+@pytest.mark.asyncio
+async def test_a_dispatch_that_never_connected_sends_no_cancel(
+    sessionmaker, signing_key, jwks_provider, archivist_row, error
+) -> None:
+    agent, message = await _dispatch_failing(
+        sessionmaker, signing_key, jwks_provider, error, httpx.Response(200, json={})
+    )
+    assert [r.url.path for r in agent.seen] == ["/a2a/tasks"]
+    assert message.startswith("remote dispatch transport error: ")
