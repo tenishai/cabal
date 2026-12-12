@@ -78,8 +78,8 @@ def _task_id(body: dict[str, Any]) -> str:
     return str(body["result"]["task"]["id"])
 
 
-async def _hold(app: FastAPI, task_id: str = "holder", state: str = "working") -> None:
-    await _add_row(app, task_id, state=state, concurrency_key=KEY)
+async def _hold(app: FastAPI, task_id: str = "holder", state: str = "working", **kw: Any) -> None:
+    await _add_row(app, task_id, state=state, concurrency_key=KEY, **kw)
 
 
 async def _end(app: FastAPI, task_id: str, state: str = "completed") -> None:
@@ -279,6 +279,84 @@ async def test_an_answered_holder_starts_before_the_task_queued_behind_it(
     assert asks.started == [holder, waiter]
     asks.finish(waiter)
     await _until_state(app, waiter, "completed")
+
+
+@pytest.mark.asyncio
+async def test_a_submitted_holder_blocks_a_second_start(app: FastAPI, client: AsyncClient) -> None:
+    """`submitted` is the gap between a start's row write and the persona call,
+    and a claimed scheduled row sits in it until it starts: it holds the key."""
+    await _hold(app, state="submitted")
+    operator = await _operator(app)
+    body = await _v1(client, operator, {"cabal_concurrency_key": KEY}, detach=False)
+    assert body["error"]["code"] == -32004 and "is held by task holder" in body["error"]["message"], body
+    task_id = _task_id(await _v1(client, operator, {"cabal_concurrency_key": KEY}))
+    assert (await _row(app, task_id)).state == "scheduled"
+
+
+@pytest.mark.asyncio
+async def test_a_705_continuation_keeps_the_key(app: FastAPI, client: AsyncClient) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from tests.test_waiting import _until_ended, _Waiter
+
+    until = datetime.now(UTC) + timedelta(minutes=10)  # inside the operator token's hour
+    app.state.dispatch_router.register_local(_Waiter({"condition": "build window", "until": until.isoformat()}))
+    first = _task_id(await _v1(client, await _operator(app), {"cabal_concurrency_key": KEY}))
+    nxt = (await _until_ended(app, first)).result_json["metadata"]["cabal_continued_by"]
+    row = await _row(app, nxt)
+    assert row.state == "scheduled" and row.concurrency_key == KEY
+    assert row.result_json["metadata"]["cabal_concurrency_key"] == KEY
+
+
+@pytest.mark.asyncio
+async def test_a_new_task_queues_behind_an_answered_holder_whose_agent_is_busy(
+    sapp: FastAPI, sclient: AsyncClient,  # noqa: F811 -- the fixtures imported above
+) -> None:
+    """echo is a serial agent here. H asks a question, is answered, and can't
+    start again because echo is busy. A new task N with H's key, for an idle
+    agent, must not start ahead of H: H's checkout may be half-edited."""
+    scheduler = sapp.state.scheduler
+    await scheduler.stop()  # this test's ticks only
+    asks = _Asks()
+    sapp.state.dispatch_router.register_local(asks)
+    operator = await _operator(sapp)
+    holder = _task_id(await _v1(sclient, operator, {"cabal_concurrency_key": KEY}))
+    assert await scheduler.tick() == 1  # a serial agent's task goes through the Scheduler
+    await _until_state(sapp, holder, "input-required")
+    r = await sclient.post(
+        "/agents/echo/a2a",
+        json={"jsonrpc": "2.0", "id": 9, "method": "SendMessage", "params": {"message": {
+            "messageId": "a-1", "role": "ROLE_USER", "taskId": holder, "parts": [{"text": "plan B"}]}}},
+        headers={"A2A-Version": "1.0", "Authorization": f"Bearer {operator}"},
+    )
+    assert "result" in r.json(), r.text
+    _busy(sapp, "echo")
+    newer = _task_id(await _v1(sclient, operator, {"cabal_concurrency_key": KEY}, to="tck"))
+    assert (await _row(sapp, newer)).state == "scheduled"  # queued, not started
+    # A blocking dispatch can't queue, so it is refused, as for a held key.
+    body = await _v1(sclient, operator, {"cabal_concurrency_key": KEY}, detach=False, to="tck")
+    assert body["error"]["code"] == -32004 and f"is held by task {holder}" in body["error"]["message"], body
+    assert await scheduler.tick() == 0  # H waits for echo; N waits for H
+    _idle(sapp, "echo")
+    assert await scheduler.tick() == 1
+    await _until_state(sapp, holder, "working")
+    assert (await _row(sapp, newer)).state == "scheduled"
+    asks.finish(holder)
+    await _until_state(sapp, holder, "completed")
+    assert await scheduler.tick() == 1
+    await _until_state(sapp, newer, "completed")
+
+
+@pytest.mark.asyncio
+async def test_a_row_booked_for_later_does_not_hold_the_key(app: FastAPI, client: AsyncClient) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    await _hold(app, state="scheduled", not_before=datetime.now(UTC) + timedelta(hours=1))
+    operator = await _operator(app)
+    task_id = _task_id(await _v1(client, operator, {"cabal_concurrency_key": KEY}))
+    await _until_state(app, task_id, "completed")
+    body = await _v1(client, operator, {"cabal_concurrency_key": KEY}, detach=False)
+    assert body["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED", body
 
 
 @pytest.mark.asyncio

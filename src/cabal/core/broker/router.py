@@ -304,11 +304,15 @@ class DispatchRouter:
             )
 
     @contextlib.asynccontextmanager
-    async def _key_guard(self, task: Task) -> AsyncIterator[None]:
+    async def _key_guard(self, task: Task, *, queued: bool = True) -> AsyncIterator[None]:
         """Around a start's row write: for a task with a `cabal_concurrency_key`
         (issue 535), raise ConcurrencyKeyHeld if another task holds the key, and
         hold `_key_lock` until the row (state `submitted`, which holds the key)
-        is written. A task without a key passes straight through."""
+        is written. A task without a key passes straight through.
+
+        `queued` (a start through a door) also defers to a due `scheduled` row
+        with the key (`scheduler.key_holder`). The Scheduler's own start passes
+        False: the row it claimed is first of its key among the due rows."""
         key = concurrency_key_of(task)
         if key is None:
             yield
@@ -316,7 +320,7 @@ class DispatchRouter:
         from cabal.core.scheduler import key_holder
 
         async with self._key_lock:
-            holder = await key_holder(self._sessionmaker, key, exclude=task.id)
+            holder = await key_holder(self._sessionmaker, key, exclude=task.id, queued=queued)
             if holder is not None:
                 log.info("dispatch.refused_key_held", task_id=task.id, key=key, holder=holder)
                 raise ConcurrencyKeyHeld(key, holder)
@@ -483,7 +487,7 @@ class DispatchRouter:
         # that starts while the row is being written must still see it.
         entry = self._track(task, ctx, detached=detached)
         try:
-            async with self._key_guard(task):
+            async with self._key_guard(task, queued=not scheduled):
                 # cabal#11 — register this invocation in the AbortGraph. Parent comes
                 # from cabal_parent_task (set by Mason fan-out); top-level tasks have none.
                 self._abort.register(

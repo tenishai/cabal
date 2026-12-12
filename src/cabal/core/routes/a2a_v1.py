@@ -480,10 +480,12 @@ async def _send_message(
     # Issue 535: an operator's concurrency key. While another task holds it, a
     # detached task waits as a scheduled row due now (the Scheduler starts it
     # once the key is free) and a blocking one is refused. A task already going
-    # to the Scheduler (a start time, a group, a serial agent) waits there.
+    # to the Scheduler (a start time, a group, a serial agent) waits there. A
+    # due scheduled row with the key counts as holding it here: it is ahead in
+    # the queue (an answered task whose agent is busy, say).
     queued_key = False
     if tree.concurrency_key is not None and not_before is None:
-        holder = await key_holder(request.app.state.sessionmaker, tree.concurrency_key)
+        holder = await key_holder(request.app.state.sessionmaker, tree.concurrency_key, queued=True)
         if holder is not None:
             if cfg is not None and cfg.return_immediately:
                 not_before = datetime.now(UTC)

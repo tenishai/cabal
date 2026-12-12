@@ -28,13 +28,15 @@ once it runs.
   with that key is `submitted`, `working` or `input-required` (`held_keys`,
   read from the conversations table, not the running list: an
   `input-required` task has left the running list but still holds its key).
-  Later rows can still start. Same-key rows start oldest first, and a key
-  Same-key rows start in the order they were first submitted (`created_at`),
+  Later rows can still start. Same-key rows start in the order they were first submitted (`created_at`),
   and a key claimed in a tick counts as held for the rest of it. An answered
   `input-required` task becomes `scheduled` again under the same row, so its
   `created_at` puts it ahead of every same-key task that queued while it held
   the key, and the answer wakes the loop. A task that ends wakes the loop
-  (`key_released`) when the last scan left a keyed row waiting.
+  (`key_released`) when the last scan left a keyed row waiting. A start
+  through a door (not this loop) also defers to a due `scheduled` row with
+  its key (`key_holder(queued=True)`), so a new task can't overtake an
+  answered one whose agent is busy.
 
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `cabal.schedule_poll_seconds`, or at once
@@ -51,7 +53,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
@@ -107,13 +109,28 @@ async def held_keys(session: AsyncSession) -> set[str]:
 
 
 async def key_holder(
-    sessionmaker: async_sessionmaker[AsyncSession], key: str, *, exclude: str | None = None
+    sessionmaker: async_sessionmaker[AsyncSession],
+    key: str,
+    *,
+    exclude: str | None = None,
+    queued: bool = False,
 ) -> str | None:
-    """The id of a task other than `exclude` that holds `key` (issue 535), or None."""
+    """The id of a task other than `exclude` that holds `key` (issue 535), or None.
+
+    With `queued`, for a start through a door, a due `scheduled` row with the
+    key counts too: it is ahead in the queue, an answered task whose agent is
+    busy, say, whose checkout may be half-edited, so a new task waits behind
+    it. A row booked for later (`not_before` in the future) doesn't. The
+    Scheduler's own starts pass `queued=False`: its first-of-key order already
+    decides between waiting rows, and a due row must not block its own start."""
     async with open_session(sessionmaker) as session:
-        query = select(Conversation.task_id).where(
-            Conversation.concurrency_key == key, Conversation.state.in_(KEY_HOLDING_STATES)
-        )
+        holds: ColumnElement[bool] = Conversation.state.in_(KEY_HOLDING_STATES)
+        if queued:
+            holds = or_(
+                holds,
+                and_(Conversation.state == SCHEDULED, Conversation.not_before <= datetime.now(UTC)),
+            )
+        query = select(Conversation.task_id).where(Conversation.concurrency_key == key, holds)
         if exclude is not None:
             query = query.where(Conversation.task_id != exclude)
         return (await session.execute(query.order_by(Conversation.created_at).limit(1))).scalar()
