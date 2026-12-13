@@ -141,7 +141,8 @@ budget that covers a whole run, an operator dispatch can carry `cabal_root_budge
 positive int) on the root and `cabal_parent_task` on each later dispatch: the budget is kept
 on the root's row and holds after the root task ends and across a restart, with or without
 `task_budget`. `GET /admin/tasks/<id>/tree` (`cbl tasks --tree <id>`) shows a root's budget,
-spend so far and open tasks. A successful call whose response carries no usage is counted
+spend so far and open tasks; `?all=true` (`--all`) adds every task in the tree, settled ones
+too. A successful call whose response carries no usage is counted
 in `unmeasured_calls` and, where a budget applies, charged `[meter] unmeasured_charge`
 tokens (default 4096) rather than nothing. A task that had a call refused ends `failed` with
 reason code 702 (budget exhausted).

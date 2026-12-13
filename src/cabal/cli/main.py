@@ -1001,14 +1001,18 @@ def tasks_cmd(
         None, "--tree", metavar="TASK_ID",
         help="Show the tree TASK_ID is in: its root's budget, spend so far and open tasks.",
     ),
+    all_tasks: bool = typer.Option(
+        False, "--all", help="With --tree, also list the tree's settled tasks (every descendant of the root).",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
     """The tasks running now, oldest first, and whether cabal is draining
     (cabal issue 405). Exits 0 either way: read the list, not the exit code.
     `--scheduled` lists the tasks waiting to start (issue 406). `--tree`
-    shows a task tree (issue 533). Past tasks are `cbl conversations list`."""
+    shows a task tree (issue 533); `--tree --all` adds its settled tasks
+    (ergon issue 109). Past tasks are `cbl conversations list`."""
     if tree is not None:
-        body = _call_admin(api.task_tree, token=_operator_token(), task_id=tree)
+        body = _call_admin(api.task_tree, token=_operator_token(), task_id=tree, all_tasks=all_tasks)
         if as_json:
             typer.echo(json.dumps(body, indent=2))
             return
@@ -1022,6 +1026,20 @@ def tasks_cmd(
             + f" in {spend.get('calls', 0)} calls; cache write {spend.get('cache_write_tokens', 0)},"
             f" cache read {spend.get('cache_read_tokens', 0)}"
         )
+        if all_tasks:
+            rows = body.get("descendants", [])
+            if not rows:
+                typer.echo("(no tasks under the root)")
+                return
+            header = f"{'TASK':<36} {'AGENT':<22} {'STATE':<15} {'UPDATED':<20} PARENT"
+            typer.echo(header)
+            typer.echo("-" * len(header))
+            for r in rows:
+                typer.echo(
+                    f"{r['task_id']:<36.36} {r['agent']:<22.22} {r['state']:<15.15} "
+                    f"{(r.get('updated_at') or '')[:19]:<20} {r.get('parent_task_id') or '-'}"
+                )
+            return
         rows = body.get("open", [])
         if not rows:
             typer.echo("(no open tasks under the root)")
