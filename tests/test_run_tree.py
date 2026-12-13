@@ -269,3 +269,90 @@ async def test_the_tree_route_is_operator_only(app: FastAPI, client: AsyncClient
 async def test_the_tree_route_404s_an_unknown_task(app: FastAPI, client: AsyncClient) -> None:
     r = await client.get("/admin/tasks/nope/tree", headers={"Authorization": f"Bearer {await _operator(app)}"})
     assert r.status_code == 404
+
+
+# ---- every descendant, settled ones too (ergon issue 109) ------------------------------
+
+
+async def _settled_tree(app: FastAPI) -> None:
+    await _add_row(app, "root-1", state="completed")
+    await _add_row(app, "wake-1", state="completed", parent_task_id="root-1")
+    await _add_row(app, "done-2", state="completed", parent_task_id="wake-1")
+    await _add_row(app, "fail-2", state="failed", parent_task_id="wake-1")
+    await _add_row(app, "cancel-2", state="canceled", parent_task_id="wake-1")
+    await _add_row(app, "leg-1", state="working", parent_task_id="root-1")
+    await _add_row(app, "elsewhere", state="failed")
+
+
+@pytest.mark.asyncio
+async def test_the_tree_route_with_all_lists_settled_descendants(app: FastAPI, client: AsyncClient) -> None:
+    await _settled_tree(app)
+    r = await client.get("/admin/tasks/fail-2/tree", params={"all": "true"},
+                         headers={"Authorization": f"Bearer {await _operator(app)}"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert sorted((d["task_id"], d["state"], d["parent_task_id"], d["agent"]) for d in body["descendants"]) == [
+        ("cancel-2", "canceled", "wake-1", "echo"), ("done-2", "completed", "wake-1", "echo"),
+        ("fail-2", "failed", "wake-1", "echo"), ("leg-1", "working", "root-1", "echo"),
+        ("wake-1", "completed", "root-1", "echo")]
+    assert all(d["updated_at"] for d in body["descendants"])
+    assert [o["task_id"] for o in body["open"]] == ["leg-1"]
+
+
+@pytest.mark.asyncio
+async def test_the_tree_route_default_has_no_descendants(app: FastAPI, client: AsyncClient) -> None:
+    await _settled_tree(app)
+    r = await client.get("/admin/tasks/root-1/tree", headers={"Authorization": f"Bearer {await _operator(app)}"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "descendants" not in body
+    assert body["open"] == [{"task_id": "leg-1", "agent": "echo", "state": "working", "parent_task_id": "root-1"}]
+
+
+@pytest.mark.asyncio
+async def test_the_tree_route_with_all_is_operator_only(app: FastAPI, client: AsyncClient) -> None:
+    await _settled_tree(app)
+    r = await client.get("/admin/tasks/root-1/tree", params={"all": "true"},
+                         headers={"Authorization": f"Bearer {await _colleague(app)}"})
+    assert r.status_code in (401, 403)
+    assert "descendants" not in r.text
+
+
+_TREE = {
+    "task_id": "root-1", "root_id": "root-1", "root_state": "completed", "root_budget": None,
+    "spend": {"input_tokens": 0, "output_tokens": 0, "calls": 0},
+    "open": [{"task_id": "leg-1", "agent": "echo", "state": "working", "parent_task_id": "root-1"}],
+}
+_TREE_ALL = {**_TREE, "descendants": [
+    {"task_id": "leg-1", "agent": "echo", "state": "working", "parent_task_id": "root-1",
+     "updated_at": "2026-12-12T10:00:00+00:00"},
+    {"task_id": "fail-2", "agent": "echo", "state": "failed", "parent_task_id": "wake-1",
+     "updated_at": "2026-12-12T10:05:00+00:00"},
+]}
+
+
+def test_cbl_tasks_tree_all_prints_settled_descendants(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from cabal.cli.main import app as cbl
+
+    sent: list[dict[str, Any]] = []
+
+    def tree(**kw: Any) -> dict[str, Any]:
+        sent.append(kw)
+        return _TREE_ALL if kw.get("all_tasks") else _TREE
+
+    monkeypatch.setattr("cabal.cli.main.api.TokenStore.load", lambda self: "tok")
+    monkeypatch.setattr("cabal.cli.main.api.task_tree", tree)
+    runner = CliRunner()
+
+    out = runner.invoke(cbl, ["tasks", "--tree", "root-1", "--all"])
+    assert out.exit_code == 0, out.output
+    assert sent[-1]["all_tasks"] is True
+    assert "fail-2" in out.output and "failed" in out.output and "wake-1" in out.output
+    assert "2026-12-12T10:05:00" in out.output
+
+    out = runner.invoke(cbl, ["tasks", "--tree", "root-1"])
+    assert out.exit_code == 0, out.output
+    assert not sent[-1].get("all_tasks")
+    assert "leg-1" in out.output and "fail-2" not in out.output and "UPDATED" not in out.output

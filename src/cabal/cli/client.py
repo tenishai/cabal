@@ -647,10 +647,12 @@ def scheduled_tasks(*, token: str) -> dict[str, Any]:
     return resp.json()
 
 
-def task_tree(*, token: str, task_id: str) -> dict[str, Any]:
-    """GET /admin/tasks/{id}/tree (cabal issue 533)."""
+def task_tree(*, token: str, task_id: str, all_tasks: bool = False) -> dict[str, Any]:
+    """GET /admin/tasks/{id}/tree (cabal issue 533); `all` asks for every
+    descendant, settled ones too (ergon issue 109)."""
+    params = {"all": "true"} if all_tasks else None
     with make_client() as c:
-        resp = c.get(f"/admin/tasks/{task_id}/tree", headers={"Authorization": f"Bearer {token}"})
+        resp = c.get(f"/admin/tasks/{task_id}/tree", params=params, headers={"Authorization": f"Bearer {token}"})
     resp.raise_for_status()
     body: dict[str, Any] = resp.json()
     return body

@@ -310,6 +310,21 @@ async def open_descendants(session: AsyncSession, task_id: str, depth: int = 0) 
     return found
 
 
+async def all_descendants(session: AsyncSession, task_id: str, depth: int = 0) -> list[Conversation]:
+    """Every task under `task_id`, in any state, at any depth to MAX_DEPTH as
+    `open_descendants` walks (ergon issue 109): a run's settled tasks too."""
+    if depth >= MAX_DEPTH:
+        return []
+    children = list(
+        (await session.execute(select(Conversation).where(Conversation.parent_task_id == task_id))).scalars()
+    )
+    found: list[Conversation] = []
+    for child in children:
+        found.append(child)
+        found.extend(await all_descendants(session, child.task_id, depth + 1))
+    return found
+
+
 async def is_settled(session: AsyncSession, row: Conversation) -> bool:
     return row.state in SETTLE_STATES and not await open_children(session, row.task_id)
 

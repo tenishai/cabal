@@ -6,6 +6,10 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /admin/tasks/{id}/tree?all=true` lists every task in the tree** (ergon issue 109). The answer adds `descendants`: every task under the root at any depth and in any state, completed, failed and canceled ones included, each with `task_id`, `agent`, `state`, `parent_task_id` (its direct parent) and `updated_at`. `cbl tasks --tree <id> --all` prints them. Without the flag the answer and the output are unchanged. Operator-only, like the route.
+
 ### Changed
 
 - **A booked task whose agent is down now waits instead of failing** (issue #531). Before it starts a due `scheduled` row (a `cabal_not_before` booking, an answered task, a wait's follow-up, a queued serial or keyed task), the Scheduler sends the agent's remote endpoint one GET. Any HTTP answer counts as up; a failure to connect counts as down, and the row stays `scheduled` until a later tick finds the agent up. A group task starts on a member that answers. Once a row is more than `[cabal] schedule_agent_wait_seconds` past its start time and its agent is still down, it fails with a reason naming the agent and the wait. A down agent's row keeps its place for its concurrency key. `GET /admin/tasks/scheduled` (`agents_down`) and `cbl tasks --scheduled` show a task waiting on a down agent and when that agent was first found down. In-process (`local://`) agents aren't probed. An agent that stops between the probe and the dispatch still fails the task, as before.
