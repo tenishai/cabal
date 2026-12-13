@@ -6,6 +6,8 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-12
+
 ### Added
 
 - **`GET /admin/tasks/{id}/tree?all=true` lists every task in the tree** (ergon issue 109). The answer adds `descendants`: every task under the root at any depth and in any state, completed, failed and canceled ones included, each with `task_id`, `agent`, `state`, `parent_task_id` (its direct parent) and `updated_at`. `cbl tasks --tree <id> --all` prints them. Without the flag the answer and the output are unchanged. Operator-only, like the route.
@@ -16,7 +18,9 @@ Pull requests and issues are in tenishai/cabal.
 
 ### Upgrading
 
+- **No database migrations.** The Alembic head stays `c7f2a9e4b318`.
 - **`[cabal] schedule_agent_wait_seconds` (default 604800, 7 days; 0 means no limit) and `[cabal] schedule_probe_timeout_seconds` (default 2.0) are new keys** (#531). The first is how long past its start time a scheduled task waits for a down agent before it fails; the second is the timeout of the Scheduler's reachability GET. A booked task whose agent is down at its start time used to fail at once; it now waits up to the first.
+- No dependency changes: techne 0.20.0 and liminal 0.12.0, as in 0.7.0.
 
 ## [0.7.0] — 2026-12-12
 
