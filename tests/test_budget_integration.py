@@ -139,8 +139,8 @@ async def test_circuit_open_refunds_budget() -> None:
 
     breaker = CircuitBreaker(failure_threshold=1)
     # Pre-trip the breaker
-    breaker.before_call()
-    breaker.on_failure()
+    token = breaker.before_call()
+    breaker.on_failure(token)
     assert breaker.state.value == "open"
 
     guard = BudgetGuard(default_budget=100_000, reserve_per_dispatch=10_000)

@@ -212,7 +212,7 @@ class LiteLLMClient:
                 raise LLMUnavailableError(str(exc)) from exc
 
         try:
-            self.breaker.before_call()
+            call_token = self.breaker.before_call()
         except CircuitOpenError as exc:
             if reserved_amount is not None and task_id is not None:
                 self.budget.refund(task_id, used=0, reserved=reserved_amount)
@@ -235,7 +235,7 @@ class LiteLLMClient:
                 model=model, messages=messages, **merged_kwargs
             )
         except Exception as exc:  # noqa: BLE001
-            self.breaker.on_failure()
+            self.breaker.on_failure(call_token)
             if reserved_amount is not None and task_id is not None:
                 # Failed call counts as zero used — refund the reservation.
                 self.budget.refund(task_id, used=0, reserved=reserved_amount)
@@ -252,8 +252,13 @@ class LiteLLMClient:
                 {**pre_payload, "outcome": "error", "error_type": type(exc).__name__},
             )
             raise cabal_class(str(exc)) from exc
+        except BaseException:
+            raise
+        else:
+            self.breaker.on_success(call_token)
+        finally:
+            self.breaker.release(call_token)
 
-        self.breaker.on_success()
         used = _tokens_used(response)
         if reserved_amount is not None and task_id is not None:
             self.budget.refund(task_id, used=used, reserved=reserved_amount)
@@ -315,7 +320,7 @@ class LiteLLMClient:
                 raise LLMUnavailableError(str(exc)) from exc
 
         try:
-            self.breaker.before_call()
+            call_token = self.breaker.before_call()
         except CircuitOpenError as exc:
             if reserved_amount is not None and task_id is not None:
                 self.budget.refund(task_id, used=0, reserved=reserved_amount)
@@ -337,7 +342,7 @@ class LiteLLMClient:
                 model=model, messages=messages, **merged_kwargs
             )
         except Exception as exc:  # noqa: BLE001
-            self.breaker.on_failure()
+            self.breaker.on_failure(call_token)
             if reserved_amount is not None and task_id is not None:
                 self.budget.refund(task_id, used=0, reserved=reserved_amount)
             cabal_class = _classify(exc)
@@ -346,6 +351,9 @@ class LiteLLMClient:
                 {**pre_payload, "outcome": "error", "error_type": type(exc).__name__},
             )
             raise cabal_class(str(exc)) from exc
+        except BaseException:
+            self.breaker.release(call_token)
+            raise
 
         full_text = ""
         finish_reason: str | None = None
@@ -359,7 +367,7 @@ class LiteLLMClient:
                     full_text += delta_text
                     yield delta_text
         except Exception as exc:  # noqa: BLE001
-            self.breaker.on_failure()
+            self.breaker.on_failure(call_token)
             if reserved_amount is not None and task_id is not None:
                 self.budget.refund(task_id, used=0, reserved=reserved_amount)
             cabal_class = _classify(exc)
@@ -373,10 +381,12 @@ class LiteLLMClient:
                 },
             )
             raise cabal_class(str(exc)) from exc
+        finally:
+            self.breaker.release(call_token)
 
         if on_finish is not None:
             on_finish(finish_reason)
-        self.breaker.on_success()
+        self.breaker.on_success(call_token)
         # No usage object on most stream APIs — estimate by character count.
         # ~4 chars per token is a reasonable approximation.
         approx_used = len(full_text) // 4

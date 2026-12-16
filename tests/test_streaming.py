@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -117,6 +118,49 @@ async def test_astream_failure_classified_and_breaker_trips() -> None:
             collected.append(delta)
     assert collected == ["partial"]
     assert breaker.state.value == "open"
+
+
+@pytest.mark.asyncio
+async def test_closing_half_open_stream_releases_probe() -> None:
+    from cabal.core.llm.circuit_breaker import CircuitBreaker, CircuitState
+
+    now = [0.0]
+    mode = ["fail"]
+
+    async def fn(model: str, messages: list, **kwargs):
+        if mode[0] == "fail":
+            raise type("APIConnectionError", (Exception,), {})("down")
+
+        async def aiter():
+            yield {"choices": [{"delta": {"content": "partial"}}]}
+            if mode[0] == "hang":
+                await asyncio.Event().wait()
+            else:
+                yield {"choices": [{"delta": {"content": "done"}}]}
+
+        return aiter()
+
+    breaker = CircuitBreaker(
+        failure_threshold=1, reset_seconds=1.0, clock=lambda: now[0]
+    )
+    client = LiteLLMClient(
+        acompletion_fn=fn, hook_registry=HookRegistry(), breaker=breaker
+    )
+    with pytest.raises(LLMUnavailableError):
+        await client.acompletion(model="x", messages=[])
+
+    now[0] = 2.0
+    mode[0] = "hang"
+    stream = client.astream(model="x", messages=[])
+    assert await anext(stream) == "partial"
+    await stream.aclose()
+
+    mode[0] = "success"
+    assert [delta async for delta in client.astream(model="x", messages=[])] == [
+        "partial",
+        "done",
+    ]
+    assert breaker.state == CircuitState.CLOSED
 
 
 # ---- LLMPersona.astream_task -----------------------------------------------

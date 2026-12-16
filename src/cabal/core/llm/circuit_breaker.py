@@ -40,6 +40,14 @@ class CircuitOpenError(RuntimeError):
 Clock = Callable[[], float]
 
 
+@dataclass(frozen=True)
+class CallToken:
+    """Identifies the breaker generation and probe slot owned by one call."""
+
+    generation: int
+    is_probe: bool
+
+
 @dataclass
 class CircuitBreaker:
     """Rolling-window error counter with single-probe HALF_OPEN recovery."""
@@ -53,6 +61,7 @@ class CircuitBreaker:
     _state: CircuitState = field(default=CircuitState.CLOSED, init=False)
     _opened_at: float = field(default=0.0, init=False)
     _probe_in_flight: bool = field(default=False, init=False)
+    _generation: int = field(default=0, init=False)
 
     @property
     def state(self) -> CircuitState:
@@ -70,14 +79,15 @@ class CircuitBreaker:
             and not self._probe_in_flight
         )
 
-    def before_call(self) -> None:
+    def before_call(self) -> CallToken:
         """Throw if the circuit refuses this call right now."""
         now = self.clock()
         if self._state == CircuitState.OPEN:
             if self._can_attempt_probe(now):
                 self._state = CircuitState.HALF_OPEN
+                self._generation += 1
                 self._probe_in_flight = True
-                return
+                return CallToken(self._generation, is_probe=True)
             raise CircuitOpenError(
                 f"circuit OPEN (opened {now - self._opened_at:.1f}s ago, "
                 f"reset in {self.reset_seconds - (now - self._opened_at):.1f}s)"
@@ -86,10 +96,17 @@ class CircuitBreaker:
             if self._probe_in_flight:
                 raise CircuitOpenError("circuit HALF_OPEN — probe already in flight")
             self._probe_in_flight = True
+            return CallToken(self._generation, is_probe=True)
+        return CallToken(self._generation, is_probe=False)
 
-    def on_success(self) -> None:
+    def on_success(self, token: CallToken) -> None:
+        if token.generation != self._generation:
+            return
         if self._state == CircuitState.HALF_OPEN:
+            if not token.is_probe:
+                return
             self._state = CircuitState.CLOSED
+            self._generation += 1
             self._failures.clear()
             self._probe_in_flight = False
             return
@@ -97,12 +114,17 @@ class CircuitBreaker:
         # rolling window so old failures age out.
         self._prune_window(self.clock())
 
-    def on_failure(self) -> None:
+    def on_failure(self, token: CallToken) -> None:
+        if token.generation != self._generation:
+            return
         now = self.clock()
         if self._state == CircuitState.HALF_OPEN:
+            if not token.is_probe:
+                return
             # Single-probe HALF_OPEN: a probe failure re-OPENs with a fresh
             # reset timer.
             self._state = CircuitState.OPEN
+            self._generation += 1
             self._opened_at = now
             self._probe_in_flight = False
             return
@@ -111,6 +133,16 @@ class CircuitBreaker:
         self._prune_window(now)
         if len(self._failures) >= self.failure_threshold:
             self._state = CircuitState.OPEN
+            self._generation += 1
             self._opened_at = now
             self._failures.clear()
+            self._probe_in_flight = False
+
+    def release(self, token: CallToken) -> None:
+        """Free a cancelled probe without treating cancellation as a result."""
+        if (
+            token.generation == self._generation
+            and token.is_probe
+            and self._state == CircuitState.HALF_OPEN
+        ):
             self._probe_in_flight = False
