@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
 import pytest
@@ -18,10 +18,10 @@ from cabal.core.llm.litellm_client import LiteLLMClient, LLMUnavailableError
 from cabal.core.models import BootstrapCode
 
 
-def _chunks(*texts: str) -> Any:
+def _chunks(*texts: str) -> AsyncIterator[object]:
     """Build an async-iterable streaming response from text chunks."""
 
-    async def aiter():
+    async def aiter() -> AsyncIterator[object]:
         for t in texts:
             yield {"choices": [{"delta": {"content": t}}]}
 
@@ -127,11 +127,11 @@ async def test_closing_half_open_stream_releases_probe() -> None:
     now = [0.0]
     mode = ["fail"]
 
-    async def fn(model: str, messages: list, **kwargs):
+    async def fn(**kwargs: object) -> AsyncIterator[object]:
         if mode[0] == "fail":
             raise type("APIConnectionError", (Exception,), {})("down")
 
-        async def aiter():
+        async def aiter() -> AsyncIterator[object]:
             yield {"choices": [{"delta": {"content": "partial"}}]}
             if mode[0] == "hang":
                 await asyncio.Event().wait()
@@ -140,18 +140,15 @@ async def test_closing_half_open_stream_releases_probe() -> None:
 
         return aiter()
 
-    breaker = CircuitBreaker(
-        failure_threshold=1, reset_seconds=1.0, clock=lambda: now[0]
-    )
-    client = LiteLLMClient(
-        acompletion_fn=fn, hook_registry=HookRegistry(), breaker=breaker
-    )
+    breaker = CircuitBreaker(failure_threshold=1, reset_seconds=1.0, clock=lambda: now[0])
+    client = LiteLLMClient(acompletion_fn=fn, hook_registry=HookRegistry(), breaker=breaker)
     with pytest.raises(LLMUnavailableError):
         await client.acompletion(model="x", messages=[])
 
     now[0] = 2.0
     mode[0] = "hang"
     stream = client.astream(model="x", messages=[])
+    assert isinstance(stream, AsyncGenerator)
     assert await anext(stream) == "partial"
     await stream.aclose()
 
@@ -160,6 +157,48 @@ async def test_closing_half_open_stream_releases_probe() -> None:
         "partial",
         "done",
     ]
+    assert breaker.state == CircuitState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_cancelling_half_open_stream_while_opening_releases_probe() -> None:
+    from cabal.core.llm.circuit_breaker import CircuitBreaker, CircuitState
+
+    now = 0.0
+    mode = "fail"
+    opening = asyncio.Event()
+
+    async def fn(**kwargs: object) -> AsyncIterator[object]:
+        if mode == "fail":
+            raise type("APIConnectionError", (Exception,), {})("down")
+        if mode == "hang":
+            opening.set()
+            await asyncio.Event().wait()
+        return _chunks("ok")
+
+    breaker = CircuitBreaker(failure_threshold=1, reset_seconds=1.0, clock=lambda: now)
+    client = LiteLLMClient(acompletion_fn=fn, hook_registry=HookRegistry(), breaker=breaker)
+
+    async def consume() -> list[str]:
+        return [delta async for delta in client.astream(model="x", messages=[])]
+
+    with pytest.raises(LLMUnavailableError):
+        await consume()
+
+    now = 2.0
+    mode = "hang"
+    probe = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(opening.wait(), timeout=5)
+    finally:
+        probe.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe
+
+    state_after_cancel = breaker.state
+    assert state_after_cancel == CircuitState.HALF_OPEN
+    mode = "success"
+    assert await consume() == ["ok"]
     assert breaker.state == CircuitState.CLOSED
 
 

@@ -103,8 +103,6 @@ class CircuitBreaker:
         if token.generation != self._generation:
             return
         if self._state == CircuitState.HALF_OPEN:
-            if not token.is_probe:
-                return
             self._state = CircuitState.CLOSED
             self._generation += 1
             self._failures.clear()
@@ -119,8 +117,6 @@ class CircuitBreaker:
             return
         now = self.clock()
         if self._state == CircuitState.HALF_OPEN:
-            if not token.is_probe:
-                return
             # Single-probe HALF_OPEN: a probe failure re-OPENs with a fresh
             # reset timer.
             self._state = CircuitState.OPEN

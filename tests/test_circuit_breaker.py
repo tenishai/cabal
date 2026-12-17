@@ -30,7 +30,8 @@ def test_starts_closed() -> None:
 
 
 def test_opens_after_threshold_failures() -> None:
-    cb = CircuitBreaker(failure_threshold=3, clock=FakeClock())
+    clock = FakeClock()
+    cb = CircuitBreaker(failure_threshold=3, clock=clock)
     for _ in range(3):
         token = cb.before_call()
         cb.on_failure(token)
@@ -49,10 +50,12 @@ def test_failures_outside_window_dont_count() -> None:
     cb.on_failure(token)
     token = cb.before_call()
     cb.on_failure(token)
+    # Only 2 failures inside window
     assert cb.state == CircuitState.CLOSED
 
 
 def test_success_in_closed_does_not_reset_window() -> None:
+    """A single success doesn't clear all prior failures (it just ages them)."""
     clock = FakeClock()
     cb = CircuitBreaker(failure_threshold=3, window_seconds=10.0, clock=clock)
     token = cb.before_call()
@@ -61,6 +64,7 @@ def test_success_in_closed_does_not_reset_window() -> None:
     cb.on_failure(token)
     token = cb.before_call()
     cb.on_success(token)
+    # Two failures still in window
     token = cb.before_call()
     cb.on_failure(token)
     assert cb.state == CircuitState.OPEN
@@ -73,9 +77,11 @@ def test_half_open_after_reset_timeout() -> None:
         token = cb.before_call()
         cb.on_failure(token)
     assert cb.state == CircuitState.OPEN
+    # Before reset_seconds: still OPEN
     clock.tick(4.0)
     with pytest.raises(CircuitOpenError):
         cb.before_call()
+    # After reset_seconds: one HALF_OPEN probe allowed
     clock.tick(2.0)
     probe = cb.before_call()
     assert probe.is_probe
@@ -90,6 +96,7 @@ def test_half_open_single_probe_success_closes() -> None:
         cb.on_failure(token)
     clock.tick(6.0)
     probe = cb.before_call()
+    assert cb.state == CircuitState.HALF_OPEN
     cb.on_success(probe)
     assert cb.state == CircuitState.CLOSED
 
@@ -104,20 +111,22 @@ def test_half_open_probe_failure_reopens() -> None:
     probe = cb.before_call()
     cb.on_failure(probe)
     assert cb.state == CircuitState.OPEN
+    # Reset timer restarted from now, so within reset_seconds we're OPEN
     with pytest.raises(CircuitOpenError):
         cb.before_call()
 
 
 def test_half_open_only_allows_single_concurrent_probe() -> None:
+    """While a probe is in flight, a second call is refused."""
     clock = FakeClock()
     cb = CircuitBreaker(failure_threshold=2, reset_seconds=5.0, clock=clock)
     for _ in range(2):
         token = cb.before_call()
         cb.on_failure(token)
     clock.tick(6.0)
-    cb.before_call()
+    cb.before_call()  # probe acquires the slot
     with pytest.raises(CircuitOpenError, match="probe already in flight"):
-        cb.before_call()
+        cb.before_call()  # second concurrent attempt refused
 
 
 def test_late_failures_do_not_extend_open_window() -> None:
@@ -166,7 +175,8 @@ def test_late_success_does_not_close_half_open_circuit() -> None:
 
     cb.on_success(calls[3])
 
-    assert cb.state == CircuitState.HALF_OPEN
+    state_after_late_success = cb.state
+    assert state_after_late_success == CircuitState.HALF_OPEN
     with pytest.raises(CircuitOpenError, match="probe already in flight"):
         cb.before_call()
     cb.on_success(probe)

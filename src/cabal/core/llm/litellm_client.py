@@ -252,8 +252,6 @@ class LiteLLMClient:
                 {**pre_payload, "outcome": "error", "error_type": type(exc).__name__},
             )
             raise cabal_class(str(exc)) from exc
-        except BaseException:
-            raise
         else:
             self.breaker.on_success(call_token)
         finally:
