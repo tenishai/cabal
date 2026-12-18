@@ -6,6 +6,10 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling a recovery call or closing its stream early no longer blocks later LLM calls. Results from calls made before the circuit opened no longer affect recovery (#547).
+
 ## [0.7.1] — 2026-12-12
 
 ### Added
