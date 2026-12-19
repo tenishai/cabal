@@ -455,6 +455,28 @@ async def test_a_run_held_past_the_window_fires_when_the_stop_clears(
     assert len(await _tasks_for(app, run_id)) == 1
 
 
+async def test_a_held_run_past_the_window_still_gets_its_attempts_after_the_stop_clears(
+    app: FastAPI, tmp_path: Path
+) -> None:
+    out = tmp_path / "notices.jsonl"
+    script = f"import sys; open({str(out)!r}, 'a').write(sys.stdin.read() + '\\n')"
+    cfg = _cfg(
+        tmp_path, _with_template(_rule(state="changes"), tmp_path / "missing.md"),
+        notify_command=[sys.executable, "-c", script], rules_max_attempts=3, rules_window_s=600,
+    )
+    run_id = await _ended(app, age_s=1200)  # ended 20 minutes ago, window 10
+    engine = _engine(app, cfg)
+    rules.set_stop(Path(cfg.stop_file), by="manual", why="overnight")
+    await engine._fire_rules(run_id)  # held at its end
+    rules.clear_stop(Path(cfg.stop_file), by="manual")
+    for _ in range(6):
+        await engine.tick()
+    st = await _state(app, run_id)
+    assert st["attempts"] == 3 and st["gave_up"] is True
+    notices = [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
+    assert [n["id"] for n in notices if n.get("event") == "rule_failed"] == [run_id]
+
+
 async def test_a_queued_rule_task_carries_iat_so_a_revocation_cutoff_refuses_it(
     app: FastAPI, tmp_path: Path, template: Path
 ) -> None:

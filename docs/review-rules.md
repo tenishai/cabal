@@ -37,7 +37,7 @@ flowchart TD
 
 What the rule did is kept on the run, in `review_runs.rule_state` (shown by `cbl review show` as JSON from the API): the row, the task id it planned, the attempt count, and a `held`, `dispatched` or `gave_up` mark. It is written before the dispatch, with the task id the dispatch will use. A restart between the run's end and the dispatch leaves a record with no task; the next tick fires the rule again, with the same id. If the task already exists (the process died after the dispatch, before it wrote `dispatched`), the tick marks it dispatched and sends nothing. So a run's rule fires at most once.
 
-The tick looks at runs with no record only if they ended within `rules_window_s` (default 3600): turning rules on does not reach back through old runs. A run held by a stop is looked at however long ago it ended, so clearing a stop fires it whatever the stop's length.
+The tick looks at runs with no record only if they ended within `rules_window_s` (default 3600): turning rules on does not reach back through old runs. A run with a record (held by a stop, or with an attempt that failed or was cut short) is looked at however long ago it ended, so clearing a stop of any length fires it, and a failure after that still gets its attempts and its report.
 
 After `rules_max_attempts` (default 3) failed attempts for one run, the engine stops and calls `notify_command` with the run's JSON plus `event: "rule_failed"` and a `note`. A bad template or an unknown group fails the same way, three times, then reports.
 

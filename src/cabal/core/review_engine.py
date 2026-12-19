@@ -1852,8 +1852,9 @@ class ReviewEngine:
         """Fire the rules of ended runs that have no dispatched task: a restart
         between the end and the dispatch, a dispatch that failed and has attempts
         left. A run with no record is looked at only if it ended within
-        `rules_window_s`. A run held by a stop is looked at however long ago it
-        ended, so clearing a stop fires it whatever the stop's length."""
+        `rules_window_s`. A run with a record (held by a stop, or an attempt that
+        failed or was cut short) is looked at however long ago it ended, so a stop
+        of any length, or a failure after one, still fires it or reports it."""
         if not self._cfg.on:
             return
         cutoff = now - timedelta(seconds=self._cfg.rules_window_s)
@@ -1869,7 +1870,7 @@ class ReviewEngine:
             if state and (state.get("dispatched") or state.get("gave_up")):
                 continue
             recent = (_aware(updated) or now) >= cutoff
-            if recent or (state or {}).get("held"):
+            if recent or state:
                 await self._fire_rules(run_id, now)
 
     async def _fire_rules(self, run_id: str, now: datetime | None = None) -> None:
