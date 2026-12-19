@@ -1268,7 +1268,8 @@ def review_resume_cmd(
     repo: str = typer.Option("", "--repo", help="owner/name; empty clears the global stop."),
     config: str = _CONFIG_OPT,
 ) -> None:
-    """Clear a stop set with `cbl review stop`. Rules held by it fire at the next tick."""
+    """Clear a stop set with `cbl review stop`. Rules held by it fire at the next
+    tick, however long the stop lasted."""
     from cabal.core import review_rules as rules
 
     path = _stop_target(config, repo)

@@ -18,7 +18,8 @@ error and the rule dispatches nothing, so a half-filled brief never goes out.
 Braces that aren't a bare name (a JSON snippet) are left alone.
 
 Stop flags are files. While one exists, no rule dispatches: a rule held by it
-is recorded as held and fires on the first tick after the flag is gone. The
+is recorded as held and fires on the first tick after the flag is gone, however
+long the stop lasted. The
 file is JSON: `{"by": "manual" | "auto", "why": ..., "at": ...}`. Automation may
 set and clear its own (`auto`) flag and never clears a `manual` one
 (`StopRefused`). A flag file that can't be read counts as a manual stop.

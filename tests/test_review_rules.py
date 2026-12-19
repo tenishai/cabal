@@ -434,3 +434,96 @@ def test_cli_stop_and_resume_write_and_clear_the_manual_flag(tmp_path: Path, mon
     assert out.exit_code == 0 and rules.read_flag(rules.repo_flag(tmp_path / "stop.d", REPO)) is not None
     assert run.invoke(cli, ["review", "resume", "--config", str(ident)]).exit_code == 0
     assert rules.read_flag(tmp_path / "stop") is None
+
+
+# ---- review round 1 ----------------------------------------------------------------
+
+
+async def test_a_run_held_past_the_window_fires_when_the_stop_clears(
+    app: FastAPI, tmp_path: Path, template: Path
+) -> None:
+    cfg = _cfg(tmp_path, _with_template(_rule(state="changes"), template), rules_window_s=600)
+    run_id = await _ended(app, age_s=1200)  # ended 20 minutes ago, window 10
+    engine = _engine(app, cfg)
+    rules.set_stop(Path(cfg.stop_file), by="manual", why="overnight")
+    await engine._fire_rules(run_id)  # held at its end
+    assert (await _state(app, run_id))["held"]["why"] == "overnight"
+    await engine.tick()
+    assert await _tasks_for(app, run_id) == []
+    rules.clear_stop(Path(cfg.stop_file), by="manual")
+    await engine.tick()
+    assert len(await _tasks_for(app, run_id)) == 1
+
+
+async def test_a_queued_rule_task_carries_iat_so_a_revocation_cutoff_refuses_it(
+    app: FastAPI, tmp_path: Path, template: Path
+) -> None:
+    from cabal.core.auth.revocations import RevocationList
+
+    cfg = _cfg(tmp_path, _with_template(_rule(state="changes"), template))
+    run_id = await _ended(app)
+    before = int(datetime.now(UTC).timestamp())
+    await _engine(app, cfg)._fire_rules(run_id)
+    (task,) = await _tasks_for(app, run_id)
+    claims = task.schedule_json
+    assert claims["sub"] == cfg.dispatch_sub and claims["iat"] >= before
+    assert RevocationList({claims["sub"]: claims["iat"] + 10}).refuses(claims) is not None
+    assert RevocationList({claims["sub"]: claims["iat"] - 10}).refuses(claims) is None
+
+
+async def test_a_rule_error_never_fails_the_run_that_ended(app: FastAPI, tmp_path: Path, template: Path) -> None:
+    cfg = _cfg(
+        tmp_path, _with_template(_rule(state="stopped"), template),
+        prepare_command=_prepare("x\n## Verdict\n1 verified, 0 risky, 1 wrong"),
+    )
+    run_id = await _queue_plain(app)
+    engine = ReviewEngine(app_state=app.state, config=cfg, github=FakeGitHub())
+
+    async def boom(*_a: Any, **_k: Any) -> None:
+        raise KeyError("rule bug")
+
+    engine._fire_rules_inner = boom  # type: ignore[method-assign]
+    body = await _drive(app, engine, run_id)
+    assert body["state"] == "stopped"
+
+
+async def test_the_end_of_a_run_fires_its_rule_before_any_tick_reconciles(
+    app: FastAPI, tmp_path: Path, template: Path
+) -> None:
+    cfg = _cfg(
+        tmp_path, _with_template(_rule(), template),
+        prepare_command=_prepare("x\n## Verdict\n1 verified, 0 risky, 1 wrong"),
+    )
+    run_id = await _queue_plain(app)
+    engine = ReviewEngine(app_state=app.state, config=cfg, github=FakeGitHub())
+
+    async def no_reconcile(_now: datetime) -> None:
+        return None
+
+    engine._reconcile_rules = no_reconcile  # type: ignore[method-assign]
+    body = await _drive(app, engine, run_id)
+    assert body["state"] == "stopped"  # `_finish`
+    assert len(await _tasks_for(app, run_id)) == 1
+
+    merging = await _ended_other(app)  # `_end_merge`
+    async with open_session(app.state.sessionmaker) as session:
+        await session.execute(update(ReviewRun).where(ReviewRun.id == merging).values(state="merging"))
+    await engine._end_merge(merging, "unmerged", "base moved")
+    assert len(await _tasks_for(app, merging)) == 1
+
+
+async def test_a_retried_round_fires_its_rule_again(app: FastAPI, tmp_path: Path, template: Path) -> None:
+    cfg = _cfg(tmp_path, _with_template(_rule(state="failed"), template))
+    run_id = await _ended(app, "failed")
+    engine = _engine(app, cfg)
+    await engine._fire_rules(run_id)
+    assert len(await _tasks_for(app, run_id)) == 1
+    async with open_session(app.state.sessionmaker) as session:
+        run = await store.get_run(session, run_id)
+        assert run is not None
+        await store.retry_run(session, run)
+    assert (await _state(app, run_id)) == {}
+    async with open_session(app.state.sessionmaker) as session:
+        await session.execute(update(ReviewRun).where(ReviewRun.id == run_id).values(state="failed"))
+    await engine._fire_rules(run_id)
+    assert len(await _tasks_for(app, run_id)) == 2

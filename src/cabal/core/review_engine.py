@@ -83,9 +83,11 @@ once per run: the tick's reconcile pass re-fires an ended run (within
 planned task id that already exists as dispatched. After `rules_max_attempts`
 failed attempts the rule stops and `notify_command` gets `event: "rule_failed"`.
 A stop flag (global or per repo; `stop_file`, `stop_dir`) holds every rule: the
-run is marked held and fires on the first tick after the flag is cleared.
+run is marked held and fires on the first tick after the flag is cleared, however long
+the stop lasted (a run with no record is only looked at within `rules_window_s` of its end).
 Not in this version: conditions on findings (issue 548), `then = "merge"`, a
-fresh worker or stronger model on later rounds, carrying a review over a rebase.
+fresh worker or stronger model on later rounds, carrying a review over a rebase,
+events other than `run.ended`.
 
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `review.poll_seconds`
@@ -1847,24 +1849,28 @@ class ReviewEngine:
             )
 
     async def _reconcile_rules(self, now: datetime) -> None:
-        """Fire the rules of runs that ended within `rules_window_s` and have no
-        dispatched task: a restart between the end and the dispatch, a stop that
-        has cleared, a dispatch that failed and has attempts left."""
+        """Fire the rules of ended runs that have no dispatched task: a restart
+        between the end and the dispatch, a dispatch that failed and has attempts
+        left. A run with no record is looked at only if it ended within
+        `rules_window_s`. A run held by a stop is looked at however long ago it
+        ended, so clearing a stop fires it whatever the stop's length."""
         if not self._cfg.on:
             return
         cutoff = now - timedelta(seconds=self._cfg.rules_window_s)
         async with open_session(self._state.sessionmaker) as session:
             rows = (
                 await session.execute(
-                    select(ReviewRun.id, ReviewRun.rule_state).where(
-                        ReviewRun.state.in_(sorted(rules.RULE_STATES)), ReviewRun.updated_at >= cutoff
+                    select(ReviewRun.id, ReviewRun.rule_state, ReviewRun.updated_at).where(
+                        ReviewRun.state.in_(sorted(rules.RULE_STATES))
                     )
                 )
             ).all()
-        for run_id, state in rows:
+        for run_id, state, updated in rows:
             if state and (state.get("dispatched") or state.get("gave_up")):
                 continue
-            await self._fire_rules(run_id, now)
+            recent = (_aware(updated) or now) >= cutoff
+            if recent or (state or {}).get("held"):
+                await self._fire_rules(run_id, now)
 
     async def _fire_rules(self, run_id: str, now: datetime | None = None) -> None:
         """Apply the first matching `[[review.on]]` row to an ended run, at most
@@ -1971,6 +1977,11 @@ class ReviewEngine:
         token, claims = await review_dispatch_token(self._state, target, self._cfg.dispatch_sub)
         if isinstance(token, DispatchRefusal):
             raise rules.RuleError(f"dispatch refused: {token.message}")
+        # The task may wait a long time (a busy group, a held key). `iat` is the
+        # schedule time, so a revocation cutoff after it refuses the task at its
+        # start, as for any scheduled task. No `exp`: the claims are the engine's
+        # own, not a caller's token, and a queue wait has no natural bound.
+        claims = {**claims, "iat": int(datetime.now(UTC).timestamp())}
         metadata = inbound_metadata({"cabal_concurrency_key": key} if key else None, operator=True)
         metadata.update({"review_run": run["id"], "review_rule": row})
         if group is not None:
