@@ -408,6 +408,18 @@ max_tokens = 16384
 # label_min_role = "write"      # least role whose label counts (triage can label on GitHub)
 # watch_poll_seconds = 300
 # ci_timeout_s = 3600            # the merge gate's wait for green CI, from approval
+# # Rules (issue 456, docs/review-rules.md): when a run ends, the first matching row dispatches
+# # its template (placeholders {repo} {pr} {pr_url} {sha} {round} {state} {run_id}) to a group or
+# # persona. No match: only notify_command. A rule never merges. `key = "pr"` sets the concurrency
+# # key to <repo>#<pr>. An unknown key in a row is a config error.
+# [[review.on]]
+# event = "run.ended"            # the only event in v1
+# when  = { state = "changes", round_lt = 3 }   # state, round, round_lt, repo; all optional
+# do    = { dispatch = "group:wright", template = "briefs/fixup.md", key = "pr" }
+# # rules_window_s = 3600        # the tick re-fires a rule for runs ended this recently
+# # rules_max_attempts = 3       # then notify_command gets event "rule_failed"
+# # stop_file = "review-stop"    # while it exists no rule dispatches (`cbl review stop` / `resume`)
+# # stop_dir = "review-stop.d"   # <owner>__<name> files: the same, for one repo
 # [review.repos."tenishai/techne-next"]
 # merge = true                   # approved runs merge once CI is green, pinned to the sha (default false)
 #                                # It refuses when the base branch has changed, since the merge-base,

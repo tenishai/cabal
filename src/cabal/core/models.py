@@ -507,6 +507,10 @@ class ReviewRun(Base):
     requested_by: Mapped[str | None] = mapped_column(String)
     trigger: Mapped[str] = mapped_column(String, nullable=False, default="cli")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # Issue 456: what `[[review.on]]` did for this run's end (core/review_rules.py):
+    # the row, the planned task id, attempts, held/gave-up marks. Written without
+    # bumping `version` or `updated_at`: it is a record beside the run, not a move.
+    rule_state: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )
