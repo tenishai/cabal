@@ -159,7 +159,8 @@ queued again, and a head with a final run gets none. A repo with `merge = true` 
 approved runs merged, pinned to the reviewed commit, once CI is green. With
 `update_branch = true`, a branch the base has overtaken is updated first and merged at that
 update, if the PR's diff is unchanged (`docs/review-base-update.md`). Its keys, and the
-checks made on a label, are in `identity.toml.example`.
+checks made on a label, are in `identity.toml.example`. `[[review.on]]` rules turn a run's
+end into a dispatch (a fix round, say) and `cbl review stop` holds them (`docs/review-rules.md`).
 
 ### Singleton vs primus
 

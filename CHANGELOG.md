@@ -6,6 +6,15 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- **Review rules: `[[review.on]]`** (issue 456, docs/review-rules.md). When a review run ends, the first row whose `when` (`state`, `round`, `round_lt`, `repo`) matches dispatches its `template` (filled from the run: repo, pr, pr_url, sha, round, state, run_id) to `group:<name>` or a persona, queued through the Scheduler, with `key = "pr"` setting `cabal_concurrency_key` to `<repo>#<pr>`. No matching row leaves `notify_command` as it was. A rule never merges, and an unknown key or placeholder is an error. Each run records what its rule did in `review_runs.rule_state`, before the dispatch, so a rule fires at most once; the tick re-fires rules for runs that ended within `[review] rules_window_s` and have none dispatched, and after `rules_max_attempts` failures `notify_command` gets `event: "rule_failed"`. Stop flags (`[review] stop_file`, `stop_dir`; `cbl review stop` and `resume`) hold every rule; automation can't clear a manual one. Not in this version: conditions on findings (issue 548), `then = "merge"`, a fresh worker or stronger model on later rounds, carrying a review across a rebase.
+
+### Upgrading
+
+- **Database migration: the schema moves from `c7f2a9e4b318` to `d4a8f1c6b2e9`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.rule_state` JSON column (#456); no existing value changes.
+- **New `[review]` keys, all optional:** `on` (the rules, none by default), `rules_window_s` (3600), `rules_max_attempts` (3), `stop_file`, `stop_dir`.
+
 ### Fixed
 
 - Cancelling a recovery call or closing its stream early no longer blocks later LLM calls. Results from calls made before the circuit opened no longer affect recovery (#547).

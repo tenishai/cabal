@@ -641,6 +641,42 @@ class ReviewRepoConfig(_Open):
         return self
 
 
+class _Strict(BaseModel):
+    """A rules-table model: an unknown key is a config error (a typo in `when`
+    would otherwise match every run)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ReviewRuleWhen(_Strict):
+    """Conditions on the ended run, all of which must hold. An unset one matches
+    anything. `state` is the run's final state (`changes`, `approved`, `merged`,
+    `unmerged`, `stopped`, `failed`)."""
+
+    state: str | None = None
+    round: int | None = Field(default=None, ge=1)
+    round_lt: int | None = Field(default=None, ge=1)
+    repo: str | None = None
+
+
+class ReviewRuleDo(_Strict):
+    """What a matching rule does: dispatch `template`, filled from the run, to
+    `dispatch` (`group:<name>` or a persona name). `key = "pr"` sets the
+    dispatch's `cabal_concurrency_key` to `<repo>#<pr>`."""
+
+    dispatch: str = Field(min_length=1)
+    template: str = Field(min_length=1)
+    key: Literal["pr"] | None = None
+
+
+class ReviewRule(_Strict):
+    """One row of `[[review.on]]` (cabal issue 456)."""
+
+    event: Literal["run.ended"]
+    when: ReviewRuleWhen = Field(default_factory=ReviewRuleWhen)
+    do: ReviewRuleDo
+
+
 SeatKind = Literal["prepass", "github_review", "reply_review"]
 
 
@@ -707,6 +743,29 @@ class ReviewConfig(_Open):
     # The merge gate: how long a `merging` run waits, from its approval, for CI to
     # go green (or a GitHub outage to end) before it ends `unmerged`.
     ci_timeout_s: float = Field(default=3600.0, gt=0)
+    # The rules table (issue 456): `[[review.on]]`, looked at when a run ends. The
+    # first row whose `event` and `when` match the run fires; none matching leaves
+    # `notify_command` alone. A rule never merges anything.
+    on: list[ReviewRule] = Field(default_factory=list)
+    # A rule that hasn't fired for a run that ended within this long is fired again
+    # by the tick (a restart between the run's end and the dispatch).
+    rules_window_s: float = Field(default=3600.0, gt=0)
+    # Dispatches tried for one run's rule before it gives up and `notify_command`
+    # is told (event `rule_failed`).
+    rules_max_attempts: int = Field(default=3, ge=1)
+    # Stop flags (issue 456): while a flag file exists, no rule dispatches. `stop_file`
+    # stops every repo; `stop_dir` holds one `<owner>__<name>` file per repo. Unset:
+    # `review-stop` and `review-stop.d` in cabal's data directory.
+    stop_file: str = ""
+    stop_dir: str = ""
+
+    @model_validator(mode="after")
+    def _round_bounds(self) -> ReviewConfig:
+        for i, rule in enumerate(self.on):
+            w = rule.when
+            if w.round is not None and w.round_lt is not None:
+                raise ValueError(f"review.on[{i}].when: round and round_lt can't both be set")
+        return self
 
 
 class MeterAgentConfig(_Open):

@@ -198,6 +198,7 @@ async def retry_run(
             state="queued",
             reason=None,
             round=failed_round + 1,
+            rule_state=None,  # the next round's end is a new event for `[[review.on]]` (issue 456)
             requested_by=requested_by,
             trigger=trigger,
             version=run.version + 1,
@@ -328,6 +329,7 @@ def to_dict(run: ReviewRun) -> dict[str, Any]:
         "requested_by": run.requested_by,
         "trigger": run.trigger,
         "version": run.version,
+        "rule_state": run.rule_state,
         "created_at": _iso(run.created_at),
         "updated_at": _iso(run.updated_at),
         "steps": [

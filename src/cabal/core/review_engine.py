@@ -71,6 +71,22 @@ run. A head whose run ended `failed` is queued again at the next round (issue
 gets a `label_ignored` notice saying why. A head whose run is still open gets
 nothing.
 
+The rules table (issue 456, `[[review.on]]`, core/review_rules.py). When a run
+ends, after `notify_command`, the first row whose `event` and `when` match the
+run fires: its template is filled from the run and dispatched, queued through the
+Scheduler so a group task waits for an idle member and a `key = "pr"` task waits
+for the PR's concurrency key. No match leaves `notify_command` alone. A rule
+never merges. Each run records what its rule did in `review_runs.rule_state`,
+written before the dispatch with the task id it will use, so a rule fires at most
+once per run: the tick's reconcile pass re-fires an ended run (within
+`rules_window_s`) that matches a row and has no dispatched task, and treats a
+planned task id that already exists as dispatched. After `rules_max_attempts`
+failed attempts the rule stops and `notify_command` gets `event: "rule_failed"`.
+A stop flag (global or per repo; `stop_file`, `stop_dir`) holds every rule: the
+run is marked held and fires on the first tick after the flag is cleared.
+Not in this version: conditions on findings (issue 548), `then = "merge"`, a
+fresh worker or stronger model on later rounds, carrying a review over a rebase.
+
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio loop, every `review.poll_seconds`
     started by: the app lifespan, after the Scheduler, only if `review.enabled`
@@ -87,7 +103,8 @@ import tempfile
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
 
@@ -95,7 +112,8 @@ import httpx
 import structlog
 from sqlalchemy import case, func, select, update
 
-from cabal.config.identity import ReviewConfig, ReviewRepoConfig
+from cabal.config.identity import ReviewConfig, ReviewRepoConfig, ReviewRule
+from cabal.core import review_rules as rules
 from cabal.core.a2a.inbound import inbound_metadata
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.db import open_session
@@ -818,6 +836,7 @@ class ReviewEngine:
             if claimed is None:
                 break
             await self._advance(claimed, now)
+        await self._reconcile_rules(now)
 
     # -- the watch loop (step 4)
 
@@ -1354,6 +1373,7 @@ class ReviewEngine:
             )
         log.info("review.ended", run_id=snap.run_id, repo=snap.repo, pr=snap.pr, sha=snap.sha, state=state, reason=reason)
         await self._notify(snap.run_id)
+        await self._fire_rules(snap.run_id)
 
     # -- the merge gate (step 5)
 
@@ -1766,6 +1786,7 @@ class ReviewEngine:
             except Exception as exc:  # noqa: BLE001 -- the run and the log line still have it
                 log.warning("review.gate_comment_failed", run_id=run_id, error=repr(exc))
         await self._notify(run_id)
+        await self._fire_rules(run_id)
 
     async def _cleanup(self, workspace: str | None) -> None:
         """Run `cleanup_command` on a step's workspace. A failure is logged, and
@@ -1809,6 +1830,172 @@ class ReviewEngine:
         rc, _out, err = await self._run_command(self._cfg.notify_command, stdin=body, limit_s=60.0)
         if rc != 0:
             log.warning("review.notify_failed", run_id=run_id, rc=rc, error=err.strip()[-300:])
+
+    # -- the rules table (issue 456)
+
+    def _stop_paths(self) -> tuple[Path, Path]:
+        data_dir = getattr(self._state, "data_dir", None) or Path("data")
+        return rules.stop_paths(self._cfg.stop_file, self._cfg.stop_dir, Path(data_dir))
+
+    async def _write_rule_state(self, run_id: str, state: dict[str, Any]) -> None:
+        """Replace the run's `rule_state`. Not a move of the run: `version` and
+        `updated_at` (the end time the reconcile window counts from) stay."""
+        async with open_session(self._state.sessionmaker) as session:
+            await session.execute(
+                update(ReviewRun).where(ReviewRun.id == run_id).values(rule_state=state)
+                .execution_options(synchronize_session=False)
+            )
+
+    async def _reconcile_rules(self, now: datetime) -> None:
+        """Fire the rules of runs that ended within `rules_window_s` and have no
+        dispatched task: a restart between the end and the dispatch, a stop that
+        has cleared, a dispatch that failed and has attempts left."""
+        if not self._cfg.on:
+            return
+        cutoff = now - timedelta(seconds=self._cfg.rules_window_s)
+        async with open_session(self._state.sessionmaker) as session:
+            rows = (
+                await session.execute(
+                    select(ReviewRun.id, ReviewRun.rule_state).where(
+                        ReviewRun.state.in_(sorted(rules.RULE_STATES)), ReviewRun.updated_at >= cutoff
+                    )
+                )
+            ).all()
+        for run_id, state in rows:
+            if state and (state.get("dispatched") or state.get("gave_up")):
+                continue
+            await self._fire_rules(run_id, now)
+
+    async def _fire_rules(self, run_id: str, now: datetime | None = None) -> None:
+        """Apply the first matching `[[review.on]]` row to an ended run, at most
+        once. Never raises: the run has ended whatever the rule does."""
+        if not self._cfg.on:
+            return
+        try:
+            await self._fire_rules_inner(run_id, now or datetime.now(UTC))
+        except Exception as exc:  # noqa: BLE001 -- the run's end must not fail on a rule
+            log.warning("review.rule_error", run_id=run_id, error=repr(exc))
+
+    async def _fire_rules_inner(self, run_id: str, now: datetime) -> None:
+        from cabal.core.reviews import to_dict
+
+        async with open_session(self._state.sessionmaker) as session:
+            run = await get_run(session, run_id)
+            body = to_dict(run) if run is not None else None
+        if body is None:
+            return
+        rec: dict[str, Any] = dict(body.get("rule_state") or {})
+        if rec.get("dispatched") or rec.get("gave_up"):
+            return
+        row = rules.first_match(self._cfg.on, body)
+        if row is None:
+            return
+        stop = rules.active_stop(*self._stop_paths(), body["repo"])
+        if stop is not None:
+            held = stop.as_record()
+            before = rec.get("held") or {}
+            if before.get("path") != held["path"] or before.get("by") != held["by"]:
+                log.info("review.rule_held", run_id=run_id, row=row, **held)
+                await self._write_rule_state(run_id, {**rec, "row": row, "held": {**held, "held_at": now.isoformat()}})
+            return
+        task_id = rec.get("task_id") or str(uuid.uuid4())
+        attempts = int(rec.get("attempts", 0))
+        if rec.get("task_id"):
+            # An earlier attempt got as far as planning this id. If the task exists
+            # the dispatch happened and only its record was lost.
+            async with open_session(self._state.sessionmaker) as session:
+                existing = await session.get(Conversation, task_id)
+            if existing is not None:
+                log.info("review.rule_already_dispatched", run_id=run_id, row=row, task_id=task_id)
+                await self._write_rule_state(run_id, {**rec, "row": row, "held": None, "dispatched": True})
+                return
+        if attempts >= self._cfg.rules_max_attempts:
+            await self._rule_gave_up(run_id, {**rec, "row": row, "task_id": task_id})
+            return
+        attempts += 1
+        rec = {
+            "row": row, "task_id": task_id, "attempts": attempts, "held": None, "dispatched": False,
+            "fired_at": rec.get("fired_at") or now.isoformat(), "last_error": None,
+        }
+        # Before the dispatch: a crash after this line is found by the reconcile pass.
+        await self._write_rule_state(run_id, rec)
+        try:
+            await self._dispatch_rule(self._cfg.on[row], row, body, task_id)
+        except Exception as exc:  # noqa: BLE001 -- recorded; retried by the tick up to the cap
+            error = f"{type(exc).__name__}: {exc}"[:300]
+            log.warning("review.rule_failed", run_id=run_id, row=row, attempt=attempts, error=error)
+            rec["last_error"] = error
+            await self._write_rule_state(run_id, rec)
+            if attempts >= self._cfg.rules_max_attempts:
+                await self._rule_gave_up(run_id, rec)
+            return
+        rec["dispatched"] = True
+        await self._write_rule_state(run_id, rec)
+        log.info("review.rule_fired", run_id=run_id, row=row, task_id=task_id, attempt=attempts)
+
+    async def _rule_gave_up(self, run_id: str, rec: dict[str, Any]) -> None:
+        rec = {**rec, "gave_up": True}
+        await self._write_rule_state(run_id, rec)
+        note = (
+            f"rule {rec.get('row')} failed {rec.get('attempts', 0)} time(s) and was dropped; "
+            f"last error: {rec.get('last_error')}"
+        )
+        log.warning("review.rule_gave_up", run_id=run_id, note=note)
+        await self._notify(run_id, extra={"event": "rule_failed", "note": note})
+
+    async def _dispatch_rule(self, rule: ReviewRule, row: int, run: dict[str, Any], task_id: str) -> None:
+        """Fill the rule's template and queue it for the target through the
+        Scheduler, due now. The task id is the one the record names."""
+        from cabal.core.a2a.inbound import CONCURRENCY_KEY_MAX
+        from cabal.core.routes._dispatch_auth import DispatchRefusal, review_dispatch_token
+        from cabal.core.scheduler import group_members
+
+        template = Path(rule.do.template).expanduser()
+        if not template.is_absolute():
+            template = Path(getattr(self._state, "data_dir", None) or ".") / template
+        try:
+            text = template.read_text()
+        except OSError as exc:
+            raise rules.RuleError(f"template {template} unreadable: {exc}") from exc
+        brief = rules.fill_template(text, rules.run_values(run))
+        key = rules.concurrency_key(rule.do.key, run)
+        if key is not None and len(key) > CONCURRENCY_KEY_MAX:
+            raise rules.RuleError(f"concurrency key {key!r} is longer than {CONCURRENCY_KEY_MAX}")
+        target, group = rule.do.dispatch, None
+        if target.startswith("group:"):
+            group = target[len("group:"):]
+            members = group_members(self._state, group)
+            if not members:
+                raise rules.RuleError(f"{group!r} is not a group in [groups]")
+            target = members[0]
+        token, claims = await review_dispatch_token(self._state, target, self._cfg.dispatch_sub)
+        if isinstance(token, DispatchRefusal):
+            raise rules.RuleError(f"dispatch refused: {token.message}")
+        metadata = inbound_metadata({"cabal_concurrency_key": key} if key else None, operator=True)
+        metadata.update({"review_run": run["id"], "review_rule": row})
+        if group is not None:
+            metadata.update({"cabal_group": group, "cabal_group_brief": brief})
+        else:
+            metadata["cabal_brief"] = brief
+        message = Message(role="user", parts=[TextPart(text=brief)])
+        task = Task(
+            **{
+                "id": task_id,
+                "contextId": str(uuid.uuid4()),
+                "status": TaskStatus(state="submitted", message=message),
+                "metadata": metadata,
+            }
+        )
+        try:
+            await self._state.dispatch_router.schedule(
+                target_agent=target, task=task, caller_jwt=token, not_before=datetime.now(UTC),
+                claims=claims, target_group=group,
+            )
+        except Exception as exc:
+            raise rules.RuleError(f"dispatch failed: {exc}") from exc
+        scheduler = getattr(self._state, "scheduler", None)
+        if scheduler is not None:
+            scheduler.wake()
 
     async def _github_unreadable(self, snap: _Snapshot, exc: Exception, now: datetime, what: str) -> None:
         """A GitHub read the step needs failed. A 4xx other than 429 won't go away

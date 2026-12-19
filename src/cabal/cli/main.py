@@ -1233,6 +1233,48 @@ def review_cancel_cmd(
     _print_run(body["run"])
 
 
+def _stop_target(config: str, repo: str) -> Path:
+    """The stop-flag file for `repo` (or every repo, when empty), from identity.toml."""
+    from cabal.config.home import resolve_identity_path
+    from cabal.config.identity import load_identity, resolve_data_dir
+    from cabal.core import review_rules as rules
+
+    path = resolve_identity_path(config)
+    identity = load_identity(path)
+    cfg = identity.review
+    stop_file, stop_dir = rules.stop_paths(cfg.stop_file, cfg.stop_dir, resolve_data_dir(identity, path))
+    return rules.repo_flag(stop_dir, repo) if repo else rules.global_flag(stop_file)
+
+
+_CONFIG_OPT = typer.Option("", "--config", help="Path to identity.toml (as for `daemon up`).")
+
+
+@review_app.command("stop")
+def review_stop_cmd(
+    why: str = typer.Option(..., "--why", help="Recorded in the flag."),
+    repo: str = typer.Option("", "--repo", help="owner/name; empty stops every repo."),
+    config: str = _CONFIG_OPT,
+) -> None:
+    """Hold every `[[review.on]]` rule (issue 456): a manual stop that only a
+    person clears (`cbl review resume`). Runs themselves keep going."""
+    from cabal.core import review_rules as rules
+
+    flag = rules.set_stop(_stop_target(config, repo), by="manual", why=why)
+    typer.echo(f"stopped: {flag.path}")
+
+
+@review_app.command("resume")
+def review_resume_cmd(
+    repo: str = typer.Option("", "--repo", help="owner/name; empty clears the global stop."),
+    config: str = _CONFIG_OPT,
+) -> None:
+    """Clear a stop set with `cbl review stop`. Rules held by it fire at the next tick."""
+    from cabal.core import review_rules as rules
+
+    path = _stop_target(config, repo)
+    typer.echo(f"cleared: {path}" if rules.clear_stop(path, by="manual") else f"no stop at {path}")
+
+
 app.add_typer(review_app, name="review")
 
 
