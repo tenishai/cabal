@@ -37,6 +37,6 @@ When the engine claims a run, before its first seat starts, it reads the PR's ne
 
 - **A prose fix after a pre-pass stop.** If a `prepass` seat stopped the last run on its findings, and every file changed since that head matches `prose_paths`, the pre-pass seats are skipped. A run stopped because its head moved doesn't count: its seats never finished. The changed files come from GitHub's compare of the two heads. A compare that isn't a plain fast-forward (a rebase, say), lists GitHub's maximum of files or can't be read counts as code, so the run keeps every seat.
 - **After a verdict.** If the last run ended `changes` or `approved`, the seats in `after_verdict_skip` are skipped. A review seat is never skipped this way.
-- **The final round** skips every seat that isn't a review seat.
+- **A `final` run** skips every seat that isn't a review seat.
 
 A plan that would skip every review seat is dropped, and the run keeps all its seats.

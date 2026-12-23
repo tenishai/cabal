@@ -1159,7 +1159,7 @@ def review_start_cmd(
         "", "--seats", help="Comma-separated seats in order. Default: temperance,prudence."
     ),
     final: bool = typer.Option(
-        False, "--final", help="The last round past [review.rounds] max: the review seats only (issue 555)."
+        False, "--final", help="Review past [review.rounds] max, with the review seats only; any head past the cap may use it (issue 555)."
     ),
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
