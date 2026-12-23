@@ -107,8 +107,9 @@ review, and a squash merge. `pyproject.toml` is code, so Prudence reviews it thr
 code-owner rule, and the Fates review a release PR as they do any other (#415 took a round of
 review fixes).
 Prudence is the project's AI code reviewer, the code owner for everything but docs. The Fates
-are its review pipeline: Temperance checks the assertions a change adds, then Prudence
-reviews correctness and approves or asks for changes.
+are its review pipeline: Constance checks that a claim agrees everywhere it appears, Temperance
+checks the assertions a change adds, then Prudence reviews correctness and approves or asks for
+changes.
 
 ## Tag the merge commit
 

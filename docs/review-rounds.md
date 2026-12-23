@@ -26,7 +26,7 @@ This is not the run's own `round` field, which `[[review.on]]` `round` and `roun
 
 `create_run` refuses a new head from round `max + 1` on, so it holds for every way a run starts: `cbl review start`, the label watcher and `POST /reviews`. Two triggers pass it:
 
-- `final`, which runs the review seats only (`github_review` and `reply_review`). It is an operator override, not a one-time round: every later head is past the cap too, and each may be queued as `final`. Its reviewer's brief says so and asks for every finding; anything below Critical becomes an issue, not another round. Start it with `cbl review start --final`.
+- `final`, which runs the same seats as any other run: the ones named, else the repo's `seats`, else `[review] seats_default` (issue 566). It is an operator override, not a one-time round: every later head is past the cap too, and each may be queued as `final`. A pre-pass seat can stop it as usual; the fix is then queued as `final` again. Its reviewer's brief says it is a final run past the round cap and asks for every finding; anything below Critical becomes an issue, not another head. Start it with `cbl review start --final`.
 - `base_update`, the merge gate's own run after it merges the base in (docs/review-base-update.md). That run isn't the author's rework.
 
 `POST /reviews` answers a refusal with 409. The label watcher removes the label and comments on the PR with the reason.
@@ -37,6 +37,9 @@ When the engine claims a run, before its first seat starts, it reads the PR's ne
 
 - **A prose fix after a pre-pass stop.** If a `prepass` seat stopped the last run on its findings, and every file changed since that head matches `prose_paths`, the pre-pass seats are skipped, except a repo's `concordance_seat`. A run stopped because its head moved doesn't count: its seats never finished. The changed files come from GitHub's compare of the two heads. A compare that isn't a plain fast-forward (a rebase, say), lists GitHub's maximum of files or can't be read counts as code, so the run keeps every seat.
 - **After a verdict.** If the last run ended `changes` or `approved`, the seats in `after_verdict_skip` are skipped. A review seat is never skipped this way, and neither is a repo's `concordance_seat` (docs/review-merge-checks.md).
-- **A `final` run** skips every seat that isn't a review seat.
+
+A `final` run is narrowed by the same two rules as any other run.
 
 A plan that would skip every review seat is dropped, and the run keeps all its seats.
+
+A run stopped by a pre-pass seat counts as a round, so a low cap is used up by pre-pass stops as well as verdicts.

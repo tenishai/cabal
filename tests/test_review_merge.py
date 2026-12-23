@@ -717,6 +717,13 @@ async def test_rest_mergeable() -> None:
         ("Closes #12\nCloses #13", {f"{REPO}#12": "OPEN"}, "binds no issue"),
         ("Closes #12", {f"{REPO}#12": "CLOSED"}, "already closed"),
         ("Write `Closes #9` to close it.\n```\nFixes #10\n```", {}, None),
+        ("<!-- Fixes #9 -->\nNo closing line.", {}, None),
+        ("<!--\nCloses #9\n-->", {}, None),
+        (f"Closes [#12](https://github.com/{REPO}/issues/12)", {f"{REPO}#12": "OPEN"}, None),
+        ("Closes [#12](#12)", {f"{REPO}#12": "OPEN"}, None),
+        ("Closes [tenishai/cabal#3](https://github.com/tenishai/cabal/issues/3)", {"tenishai/cabal#3": "OPEN"}, None),
+        (f"Closes [#12](https://github.com/{REPO}/issues/12)", {}, "binds no issue"),
+        ("Closes [the bug](https://example.com/x)", {}, "binds no issue"),
         ("No closing line.", {}, None),
     ],
 )
@@ -761,6 +768,40 @@ async def test_an_unreadable_binding_waits_then_gives_up(app: FastAPI) -> None:
     await engine._gate(run_id, datetime.now(UTC))
     body = await _run(app, run_id)
     assert body["state"] == "unmerged" and "closing issues unreadable: HTTP 403" in body["reason"]
+
+
+async def test_an_unreadable_concordance_history_is_named_for_it(app: FastAPI, monkeypatch: Any) -> None:
+    # Issue 564: the database read isn't reported as the closing issues.
+    gh = MergeGitHub()
+    engine = _engine(app, gh, ReviewRepoConfig(merge=True, concordance_seat="constance"))
+
+    async def broken(*a: Any, **kw: Any) -> str:
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(engine, "_concordance_missing", broken)
+    run_id = await _merging(app)
+    await engine._gate(run_id, datetime.now(UTC))  # not yet late: it waits
+    assert (await _run(app, run_id))["state"] == "merging"
+    await engine._gate(run_id, datetime.now(UTC) + timedelta(days=1))  # past ci_timeout_s
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged", body
+    assert "earlier review runs unreadable" in body["reason"] and "closing" not in body["reason"]
+    assert gh.merges == []
+
+
+def test_a_concordance_seat_must_be_one_of_the_repos_seats() -> None:
+    from pydantic import ValidationError
+
+    from cabal.config.identity import ReviewConfig
+
+    # The built-in seats include constance, and a repo's own seats override them.
+    assert ReviewConfig(repos={REPO: ReviewRepoConfig(concordance_seat="constance")})
+    with pytest.raises(ValidationError, match="not one of the repo's seats"):
+        ReviewConfig(repos={REPO: ReviewRepoConfig(concordance_seat="constanse")})
+    with pytest.raises(ValidationError, match="not one of the repo's seats"):
+        ReviewConfig(repos={REPO: ReviewRepoConfig(seats=["prudence"], concordance_seat="constance")})
+    with pytest.raises(ValidationError, match="not one of the repo's seats"):
+        ReviewConfig(seats_default=["temperance", "prudence"], repos={REPO: ReviewRepoConfig(concordance_seat="constance")})
 
 
 async def _earlier(app: FastAPI, sha: str, steps: dict[str, str], hours_ago: int) -> None:

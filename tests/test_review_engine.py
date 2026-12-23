@@ -20,6 +20,7 @@ from cabal.core.models import Conversation, ReviewRun, ReviewStep
 from cabal.core.review_engine import (
     Review,
     ReviewEngine,
+    _Snapshot,
     parse_prepass,
     parse_reply_review,
     prior_rounds,
@@ -311,16 +312,19 @@ async def test_the_next_seat_gets_the_prepass_reply(app: FastAPI) -> None:
     gh = FakeGitHub(reviews=[_r("APPROVED", SHA, 9, "2026-11-13T15:00:00Z")])
     seen: dict[str, str] = {}
 
+    dirs: dict[str, list[str]] = {}
+
     async def prep(argv: list[str], **kw: Any) -> tuple[int, str, str]:
-        seat, prepass = argv[1], argv[2]
+        seat, prepass, pdir = argv[1], argv[2], argv[3]
         seen[seat] = Path(prepass).read_text() if prepass else ""  # noqa: ASYNC240
+        dirs[seat] = sorted(p.name for p in Path(pdir).iterdir()) if pdir else []  # noqa: ASYNC240
         brief = "x\n## Verdict\n5 verified, 1 risky, 0 wrong" if seat == "echo" else "review"
         return 0, json.dumps({"workspace": f"/w/{seat}", "brief": brief}), ""
 
     engine = ReviewEngine(
         app_state=app.state,
         config=ReviewConfig(
-            enabled=True, prepare_command=["prep", "{seat}", "{prepass}"],
+            enabled=True, prepare_command=["prep", "{seat}", "{prepass}", "{prepass_dir}"],
             seat_kinds={"echo": "prepass", "ghostly": "github_review"},
             review_logins={"ghostly": "prudence-tenishai"},
         ),
@@ -333,6 +337,31 @@ async def test_the_next_seat_gets_the_prepass_reply(app: FastAPI) -> None:
     await engine.tick()  # ghostly prepared
     assert seen["echo"] == ""
     assert "## Verdict" in seen["ghostly"] and "5 verified, 1 risky, 0 wrong" in seen["ghostly"]
+    assert dirs == {"echo": [], "ghostly": ["0-echo.md"]}
+
+
+async def test_a_review_seat_gets_every_prepass_report_in_seat_order(app: FastAPI) -> None:
+    """Issue 563: {prepass_dir} holds each passing pre-pass reply under its seat's name,
+    whatever the order; {prepass} still holds the last one."""
+    got: dict[str, Any] = {}
+
+    async def prep(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        pdir = Path(argv[2])
+        got["files"] = {p.name: p.read_text() for p in sorted(pdir.iterdir())}  # noqa: ASYNC240
+        got["prepass"] = Path(argv[1]).read_text()  # noqa: ASYNC240
+        got["dir"] = pdir
+        return 0, json.dumps({"workspace": "/w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(enabled=True, prepare_command=["prep", "{prepass}", "{prepass_dir}"]),
+        github=FakeGitHub(), commands=prep,
+    )
+    snap = _Snapshot(run_id="r", repo=REPO, pr=139, sha=SHA, last_idx=-1, step=None)
+    await engine._prepare(snap, "prudence", "", [("temperance", "T report"), ("constance", "C report")])
+    assert got["files"] == {"0-temperance.md": "T report", "1-constance.md": "C report"}
+    assert got["prepass"] == "C report"
+    assert not got["dir"].exists()  # removed when the command exits
 
 
 async def test_a_reply_review_seat_passes_on_lgtm_without_reading_github(app: FastAPI) -> None:
@@ -407,7 +436,7 @@ async def test_a_reply_review_seat_is_told_its_unposted_ruling_from_an_earlier_h
     assert body["round"] == 2 and body["prev_verdict"] == {"state": "Needs Minor Changes", "sha": OTHER}
 
 
-async def test_the_final_round_tells_the_reviewer_so(app: FastAPI) -> None:
+async def test_a_final_run_tells_the_reviewer_so(app: FastAPI) -> None:
     seen: list[str] = []
 
     async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
@@ -423,7 +452,8 @@ async def test_the_final_round_tells_the_reviewer_so(app: FastAPI) -> None:
     async with open_session(app.state.sessionmaker) as session:
         await store.create_run(session, repo=REPO, pr=139, sha=SHA, seats=["echo"], trigger="final")
     await engine.tick()
-    assert "final round" in seen[0] and "below Critical" in seen[0]
+    assert "final run past the round cap" in seen[0] and "below Critical" in seen[0]
+    assert "final round" not in seen[0]
 
 
 async def test_a_first_reply_review_gets_no_round_notes(app: FastAPI) -> None:

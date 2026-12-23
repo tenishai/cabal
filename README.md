@@ -77,6 +77,7 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
 - **Review runs and a merge gate** — `cbl review start|list|show|cancel|retry` queue
   and follow review runs. A pull-request head has one run, and only a failed one is
   queued again. A run is taken through its seats in order (default
+  `constance`, which checks that a claim agrees everywhere it appears, then
   `temperance`, which checks the assertions a change adds, then `prudence`, which
   reviews correctness). Off unless `[review] enabled`. A watch loop gives a new
   head a run, and queues a failed head again, for each PR that carries the

@@ -387,12 +387,14 @@ max_tokens = 16384
 # enabled = true
 # max_running = 3
 # step_timeout_s = 5400
-# seats_default = ["temperance", "prudence"]
-# seat_kinds = { temperance = "prepass", prudence = "github_review" }
+# seats_default = ["constance", "temperance", "prudence"]   # the default (issue 563)
+# seat_kinds = { constance = "prepass", temperance = "prepass", prudence = "github_review" }
 # # A Prudence that writes her review and posts nothing: "reply_review" reads her
 # # ruling from her reply. Its LGTM is never merged on.
 # review_logins = { prudence = "prudence-tenishai" }
 # # Prints {"workspace": ..., "brief": ..., "metadata": {...}} as its last stdout line.
+# # {prepass} is the last passing pre-pass seat's reply; {prepass_dir} is a directory with
+# # every passing pre-pass seat's reply, `<n>-<seat>.md` in seat order (issue 563).
 # prepare_command = ["/path/to/agents/scripts/fates-dispatch.sh", "--prepare-only", "--notes", "{notes}",
 #                    "--prepass", "{prepass}", "{seat}", "{repo}", "{pr}", "{sha}"]
 # cleanup_command = ["rm", "-rf", "{workspace}"]

@@ -652,7 +652,8 @@ class ReviewRepoConfig(_Open):
     check_closing: bool = True
     # A seat that must have passed at round 2 or later before a PR at round 3 or later
     # merges (agents REVIEW-PROCESS §4 rule 5). Empty: no such check. Seat narrowing
-    # (`prose_paths`, `after_verdict_skip`) never skips it; a `final` run does.
+    # (`prose_paths`, `after_verdict_skip`) never skips it. It must be one of the
+    # repo's seats (issue 562).
     concordance_seat: str = ""
 
     @model_validator(mode="after")
@@ -702,9 +703,13 @@ class ReviewRule(_Strict):
 
 SeatKind = Literal["prepass", "github_review", "reply_review"]
 
+# The seats a run gets when neither the request nor `[review] seats_default` names
+# any (issue 563): Constance's audit, Temperance's pre-pass, then Prudence's review.
+DEFAULT_SEATS: tuple[str, ...] = ("constance", "temperance", "prudence")
+
 
 def _default_seat_kinds() -> dict[str, SeatKind]:
-    return {"temperance": "prepass", "prudence": "github_review"}
+    return {"constance": "prepass", "temperance": "prepass", "prudence": "github_review"}
 
 
 class ReviewConfig(_Open):
@@ -720,7 +725,7 @@ class ReviewConfig(_Open):
     # A seat with no outcome this long after its dispatch fails the step, once
     # retried. Fates on a large diff take 20-40 minutes.
     step_timeout_s: float = Field(default=5400.0, gt=0)
-    seats_default: list[str] = Field(default_factory=lambda: ["temperance", "prudence"])
+    seats_default: list[str] = Field(default_factory=lambda: list(DEFAULT_SEATS))
     # How each seat's outcome is read. "prepass": its reply carries `## Verdict`
     # with an "N wrong" count, and any WRONG stops the run. "github_review": the
     # outcome is the review `review_logins[seat]` posted on the PR at the run's sha,
@@ -732,13 +737,15 @@ class ReviewConfig(_Open):
     )
     review_logins: dict[str, str] = Field(default_factory=lambda: {"prudence": "prudence-tenishai"})
     # Prepares one seat's checkout. argv; each element may use {seat}, {repo}, {pr},
-    # {sha}, {notes} (a file holding the round's notes for the brief, or empty) and
-    # {prepass} (for a github_review or reply_review seat, a file holding the reply of the pre-pass
-    # seat that ran before it, or empty).
+    # {sha}, {notes} (a file holding the round's notes for the brief, or empty),
+    # {prepass} (for a github_review or reply_review seat, a file holding the reply of the
+    # last pre-pass seat that passed before it, or empty) and {prepass_dir} (for the same
+    # seats, a directory holding the reply of every pre-pass seat that passed, one
+    # `<n>-<seat>.md` each, numbered in seat order, or empty; issue 563).
     # Its stdout's last line is one JSON object: {"workspace": <path>, "brief":
     # <text>, "metadata": {...}}. The brief and metadata go to the seat as they are.
-    # The {notes} and {prepass} files are removed when the command exits, so it must
-    # copy what it needs (fates-dispatch.sh puts both into the brief).
+    # The {notes}, {prepass} and {prepass_dir} files are removed when the command
+    # exits, so it must copy what it needs (fates-dispatch.sh puts them into the brief).
     prepare_command: list[str] = Field(default_factory=list)
     # Run after a step ends, argv with {workspace}. Unset: the workspace stays.
     cleanup_command: list[str] = Field(default_factory=list)
@@ -789,7 +796,20 @@ class ReviewConfig(_Open):
             w = rule.when
             if w.round is not None and w.round_lt is not None:
                 raise ValueError(f"review.on[{i}].when: round and round_lt can't both be set")
+        for name, repo in self.repos.items():
+            seats = self.seats_for(name)
+            if repo.concordance_seat and repo.concordance_seat not in seats:
+                raise ValueError(
+                    f'review.repos."{name}".concordance_seat {repo.concordance_seat!r} is not one of the '
+                    f"repo's seats ({', '.join(seats)}); every PR at round 3 or later would end unmerged"
+                )
         return self
+
+    def seats_for(self, repo: str) -> list[str]:
+        """The seats a run of `repo` gets when the request names none: the repo's own,
+        else `seats_default`."""
+        own = self.repos.get(repo)
+        return list(own.seats) if own is not None and own.seats else list(self.seats_default)
 
     def max_rounds(self, repo: str) -> int:
         """The round cap for `repo` (issue 555): its own, else `[review.rounds] max`. 0: none."""

@@ -2,7 +2,7 @@
 
 A run is keyed by (repo, pr, sha), so a head has one run: asking again for the
 same head returns the run already there. Its steps are the seats in order, e.g.
-Temperance's pre-pass, then Prudence. This module only records runs; the engine
+Constance's audit, Temperance's pre-pass, then Prudence. This module only records runs; the engine
 that claims and drives them is a later step.
 
 A run that ended `failed` gave no verdict on the code: the review set broke (a
@@ -28,11 +28,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from cabal.config.identity import DEFAULT_SEATS
 from cabal.core.models import ReviewRun, ReviewStep
 
 log = structlog.get_logger(__name__)
 
-DEFAULT_SEATS: tuple[str, ...] = ("temperance", "prudence")
 RUN_STATES = frozenset(
     {"queued", "running", "approved", "changes", "stopped", "failed", "merging", "merged", "unmerged", "canceled"}
 )
@@ -42,7 +42,7 @@ OPEN_STATES = frozenset({"queued", "running", "merging"})
 RETRYABLE_STATES = frozenset({"failed"})
 # base_update: the merge gate queued it after a base update changed the PR's diff (issue 499).
 # final: an operator override past the round cap (issue 555), usable on any later head;
-# only the review seats run.
+# it runs the same seats as any other run (issue 566).
 TRIGGERS = frozenset({"cli", "label", "base_update", "final"})
 # Runs that gave no verdict on the code, so they aren't rounds (issue 555).
 NOT_A_ROUND = frozenset({"canceled", "failed"})
@@ -156,9 +156,9 @@ async def create_run(
         round_ = round_of(await earlier_runs(session, repo, pr, sha))
         if round_ > max_rounds:
             raise RoundCapped(
-                f"{repo}#{pr} would be round {round_}, past the cap of {max_rounds}: queue the final "
-                "round (trigger final, `cbl review start --final`), which runs the review seats only; "
-                "file every finding below Critical"
+                f"{repo}#{pr} would be round {round_}, past the cap of {max_rounds}: queue a final run "
+                "(trigger final, `cbl review start --final`), which runs every seat; file every finding "
+                "below Critical"
             )
     run = ReviewRun(
         id=str(uuid.uuid4()),
