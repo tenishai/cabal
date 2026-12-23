@@ -6,6 +6,8 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-23
+
 ### Added
 
 - **Merge gate: closing keywords and concordance** (issue 556, docs/review-merge-checks.md). Before merging, the gate refuses a closing keyword that binds no issue and a bound issue that is already closed (`check_closing`, on by default for a repo with `merge = true`; one GraphQL query per merge). With `concordance_seat`, a PR at round 3 or later merges only if that seat passed at round 2 or later, and seat narrowing never skips it. Only a passing step counts.
@@ -15,10 +17,14 @@ Pull requests and issues are in tenishai/cabal.
 ### Upgrading
 
 - **Database migration: the schema moves from `c7f2a9e4b318` to `d4a8f1c6b2e9`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.rule_state` JSON column (#456); no existing value changes.
-- **New `[review]` keys, all optional:** `on` (the rules, none by default), `rules_window_s` (3600), `rules_max_attempts` (3), `stop_file`, `stop_dir`.
+- **New `[review]` keys, all optional:** `on` (the rules, none by default), `rules_window_s` (3600), `rules_max_attempts` (3), `stop_file`, `stop_dir`, and the `[review.rounds]` table (`max`, `prose_paths`, `after_verdict_skip`; off by default).
+- **New `[review.repos."o/r"]` keys:** `max_rounds`, `concordance_seat` (both off by default) and `check_closing`.
+- **`check_closing` is on by default.** Every repo with `merge = true` now has its closing lines checked before a merge, with one GraphQL call per merge on the same token. A PR whose body has a closing keyword GitHub didn't bind, or that closes an issue already closed, now ends `unmerged` instead of merging. Set `check_closing = false` for the old behaviour.
+- **`cbl review start --final`** needs this cabal's server: an older server refuses the `final` trigger.
 
 ### Fixed
 
+- A pre-pass reply that writes its counts as a sentence ("0 are wrong") is read, instead of being retried as "no verdict" (#554).
 - Cancelling a recovery call or closing its stream early no longer blocks later LLM calls. Results from calls made before the circuit opened no longer affect recovery (#547).
 
 ## [0.7.1] — 2026-12-12
