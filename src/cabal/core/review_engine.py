@@ -1906,7 +1906,16 @@ class ReviewEngine:
             await self._gate_unreadable(run_id, exc, "the PR's closing issues", waited, late, said)
             return
         if refused:
-            await self._end_merge(run_id, "unmerged", refused[:300], said)
+            # An earlier merge call may have landed with its reply lost: its issue is now
+            # closed, which reads as a refusal here. The PR is then merged, and the run
+            # must say so.
+            done = await self._merged_already(repo, pr, sha)
+            if done is not None:
+                await self._end_merge(
+                    run_id, "merged", f"merged as {done[:12]}{note} (found before the merge checks)"[:300], said
+                )
+            else:
+                await self._end_merge(run_id, "unmerged", refused[:300], said)
             return
         if not await self._claim(run_id):
             return

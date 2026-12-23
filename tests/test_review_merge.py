@@ -479,6 +479,20 @@ async def test_a_refusal_after_a_lost_merge_records_merged(app: FastAPI) -> None
     assert body["state"] == "merged" and body["reason"] == f"merged as {MERGED[:12]} (found after HTTP 405)"
 
 
+async def test_a_closed_issue_after_a_lost_merge_records_merged(app: FastAPI) -> None:
+    # Prudence, PR 560: an earlier merge call landed and closed #12, its reply lost.
+    gh = MergeGitHub()
+    gh.body = "Closes #12"
+    gh.bound = {f"{REPO}#12".lower(): "CLOSED"}
+    gh.already = MERGED
+    engine = _engine(app, gh)
+    run_id = await _merging(app)
+    await engine._gate(run_id, datetime.now(UTC))
+    body = await _run(app, run_id)
+    assert body["state"] == "merged" and "found before the merge checks" in body["reason"]
+    assert gh.merges == []
+
+
 async def test_the_rest_client_reads_whether_a_pull_is_merged_at_the_sha() -> None:
     from cabal.core.review_engine import GitHubREST
 
