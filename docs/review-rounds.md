@@ -26,7 +26,7 @@ This is not the run's own `round` field, which `[[review.on]]` `round` and `roun
 
 `create_run` refuses a new head from round `max + 1` on, so it holds for every way a run starts: `cbl review start`, the label watcher and `POST /reviews`. Two triggers pass it:
 
-- `final`, the last round, which runs the review seats only (`github_review` and `reply_review`). Its reviewer's brief says so and asks for every finding; anything below Critical becomes an issue, not another round. Start it with `cbl review start --final`.
+- `final`, which runs the review seats only (`github_review` and `reply_review`). It is an operator override, not a one-time round: every later head is past the cap too, and each may be queued as `final`. Its reviewer's brief says so and asks for every finding; anything below Critical becomes an issue, not another round. Start it with `cbl review start --final`.
 - `base_update`, the merge gate's own run after it merges the base in (docs/review-base-update.md). That run isn't the author's rework.
 
 `POST /reviews` answers a refusal with 409. The label watcher removes the label and comments on the PR with the reason.

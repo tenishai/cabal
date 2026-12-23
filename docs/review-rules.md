@@ -22,7 +22,7 @@ do    = { dispatch = "group:wright", template = "briefs/fixup.md", key = "pr" }
 flowchart TD
     ended["run ends (_finish / _end_merge)"] --> notify["notify_command"]
     notify --> fire["_fire_rules"]
-    tick["every tick: reconcile ended runs\n(within rules_window_s)"] --> fire
+    tick["every tick: reconcile ended runs\n(no record: within rules_window_s;\nany record: however old)"] --> fire
     fire --> match{"row matches?"}
     match -- no --> done["nothing"]
     match -- yes --> stop{"stop flag?"}
