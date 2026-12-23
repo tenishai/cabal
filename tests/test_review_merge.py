@@ -51,6 +51,14 @@ class MergeGitHub:
         self.changes: BaseChanges | Exception = BaseChanges("main", 0, frozenset(), True)
         self.files = frozenset({"src/app.py", "tests/test_app.py"})
         self.files_complete = True
+        self.body = ""
+        self.bound: dict[str, str] = {}
+        self.closing_error: Exception | None = None
+
+    async def closing(self, repo: str, pr: int) -> tuple[str, dict[str, str]]:
+        if self.closing_error is not None:
+            raise self.closing_error
+        return self.body, dict(self.bound)
 
     async def head_sha(self, repo: str, pr: int) -> str:
         return SHA
@@ -680,3 +688,126 @@ async def test_rest_mergeable() -> None:
         assert [await gh.mergeable("o/r", 5) for _ in range(3)] == [None, False, True]
     finally:
         await gh.aclose()
+
+
+# ---- closing keywords and concordance (issue 556) -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body, bound, refused",
+    [
+        ("Closes #12", {f"{REPO}#12": "OPEN"}, None),
+        ("Closes tenishai/cabal#3", {"tenishai/cabal#3": "OPEN"}, None),
+        ("Closes 🎫techne#831", {}, "binds no issue"),
+        ("Closes #12, #13", {f"{REPO}#12": "OPEN"}, None),
+        ("Closes #12\nCloses #13", {f"{REPO}#12": "OPEN"}, "binds no issue"),
+        ("Closes #12", {f"{REPO}#12": "CLOSED"}, "already closed"),
+        ("Write `Closes #9` to close it.\n```\nFixes #10\n```", {}, None),
+        ("No closing line.", {}, None),
+    ],
+)
+def test_closing_problems(body: str, bound: dict[str, str], refused: str | None) -> None:
+    from cabal.core.review_engine import closing_problems
+
+    problems = closing_problems(body, REPO, {k.lower(): v for k, v in bound.items()})
+    if refused is None:
+        assert problems == []
+    else:
+        assert problems and refused in problems[0]
+
+
+async def test_an_unbound_closing_keyword_stops_the_merge(app: FastAPI) -> None:
+    gh = MergeGitHub()
+    gh.body = "Closes 🎫techne#831"
+    engine = _engine(app, gh)
+    run_id = await _merging(app)
+    await engine._gate(run_id, datetime.now(UTC))
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged" and "binds no issue" in body["reason"]
+    assert gh.merges == []
+
+
+async def test_check_closing_off_merges_anyway(app: FastAPI) -> None:
+    gh = MergeGitHub()
+    gh.body = "Closes 🎫techne#831"
+    engine = _engine(app, gh, ReviewRepoConfig(merge=True, check_closing=False))
+    run_id = await _merging(app)
+    await engine._gate(run_id, datetime.now(UTC))
+    assert (await _run(app, run_id))["state"] == "merged"
+
+
+async def test_an_unreadable_binding_waits_then_gives_up(app: FastAPI) -> None:
+    gh = MergeGitHub()
+    gh.closing_error = RuntimeError("GraphQL down")
+    engine = _engine(app, gh)
+    run_id = await _merging(app)
+    await engine._gate(run_id, datetime.now(UTC))
+    assert (await _run(app, run_id))["state"] == "merging" and gh.merges == []
+    gh.closing_error = _error(403, "forbidden")
+    await engine._gate(run_id, datetime.now(UTC))
+    body = await _run(app, run_id)
+    assert body["state"] == "unmerged" and "closing issues unreadable: HTTP 403" in body["reason"]
+
+
+async def _earlier(app: FastAPI, sha: str, steps: dict[str, str], hours_ago: int) -> None:
+    from sqlalchemy import update
+
+    from cabal.core.models import ReviewRun, ReviewStep
+
+    async with open_session(app.state.sessionmaker) as session:
+        run, _ = await store.create_run(session, repo=REPO, pr=139, sha=sha, seats=list(steps))
+        # created_at has one-second resolution, and rounds are ordered by it.
+        when = datetime.now(UTC) - timedelta(hours=hours_ago)
+        await session.execute(
+            update(ReviewRun).where(ReviewRun.id == run.id).values(state="changes", created_at=when)
+        )
+        for seat, state in steps.items():
+            await session.execute(
+                update(ReviewStep).where(ReviewStep.run_id == run.id, ReviewStep.seat == seat).values(state=state)
+            )
+
+
+@pytest.mark.parametrize(
+    "history, merged",
+    [
+        ([{"constance": "passed"}, {"constance": "stopped"}], False),  # passed only in round 1
+        ([{"constance": "stopped"}, {"constance": "passed"}], True),   # passed in round 2
+        ([{"constance": "passed"}], True),                              # this run is round 2
+    ],
+)
+async def test_round_three_needs_a_concordance_pass_since_round_two(
+    app: FastAPI, history: list[dict[str, str]], merged: bool
+) -> None:
+    for i, steps in enumerate(history):
+        await _earlier(app, f"{i + 1:040x}", steps, hours_ago=10 - i)
+    gh = MergeGitHub()
+    engine = _engine(app, gh, ReviewRepoConfig(merge=True, concordance_seat="constance"))
+    run_id = await _merging(app)
+    await engine._gate(run_id, datetime.now(UTC))
+    body = await _run(app, run_id)
+    assert body["state"] == ("merged" if merged else "unmerged")
+    if not merged:
+        assert "no passing constance step since round 2" in body["reason"]
+
+
+async def test_the_rest_client_reads_the_binding_over_graphql() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"data": {"repository": {"pullRequest": {
+            "body": "Closes #5",
+            "closingIssuesReferences": {"nodes": [
+                {"number": 5, "state": "OPEN", "repository": {"nameWithOwner": "Tenishai/Techne-Next"}}
+            ]},
+        }}}})
+
+    for api, url in [("https://api.github.com", "https://api.github.com/graphql"),
+                     ("https://ghe.example/api/v3", "https://ghe.example/api/graphql")]:
+        gh = GitHubREST(api, None, transport=httpx.MockTransport(handler))
+        try:
+            body, bound = await gh.closing(REPO, 139)
+        finally:
+            await gh.aclose()
+        assert body == "Closes #5" and bound == {"tenishai/techne-next#5": "OPEN"}
+        assert seen[-1] == url

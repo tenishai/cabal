@@ -645,6 +645,13 @@ class ReviewRepoConfig(_Open):
     allow_forks: bool = False
     # This repo's round cap (issue 555); unset: `[review.rounds] max`.
     max_rounds: int | None = Field(default=None, ge=0)
+    # Before a merge (issue 556): refuse a closing keyword that binds no issue, and a
+    # bound issue that is already closed.
+    check_closing: bool = True
+    # A seat that must have passed at round 2 or later before a PR at round 3 or later
+    # merges (agents REVIEW-PROCESS §4 rule 5). Empty: no such check. This seat is
+    # never skipped by `[review.rounds] after_verdict_skip`.
+    concordance_seat: str = ""
 
     @model_validator(mode="after")
     def _no_fork_merges(self) -> ReviewRepoConfig:

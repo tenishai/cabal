@@ -89,6 +89,12 @@ def test_after_verdict_skip_keeps_a_second_review_seat() -> None:
     assert sorted(skips) == ["constance"]
 
 
+def test_the_concordance_seat_is_kept_after_a_verdict() -> None:
+    skips = plan_skips(SEATS, kind, "cli", PriorRun(HEADS[0], "changes", None), False,
+                       ReviewRoundsConfig(after_verdict_skip=["constance", "temperance"]), frozenset({"constance"}))
+    assert sorted(skips) == ["temperance"]
+
+
 def test_the_final_round_runs_the_review_seats_only() -> None:
     assert sorted(_plan(trigger="final")) == ["constance", "temperance"]
 

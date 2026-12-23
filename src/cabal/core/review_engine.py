@@ -130,6 +130,7 @@ from cabal.core.reviews import (
     RoundCapped,
     create_run,
     earlier_runs,
+    find_run,
     get_run,
 )
 
@@ -235,6 +236,7 @@ class GitHub(Protocol):
     async def on_branch(self, repo: str, ref: str, sha: str) -> bool: ...
     async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff: ...
     async def compare_files(self, repo: str, base: str, head: str) -> tuple[frozenset[str], bool]: ...
+    async def closing(self, repo: str, pr: int) -> tuple[str, dict[str, str]]: ...
 
 
 @dataclass(frozen=True)
@@ -267,6 +269,8 @@ class GitHubREST:
         self._client = httpx.AsyncClient(
             base_url=api.rstrip("/"), headers=headers, timeout=30.0, transport=transport
         )
+        root = api.rstrip("/")
+        self._graphql = root[: -len("/v3")] + "/graphql" if root.endswith("/api/v3") else root + "/graphql"
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -416,6 +420,27 @@ class GitHubREST:
             page += 1
         return frozenset(_paths(files)), status == "ahead" and len(files) < COMPARE_FILE_CAP
 
+    async def closing(self, repo: str, pr: int) -> tuple[str, dict[str, str]]:
+        """The PR's body, and the issues GitHub binds it to close, as "owner/name#N"
+        (lower case) -> "OPEN" or "CLOSED" (issue 556). REST doesn't return the binding,
+        so this is GraphQL, at the API root's /graphql (GitHub Enterprise: /api/graphql)."""
+        owner, name = repo.split("/", 1)
+        query = (
+            "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){"
+            "body closingIssuesReferences(first:50){nodes{number state repository{nameWithOwner}}}}}}"
+        )
+        resp = await self._client.post(self._graphql, json={"query": query, "variables": {"o": owner, "n": name, "p": pr}})
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("errors"):
+            raise RuntimeError(f"GraphQL: {str(data['errors'])[:200]}")
+        node = data["data"]["repository"]["pullRequest"]
+        bound = {
+            f"{i['repository']['nameWithOwner']}#{i['number']}".lower(): str(i["state"])
+            for i in node["closingIssuesReferences"]["nodes"]
+        }
+        return str(node.get("body") or ""), bound
+
     async def mergeable(self, repo: str, pr: int) -> bool | None:
         """False if the PR conflicts with its base. None while GitHub is still
         working it out, which it does the first time anyone asks."""
@@ -524,6 +549,34 @@ def _paths(files: list[dict[str, Any]]) -> set[str]:
         if f.get("previous_filename"):
             out.add(str(f["previous_filename"]))
     out.discard("")
+    return out
+
+
+# A closing keyword and what it names (issue 556): the line forms tenishai/agents
+# scripts/fates-merge.sh checks, which are the forms GitHub might bind.
+_CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[\s:]+(\S*?#\d+|\S*?/issues/\d+)", re.IGNORECASE)
+_FENCE = re.compile(r"(?ms)^ {0,3}(```|~~~).*?^ {0,3}\1[^\n]*$")
+_INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+
+
+def closing_problems(body: str, repo: str, bound: dict[str, str]) -> list[str]:
+    """Why the PR's closing lines are unsafe to merge (issue 556): a keyword that binds
+    no issue (techne PR 934 wrote "Closes 🎫techne#831", merged, and left the issue
+    open), or a bound issue that is already closed. `bound` maps "owner/name#N", lower
+    case, to GitHub's state. Quoted examples (fenced blocks, inline code) don't count."""
+    text = _INLINE_CODE.sub("", _FENCE.sub("", body))
+    out: list[str] = []
+    for line in text.splitlines():
+        for m in _CLOSING.finditer(line):
+            tok = m.group(1)
+            url = re.search(r"github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)", tok)
+            ref = re.fullmatch(r"([\w.-]+/[\w.-]+)?#(\d+)", tok)
+            key = (f"{url.group(1)}#{url.group(2)}" if url
+                   else f"{ref.group(1) or repo}#{ref.group(2)}" if ref else None)
+            if key is None or key.lower() not in bound:
+                out.append(f'"{line.strip()[:80]}" binds no issue; GitHub binds only "Closes #N" or '
+                           '"Closes owner/repo#N", one keyword per issue')
+    out += [f"{key} is bound but already closed" for key, state in sorted(bound.items()) if state.upper() != "OPEN"]
     return out
 
 
@@ -766,6 +819,7 @@ def plan_skips(
     prior: PriorRun | None,
     prose: bool,
     rounds: ReviewRoundsConfig,
+    keep: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """The seats to skip on a run, each with why (issue 555). Never every review seat:
     a plan that would leave none is dropped, so the run keeps all its seats."""
@@ -779,7 +833,7 @@ def plan_skips(
             skips = {s: why for s in seats if kind_of(s) == "prepass"}
         elif prior.state in ("changes", "approved"):
             why = f"skipped after the verdict at {prior.sha[:12]} ([review.rounds] after_verdict_skip)"
-            skips = {s: why for s in seats if s in rounds.after_verdict_skip and s not in reviewers}
+            skips = {s: why for s in seats if s in rounds.after_verdict_skip and s not in reviewers and s not in keep}
     if not reviewers or all(s in skips for s in reviewers):
         return {}
     return skips
@@ -1110,7 +1164,9 @@ class ReviewEngine:
                 prose = plain and prose_only(paths, self._cfg.rounds.prose_paths)
             except Exception as exc:  # noqa: BLE001 -- unread means a full round, never a skipped seat
                 log.warning("review.compare_unreadable", run_id=run_id, error=repr(exc))
-        skips = plan_skips(seats, self._kind, trigger or "cli", prior, prose, self._cfg.rounds)
+        repo_cfg = self._cfg.repos.get(repo)
+        keep = frozenset({repo_cfg.concordance_seat}) if repo_cfg and repo_cfg.concordance_seat else frozenset()
+        skips = plan_skips(seats, self._kind, trigger or "cli", prior, prose, self._cfg.rounds, keep)
         if not skips:
             return
         async with open_session(self._state.sessionmaker) as session:
@@ -1844,6 +1900,14 @@ class ReviewEngine:
         # A comment goes on the PR only on the base-update path, where the run
         # did something to the branch that its author should hear about.
         said = pr if note else None
+        try:
+            refused = await self._merge_refusal(run_id, repo, pr, sha)
+        except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+            await self._gate_unreadable(run_id, exc, "the PR's closing issues", waited, late, said)
+            return
+        if refused:
+            await self._end_merge(run_id, "unmerged", refused[:300], said)
+            return
         if not await self._claim(run_id):
             return
         try:
@@ -1872,6 +1936,36 @@ class ReviewEngine:
                 log.warning("review.merge_failed", run_id=run_id, error=repr(exc))
             return
         await self._end_merge(run_id, "merged", f"merged as {merged[:12]}{note}"[:300], said)
+
+    async def _merge_refusal(self, run_id: str, repo: str, pr: int, sha: str) -> str:
+        """Why this PR may not merge yet beyond its approval, CI and base (issue 556),
+        or "" if nothing stops it. Raises when GitHub can't be read."""
+        repo_cfg = self._cfg.repos.get(repo)
+        if repo_cfg is None:
+            return ""
+        problems: list[str] = []
+        if repo_cfg.concordance_seat:
+            missing = await self._concordance_missing(repo, pr, sha, repo_cfg.concordance_seat)
+            if missing:
+                problems.append(missing)
+        if repo_cfg.check_closing:
+            body, bound = await self._gh.closing(repo, pr)
+            problems += closing_problems(body, repo, bound)
+        if problems:
+            log.warning("review.merge_refused", run_id=run_id, repo=repo, pr=pr, problems=problems)
+        return "; ".join(problems)
+
+    async def _concordance_missing(self, repo: str, pr: int, sha: str, seat: str) -> str:
+        """From round 3 on, `seat` must have passed in a run of this PR at round 2 or
+        later (REVIEW-PROCESS §4 rule 5: the body becomes the squash commit message)."""
+        async with open_session(self._state.sessionmaker) as session:
+            earlier = await earlier_runs(session, repo, pr, sha)
+            current = await find_run(session, repo, pr, sha)
+            runs = [*reversed(earlier), *([current] if current is not None else [])]
+            if len(runs) < 3:
+                return ""
+            ok = any(s.seat == seat and s.state == "passed" for r in runs[1:] for s in r.steps)
+        return "" if ok else f"round {len(runs)} and no passing {seat} step since round 2 (concordance_seat)"
 
     async def _gate_unreadable(
         self, run_id: str, exc: Exception, what: str, waited: float, late: bool, say: int | None = None
