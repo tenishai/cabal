@@ -18,7 +18,9 @@ A pattern is an `fnmatch` glob over the path from the repo root. `*` crosses `/`
 
 ## What counts as a round
 
-A run's round is 1 plus the PR's earlier heads whose runs ended in anything but `canceled` or `failed`. A head has one run, and a retry reuses it, so the same head is never two rounds.
+For the cap, a run's round is 1 plus the PR's earlier heads whose runs are in any state but `canceled` or `failed`, open runs included. A head has one run, so a head counts once however often it is retried.
+
+This is not the run's own `round` field, which `[[review.on]]` `round` and `round_lt` and the `{round}` placeholder read (docs/review-rules.md): a retry raises that one on the same head. So `max = 3` and `round_lt = 3` count different things.
 
 ## The cap
 
@@ -33,7 +35,7 @@ A run's round is 1 plus the PR's earlier heads whose runs ended in anything but 
 
 When the engine claims a run, before its first seat starts, it reads the PR's newest earlier run and marks seats `skipped`, each with `outcome.skipped` saying why:
 
-- **A prose fix after a pre-pass stop.** If the last run stopped at a `prepass` seat and every file changed since that head matches `prose_paths`, the pre-pass seats are skipped. The changed files come from GitHub's compare of the two heads. A compare that isn't a plain fast-forward (a rebase, say), lists GitHub's maximum of files or can't be read counts as code, so the run keeps every seat.
+- **A prose fix after a pre-pass stop.** If a `prepass` seat stopped the last run on its findings, and every file changed since that head matches `prose_paths`, the pre-pass seats are skipped. A run stopped because its head moved doesn't count: its seats never finished. The changed files come from GitHub's compare of the two heads. A compare that isn't a plain fast-forward (a rebase, say), lists GitHub's maximum of files or can't be read counts as code, so the run keeps every seat.
 - **After a verdict.** If the last run ended `changes` or `approved`, the seats in `after_verdict_skip` are skipped. A review seat is never skipped this way.
 - **The final round** skips every seat that isn't a review seat.
 
