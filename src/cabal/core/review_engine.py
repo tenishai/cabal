@@ -574,8 +574,8 @@ def closing_problems(body: str, repo: str, bound: dict[str, str]) -> list[str]:
             key = (f"{url.group(1)}#{url.group(2)}" if url
                    else f"{ref.group(1) or repo}#{ref.group(2)}" if ref else None)
             if key is None or key.lower() not in bound:
-                out.append(f'"{line.strip()[:80]}" binds no issue; GitHub binds only "Closes #N" or '
-                           '"Closes owner/repo#N", one keyword per issue')
+                out.append(f'"{line.strip()[:80]}" binds no issue; GitHub binds only a closing keyword '
+                           '(Closes, Fixes, Resolves) followed by "#N" or "owner/repo#N", one keyword per issue')
     out += [f"{key} is bound but already closed" for key, state in sorted(bound.items()) if state.upper() != "OPEN"]
     return out
 
@@ -830,7 +830,7 @@ def plan_skips(
     elif prior is not None:
         if prior.state == "stopped" and prior.stopped_seat and kind_of(prior.stopped_seat) == "prepass" and prose:
             why = f"the last run stopped at {prior.stopped_seat} and the fix since {prior.sha[:12]} is prose only"
-            skips = {s: why for s in seats if kind_of(s) == "prepass"}
+            skips = {s: why for s in seats if kind_of(s) == "prepass" and s not in keep}
         elif prior.state in ("changes", "approved"):
             why = f"skipped after the verdict at {prior.sha[:12]} ([review.rounds] after_verdict_skip)"
             skips = {s: why for s in seats if s in rounds.after_verdict_skip and s not in reviewers and s not in keep}
