@@ -41,7 +41,13 @@ OPEN_STATES = frozenset({"queued", "running", "merging"})
 # A run that ended in one of these can be queued again at its head (issue 505).
 RETRYABLE_STATES = frozenset({"failed"})
 # base_update: the merge gate queued it after a base update changed the PR's diff (issue 499).
-TRIGGERS = frozenset({"cli", "label", "base_update"})
+# final: the last round past the cap (issue 555); only the review seats run.
+TRIGGERS = frozenset({"cli", "label", "base_update", "final"})
+# Runs that gave no verdict on the code, so they aren't rounds (issue 555).
+NOT_A_ROUND = frozenset({"canceled", "failed"})
+# Triggers the round cap doesn't refuse: the final round itself, and the merge gate's
+# base update, which isn't the author's rework.
+UNCAPPED = frozenset({"final", "base_update"})
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -50,6 +56,10 @@ _SEAT = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 class InvalidRun(ValueError):
     """The request can't name a review run: a bad repo, pr, sha or seat list."""
+
+
+class RoundCapped(InvalidRun):
+    """The PR is past its round cap (issue 555); only a `final` run may be queued."""
 
 
 class StaleRun(RuntimeError):
@@ -90,6 +100,23 @@ async def find_run(session: AsyncSession, repo: str, pr: int, sha: str) -> Revie
     return result.scalar_one_or_none()
 
 
+async def earlier_runs(session: AsyncSession, repo: str, pr: int, sha: str) -> list[ReviewRun]:
+    """The PR's runs at other heads that count as rounds, newest first (issue 555)."""
+    result = await session.execute(
+        select(ReviewRun)
+        .where(ReviewRun.repo == repo, ReviewRun.pr == pr, ReviewRun.sha != sha,
+               ReviewRun.state.not_in(NOT_A_ROUND))
+        .order_by(ReviewRun.created_at.desc(), ReviewRun.id.desc())
+        .options(selectinload(ReviewRun.steps))
+    )
+    return list(result.scalars())
+
+
+def round_of(earlier: list[ReviewRun]) -> int:
+    """1 + the earlier heads. A head has one run (a retry reuses it), so runs count heads."""
+    return 1 + len(earlier)
+
+
 async def create_run(
     session: AsyncSession,
     *,
@@ -100,13 +127,16 @@ async def create_run(
     requested_by: str | None = None,
     trigger: str = "cli",
     retry_failed: bool = False,
+    max_rounds: int = 0,
 ) -> tuple[ReviewRun, bool]:
     """Queue a review of `repo#pr` at `sha`. Returns (run, created): asking
     for a head that already has a run returns that run and False. A head that
     got a verdict is not reviewed again; a new head (the author's fix) is a new
     run. With `retry_failed`, a head whose run ended `failed` is queued again as
     that run's next round (`retry_run`) and `created` is True; another writer
-    retrying it first leaves this call with the run and False."""
+    retrying it first leaves this call with the run and False. With `max_rounds`,
+    a new head past that many rounds raises RoundCapped unless the trigger is
+    `final` or `base_update` (issue 555)."""
     seats = list(seats) if seats else list(DEFAULT_SEATS)
     validate(repo, pr, sha, seats)
     if trigger not in TRIGGERS:
@@ -121,6 +151,14 @@ async def create_run(
                 again = await _reread(session, existing.id)
                 return (again if again is not None else existing), False
         return existing, False
+    if max_rounds and trigger not in UNCAPPED:
+        round_ = round_of(await earlier_runs(session, repo, pr, sha))
+        if round_ > max_rounds:
+            raise RoundCapped(
+                f"{repo}#{pr} would be round {round_}, past the cap of {max_rounds}: queue the final "
+                "round (trigger final, `cbl review start --final`), which runs the review seats only; "
+                "file every finding below Critical"
+            )
     run = ReviewRun(
         id=str(uuid.uuid4()),
         repo=repo,

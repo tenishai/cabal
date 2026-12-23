@@ -420,6 +420,12 @@ max_tokens = 16384
 # # rules_max_attempts = 3       # then notify_command gets event "rule_failed"
 # # stop_file = "review-stop"    # while it exists no rule dispatches (`cbl review stop` / `resume`)
 # # stop_dir = "review-stop.d"   # <owner>__<name> files: the same, for one repo
+# # Rounds (issue 555, docs/review-rounds.md). Off unless set.
+# [review.rounds]
+# max = 3                        # past it a new head is refused unless `cbl review start --final`
+# prose_paths = ["docs/**", "**/*.md", "tests/**"]   # a fix only here, after a pre-pass stop,
+#                                # skips the pre-pass seats
+# after_verdict_skip = ["constance"]   # seats skipped on the run after a verdict
 # [review.repos."tenishai/techne-next"]
 # merge = true                   # approved runs merge once CI is green, pinned to the sha (default false)
 #                                # It refuses when the base branch has changed, since the merge-base,
@@ -436,5 +442,6 @@ max_tokens = 16384
 #                                # head, and merge it if the PR's own diff is unchanged; else queue
 #                                # a review of it. Needs merge = true. docs/review-base-update.md
 # allow_forks = false           # review fork PRs; never with merge = true
+# max_rounds = 4                 # this repo's round cap; unset: [review.rounds] max
 # [review.repos."tenishai/cabal"]
 # seats = ["prudence"]           # this repo's seats; unset: seats_default
