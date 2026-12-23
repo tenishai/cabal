@@ -98,7 +98,7 @@ async def test_a_labelled_pr_gets_a_run_at_its_head_and_loses_the_label(app: Fas
     assert [(r["pr"], r["sha"], r["trigger"], r["requested_by"]) for r in runs] == [
         (139, SHA, "label", "label:dimartin")
     ]
-    assert runs[0]["seats"] == ["temperance", "prudence"]
+    assert runs[0]["seats"] == ["constance", "temperance", "prudence"]
     assert gh.removed == [(REPO, 139, LABEL)]  # not the unlabelled one, not the draft
 
 
@@ -129,7 +129,7 @@ async def test_per_repo_seats_and_an_unwatched_repo(app: FastAPI) -> None:
     )
     assert await engine.watch() == 2
     seats = {(r["repo"], r["pr"]): r["seats"] for r in await _runs(app)}
-    assert seats == {(REPO, 139): ["temperance", "prudence"], ("tenishai/cabal", 5): ["prudence"]}
+    assert seats == {(REPO, 139): ["constance", "temperance", "prudence"], ("tenishai/cabal", 5): ["prudence"]}
     assert "tenishai/kobo" not in gh.listed
 
 

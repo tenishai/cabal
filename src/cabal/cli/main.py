@@ -1128,6 +1128,8 @@ def _print_run(run: dict[str, Any]) -> None:
         f"{run['id']}  {run['repo']}#{run['pr']} at {run['sha'][:12]}  round {run['round']}  "
         f"{run['state']}" + (f" ({run['reason']})" if run.get("reason") else "")
     )
+    if run.get("left_out"):
+        typer.echo(f"  ! leaves out {', '.join(run['left_out'])}, a seat this repo runs by default")
     for step in run.get("steps", []):
         extra = f"  task {step['task_id']}" if step.get("task_id") else ""
         outcome = f"  {json.dumps(step['outcome'])}" if step.get("outcome") else ""
@@ -1156,10 +1158,10 @@ def review_start_cmd(
     pr: int = typer.Argument(..., help="Pull request number."),
     sha: str = typer.Option(..., "--sha", help="The full 40-character head commit to review."),
     seats: str = typer.Option(
-        "", "--seats", help="Comma-separated seats in order. Default: temperance,prudence."
+        "", "--seats", help="Comma-separated seats in order. Default: the repo's seats, else the set's [review] seats_default."
     ),
     final: bool = typer.Option(
-        False, "--final", help="Review past the round cap, with the review seats only; any head past the cap may use it (issue 555)."
+        False, "--final", help="Review past the round cap, with every seat; any head past the cap may use it (issues 555, 566)."
     ),
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:

@@ -670,7 +670,7 @@ def review_start(
     *, token: str, repo: str, pr: int, sha: str, seats: list[str] | None = None, final: bool = False
 ) -> dict[str, Any]:
     """POST /reviews (cabal issue 399): queue a review of one PR head. `final` queues a
-    review past the round cap, with the review seats only (issue 555)."""
+    review past the round cap, with every seat (issues 555, 566)."""
     payload: dict[str, Any] = {"repo": repo, "pr": pr, "sha": sha}
     if seats:
         payload["seats"] = seats

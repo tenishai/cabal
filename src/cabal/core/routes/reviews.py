@@ -44,10 +44,19 @@ class CancelRequest(BaseModel):
     reason: str = Field(default="canceled by the operator", max_length=500)
 
 
-def _default_seats(request: Request) -> list[str] | None:
-    """`[review] seats_default`, or None for the built-in default."""
+def _default_seats(request: Request, repo: str) -> list[str] | None:
+    """The repo's `seats`, else `[review] seats_default`; None for the built-in default."""
     cfg = getattr(request.app.state, "review_config", None)
-    return list(cfg.seats_default) if cfg is not None else None
+    return cfg.seats_for(repo) if cfg is not None else None
+
+
+def _body(request: Request, run: Any) -> dict[str, Any]:
+    """The run as JSON, with `left_out`: the seats this repo runs by default that the
+    run doesn't have (issue 563). Read from today's config, not stored with the run."""
+    body = store.to_dict(run)
+    default = _default_seats(request, run.repo) or list(store.DEFAULT_SEATS)
+    body["left_out"] = [s for s in default if s not in (run.seats or [])]
+    return body
 
 
 def _max_rounds(request: Request, repo: str) -> int:
@@ -70,7 +79,7 @@ async def queue_review(
                 repo=req.repo,
                 pr=req.pr,
                 sha=req.sha,
-                seats=req.seats or _default_seats(request),
+                seats=req.seats or _default_seats(request, req.repo),
                 requested_by=claims.get("sub"),
                 trigger=req.trigger,
                 max_rounds=_max_rounds(request, req.repo),
@@ -79,7 +88,7 @@ async def queue_review(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except store.InvalidRun as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        body = store.to_dict(run)
+        body = _body(request, run)
     return {"created": created, "run": body}
 
 
@@ -105,7 +114,7 @@ async def retry_review(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except store.StaleRun as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"run": store.to_dict(retried)}
+        return {"run": _body(request, retried)}
 
 
 @router.get("")
@@ -121,7 +130,7 @@ async def list_reviews(
             runs = await store.list_runs(session, state=state, limit=limit)
         except store.InvalidRun as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"runs": [store.to_dict(r) for r in runs]}
+        return {"runs": [_body(request, r) for r in runs]}
 
 
 @router.get("/{run_id}")
@@ -135,7 +144,7 @@ async def show_review(
         run = await store.get_run(session, run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"no review run {run_id}")
-        return {"run": store.to_dict(run)}
+        return {"run": _body(request, run)}
 
 
 @router.post("/{run_id}/cancel")
@@ -163,4 +172,4 @@ async def cancel_review(
     async with open_session(request.app.state.sessionmaker) as session:
         fresh = await store.get_run(session, run_id)
         assert fresh is not None
-        return {"run": store.to_dict(fresh), "aborted": aborted}
+        return {"run": _body(request, fresh), "aborted": aborted}

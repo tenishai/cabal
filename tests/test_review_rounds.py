@@ -49,8 +49,8 @@ def test_no_patterns_is_never_prose() -> None:
     assert prose_only(frozenset({"README.md"}), []) is False
 
 
-def _plan(trigger: str = "cli", prior: PriorRun | None = None, prose: bool = False, **rounds: Any) -> dict[str, str]:
-    return plan_skips(SEATS, kind, trigger, prior, prose, ReviewRoundsConfig(**rounds))
+def _plan(prior: PriorRun | None = None, prose: bool = False, **rounds: Any) -> dict[str, str]:
+    return plan_skips(SEATS, kind, prior, prose, ReviewRoundsConfig(**rounds))
 
 
 def test_a_first_round_skips_nothing() -> None:
@@ -83,30 +83,27 @@ def test_after_verdict_skip_never_takes_a_review_seat() -> None:
 
 def test_after_verdict_skip_keeps_a_second_review_seat() -> None:
     kinds = {**KINDS, "lachesis": "github_review"}
-    skips = plan_skips([*SEATS, "lachesis"], lambda s: kinds.get(s, "prepass"), "cli",
+    skips = plan_skips([*SEATS, "lachesis"], lambda s: kinds.get(s, "prepass"),
                        PriorRun(HEADS[0], "changes", None), False,
                        ReviewRoundsConfig(after_verdict_skip=["constance", "lachesis"]))
     assert sorted(skips) == ["constance"]
 
 
 def test_the_concordance_seat_is_kept_after_a_verdict() -> None:
-    skips = plan_skips(SEATS, kind, "cli", PriorRun(HEADS[0], "changes", None), False,
+    skips = plan_skips(SEATS, kind, PriorRun(HEADS[0], "changes", None), False,
                        ReviewRoundsConfig(after_verdict_skip=["constance", "temperance"]), frozenset({"constance"}))
     assert sorted(skips) == ["temperance"]
 
 
 def test_the_concordance_seat_is_kept_after_a_prose_fix() -> None:
-    skips = plan_skips(SEATS, kind, "cli", PriorRun(HEADS[0], "stopped", "temperance"), True,
+    skips = plan_skips(SEATS, kind, PriorRun(HEADS[0], "stopped", "temperance"), True,
                        ReviewRoundsConfig(), frozenset({"constance"}))
     assert sorted(skips) == ["temperance"]
 
 
-def test_the_final_round_runs_the_review_seats_only() -> None:
-    assert sorted(_plan(trigger="final")) == ["constance", "temperance"]
-
-
 def test_a_run_with_no_review_seat_is_never_narrowed() -> None:
-    assert plan_skips(["constance", "temperance"], kind, "final", None, False, ReviewRoundsConfig()) == {}
+    assert plan_skips(["constance", "temperance"], kind, PriorRun(HEADS[0], "stopped", "temperance"), True,
+                      ReviewRoundsConfig()) == {}
 
 
 # ---- the cap in create_run -------------------------------------------------------------
@@ -269,10 +266,11 @@ async def test_without_prose_paths_nothing_is_compared(app: FastAPI) -> None:
     assert gh.compared == [] and set((await _states(app, run_id)).values()) == {"pending"}
 
 
-async def test_the_final_round_skips_the_prepass_seats(app: FastAPI) -> None:
+async def test_a_final_run_keeps_every_seat(app: FastAPI) -> None:
+    # Issue 566: Constance is never left out, past the cap included.
     run_id = await _claimed(app, HEADS[0], trigger="final")
     await _engine(app, CompareGitHub(set()))._narrow(run_id)
-    assert await _states(app, run_id) == {"constance": "skipped", "temperance": "skipped", "prudence": "pending"}
+    assert await _states(app, run_id) == {"constance": "pending", "temperance": "pending", "prudence": "pending"}
 
 
 async def test_after_changes_the_listed_seat_is_skipped(app: FastAPI) -> None:

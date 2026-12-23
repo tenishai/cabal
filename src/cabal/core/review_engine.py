@@ -554,7 +554,12 @@ def _paths(files: list[dict[str, Any]]) -> set[str]:
 
 # A closing keyword and what it names (issue 556): the line forms tenishai/agents
 # scripts/fates-merge.sh checks, which are the forms GitHub might bind.
-_CLOSING = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[\s:]+(\S*?#\d+|\S*?/issues/\d+)", re.IGNORECASE)
+_CLOSING = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[\s:]+(\[[^\]\n]*\]\([^)\s]*\)|\S*?#\d+|\S*?/issues/\d+)",
+    re.IGNORECASE,
+)
+_LINK = re.compile(r"\[([^\]\n]*)\]\(([^)\s]*)\)")
+_HTML_COMMENT = re.compile(r"(?s)<!--.*?-->")
 _FENCE = re.compile(r"(?ms)^ {0,3}(```|~~~).*?^ {0,3}\1[^\n]*$")
 _INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)+?\1")
 
@@ -563,12 +568,16 @@ def closing_problems(body: str, repo: str, bound: dict[str, str]) -> list[str]:
     """Why the PR's closing lines are unsafe to merge (issue 556): a keyword that binds
     no issue (techne PR 934 wrote "Closes 🎫techne#831", merged, and left the issue
     open), or a bound issue that is already closed. `bound` maps "owner/name#N", lower
-    case, to GitHub's state. Quoted examples (fenced blocks, inline code) don't count."""
-    text = _INLINE_CODE.sub("", _FENCE.sub("", body))
+    case, to GitHub's state. Quoted examples (fenced blocks, inline code) and HTML
+    comments don't count. A markdown link (`Closes [#9](<issue url>)`) is read by its
+    URL, else its text (issue 564)."""
+    text = _INLINE_CODE.sub("", _FENCE.sub("", _HTML_COMMENT.sub("", body)))
     out: list[str] = []
     for line in text.splitlines():
         for m in _CLOSING.finditer(line):
             tok = m.group(1)
+            if link := _LINK.fullmatch(tok):
+                tok = link.group(2) if "/issues/" in link.group(2) else link.group(1)
             url = re.search(r"github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)", tok)
             ref = re.fullmatch(r"([\w.-]+/[\w.-]+)?#(\d+)", tok)
             key = (f"{url.group(1)}#{url.group(2)}" if url
@@ -815,19 +824,17 @@ class PriorRun:
 def plan_skips(
     seats: Sequence[str],
     kind_of: Callable[[str], str],
-    trigger: str,
     prior: PriorRun | None,
     prose: bool,
     rounds: ReviewRoundsConfig,
     keep: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """The seats to skip on a run, each with why (issue 555). Never every review seat:
-    a plan that would leave none is dropped, so the run keeps all its seats."""
+    a plan that would leave none is dropped, so the run keeps all its seats. A `final`
+    run is planned like any other (issue 566)."""
     reviewers = [s for s in seats if kind_of(s) in _REVIEW_KINDS]
     skips: dict[str, str] = {}
-    if trigger == "final":
-        skips = {s: "the final round runs the review seats only" for s in seats if s not in reviewers}
-    elif prior is not None:
+    if prior is not None:
         if prior.state == "stopped" and prior.stopped_seat and kind_of(prior.stopped_seat) == "prepass" and prose:
             why = f"the last run stopped at {prior.stopped_seat} and the fix since {prior.sha[:12]} is prose only"
             skips = {s: why for s in seats if kind_of(s) == "prepass" and s not in keep}
@@ -901,6 +908,15 @@ def _fill(argv: list[str], **values: Any) -> list[str]:
 
 class StepError(Exception):
     """A seat couldn't be started or read; retried once, then fails the run."""
+
+
+class _CheckUnreadable(Exception):
+    """A merge check's read failed: `what` names it for the run's reason (issue 564)."""
+
+    def __init__(self, what: str, cause: Exception) -> None:
+        super().__init__(f"{what}: {cause!r}")
+        self.what = what
+        self.cause = cause
 
 
 class ReviewEngine:
@@ -1147,7 +1163,7 @@ class ReviewEngine:
             run = await get_run(session, run_id)
             if run is None or run.state != "running" or any(s.state != "pending" for s in run.steps):
                 return
-            repo, pr, sha, trigger = run.repo, run.pr, run.sha, run.trigger
+            repo, pr, sha = run.repo, run.pr, run.sha
             seats = [s.seat for s in sorted(run.steps, key=lambda s: s.idx)]
             earlier = await earlier_runs(session, repo, pr, sha)
         prior = None
@@ -1166,7 +1182,7 @@ class ReviewEngine:
                 log.warning("review.compare_unreadable", run_id=run_id, error=repr(exc))
         repo_cfg = self._cfg.repos.get(repo)
         keep = frozenset({repo_cfg.concordance_seat}) if repo_cfg and repo_cfg.concordance_seat else frozenset()
-        skips = plan_skips(seats, self._kind, trigger or "cli", prior, prose, self._cfg.rounds, keep)
+        skips = plan_skips(seats, self._kind, prior, prose, self._cfg.rounds, keep)
         if not skips:
             return
         async with open_session(self._state.sessionmaker) as session:
@@ -1223,12 +1239,12 @@ class ReviewEngine:
             notes = await self._round_notes(snap, step.seat)
             if snap.trigger == "final":
                 notes = (notes + "\n\n" if notes else "") + (
-                    "This is the final round: the PR is past its round cap. Report every finding; "
-                    "anything below Critical will be filed as an issue rather than fixed in another round."
+                    "This is a final run past the round cap. Report every finding; anything below "
+                    "Critical will be filed as an issue rather than fixed on another head."
                 )
-        prepass = await self._prepass_text(snap) if reviewer else ""
+        reports = await self._prepass_reports(snap) if reviewer else []
         try:
-            prepared = await self._prepare(snap, step.seat, notes, prepass)
+            prepared = await self._prepare(snap, step.seat, notes, reports)
             task_id = await self._dispatch(step.seat, prepared["brief"], prepared.get("metadata") or {})
         except StepError as exc:
             await self._step_failed(snap, str(exc), workspace=None)
@@ -1313,35 +1329,48 @@ class ReviewEngine:
         _, sha, ruling = max(ruled, key=lambda r: r[0])
         return 1 + len({r[1] for r in ruled}), {"state": ruling, "sha": sha}
 
-    async def _prepass_text(self, snap: _Snapshot) -> str:
-        """The reply of the latest earlier pre-pass seat that passed, for the next
-        seat's brief (Prudence reads Temperance's report). Empty if there was none."""
-        for seat, task_id in reversed(snap.passed):
+    async def _prepass_reports(self, snap: _Snapshot) -> list[tuple[str, str]]:
+        """(seat, reply) of every earlier pre-pass seat that passed, in seat order, for a
+        review seat's brief (issue 563). Empty if there was none."""
+        out: list[tuple[str, str]] = []
+        for seat, task_id in snap.passed:
             if self._kind(seat) != "prepass":
                 continue
             async with open_session(self._state.sessionmaker) as session:
                 row = await session.get(Conversation, task_id)
-            return _reply_text(row) if row is not None else ""
-        return ""
+            if row is not None and (text := _reply_text(row)):
+                out.append((seat, text))
+        return out
 
-    async def _prepare(self, snap: _Snapshot, seat: str, notes: str, prepass: str = "") -> dict[str, Any]:
+    async def _prepare(
+        self, snap: _Snapshot, seat: str, notes: str, reports: Sequence[tuple[str, str]] = ()
+    ) -> dict[str, Any]:
         if not self._cfg.prepare_command:
             raise StepError("review.prepare_command is not set")
         files: dict[str, str] = {}
-        for name, text in (("notes", notes), ("prepass", prepass)):
+        # {prepass}: the last report, as before issue 563; {prepass_dir}: all of them.
+        for name, text in (("notes", notes), ("prepass", reports[-1][1] if reports else "")):
             if text:
                 with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as fh:
                     fh.write(text)
                 files[name] = fh.name
+        tmpdir = tempfile.TemporaryDirectory(prefix="cabal-prepass-") if reports else None
+        if tmpdir is not None:
+            for i, (who, text) in enumerate(reports):
+                # The index keeps seat order for a reader that lists the directory.
+                Path(tmpdir.name, f"{i}-{who}.md").write_text(text)
         try:
             argv = _fill(
                 self._cfg.prepare_command, seat=seat, repo=snap.repo, pr=snap.pr, sha=snap.sha,
                 notes=files.get("notes", ""), prepass=files.get("prepass", ""),
+                prepass_dir=tmpdir.name if tmpdir is not None else "",
             )
             rc, out, err = await self._run_command(argv)
         finally:
             for path in files.values():
                 os.unlink(path)
+            if tmpdir is not None:
+                tmpdir.cleanup()
         if rc != 0:
             raise StepError(f"prepare exited {rc}: {err.strip()[-300:]}")
         lines = [ln for ln in out.splitlines() if ln.strip()]
@@ -1902,8 +1931,11 @@ class ReviewEngine:
         said = pr if note else None
         try:
             refused = await self._merge_refusal(run_id, repo, pr, sha)
+        except _CheckUnreadable as exc:
+            await self._gate_unreadable(run_id, exc.cause, exc.what, waited, late, said)
+            return
         except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
-            await self._gate_unreadable(run_id, exc, "the PR's closing issues", waited, late, said)
+            await self._gate_unreadable(run_id, exc, "the merge checks", waited, late, said)
             return
         if refused:
             # An earlier merge call may have landed with its reply lost: its issue is now
@@ -1948,17 +1980,23 @@ class ReviewEngine:
 
     async def _merge_refusal(self, run_id: str, repo: str, pr: int, sha: str) -> str:
         """Why this PR may not merge yet beyond its approval, CI and base (issue 556),
-        or "" if nothing stops it. Raises when GitHub can't be read."""
+        or "" if nothing stops it. Raises _CheckUnreadable, naming the read, when one fails."""
         repo_cfg = self._cfg.repos.get(repo)
         if repo_cfg is None:
             return ""
         problems: list[str] = []
         if repo_cfg.concordance_seat:
-            missing = await self._concordance_missing(repo, pr, sha, repo_cfg.concordance_seat)
+            try:
+                missing = await self._concordance_missing(repo, pr, sha, repo_cfg.concordance_seat)
+            except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+                raise _CheckUnreadable("the PR's earlier review runs", exc) from exc
             if missing:
                 problems.append(missing)
         if repo_cfg.check_closing:
-            body, bound = await self._gh.closing(repo, pr)
+            try:
+                body, bound = await self._gh.closing(repo, pr)
+            except Exception as exc:  # noqa: BLE001 -- sorted by _gate_unreadable
+                raise _CheckUnreadable("the PR's closing issues", exc) from exc
             problems += closing_problems(body, repo, bound)
         if problems:
             log.warning("review.merge_refused", run_id=run_id, repo=repo, pr=pr, problems=problems)

@@ -34,15 +34,41 @@ async def test_a_queued_run_has_its_seats_as_pending_steps(app: FastAPI, client:
     assert body["created"] is True
     run = body["run"]
     assert run["state"] == "queued" and run["version"] == 1 and run["round"] == 1
-    assert run["seats"] == ["temperance", "prudence"]
+    assert run["seats"] == ["constance", "temperance", "prudence"]
     assert [(s["idx"], s["seat"], s["state"]) for s in run["steps"]] == [
-        (0, "temperance", "pending"),
-        (1, "prudence", "pending"),
+        (0, "constance", "pending"),
+        (1, "temperance", "pending"),
+        (2, "prudence", "pending"),
     ]
+    assert run["left_out"] == []
     assert run["requested_by"]
 
     shown = await client.get(f"/reviews/{run['id']}", headers=auth)
     assert shown.json()["run"] == run
+
+
+async def test_a_run_says_which_default_seats_it_leaves_out(app: FastAPI, client: AsyncClient) -> None:
+    # Issue 563: a run asked for with fewer seats than the default says so, on queue and show.
+    auth = await _operator(app, client)
+    r = await client.post(
+        "/reviews", json={"repo": "tenishai/techne-next", "pr": 139, "sha": SHA, "seats": ["prudence"]},
+        headers=auth,
+    )
+    run = r.json()["run"]
+    assert run["left_out"] == ["constance", "temperance"]
+    shown = (await client.get(f"/reviews/{run['id']}", headers=auth)).json()["run"]
+    assert shown["left_out"] == ["constance", "temperance"]
+    listed = (await client.get("/reviews", headers=auth)).json()["runs"]
+    assert listed[0]["left_out"] == ["constance", "temperance"]
+
+
+async def test_a_repos_own_seats_are_its_default(app: FastAPI, client: AsyncClient) -> None:
+    from cabal.config.identity import ReviewConfig, ReviewRepoConfig
+
+    app.state.review_config = ReviewConfig(repos={"tenishai/cabal": ReviewRepoConfig(seats=["prudence"])})
+    auth = await _operator(app, client)
+    run = (await client.post("/reviews", json={"repo": "tenishai/cabal", "pr": 5, "sha": SHA}, headers=auth)).json()["run"]
+    assert run["seats"] == ["prudence"] and run["left_out"] == []
 
 
 async def test_the_same_head_is_one_run_and_a_new_head_is_another(
@@ -54,7 +80,7 @@ async def test_the_same_head_is_one_run_and_a_new_head_is_another(
     again = (await client.post("/reviews", json={**req, "seats": ["prudence"]}, headers=auth)).json()
     assert again["created"] is False
     assert again["run"]["id"] == first["run"]["id"]
-    assert again["run"]["seats"] == ["temperance", "prudence"]  # the first ask stands
+    assert again["run"]["seats"] == ["constance", "temperance", "prudence"]  # the first ask stands
 
     other = (await client.post("/reviews", json={**req, "sha": SHA2}, headers=auth)).json()
     assert other["created"] is True and other["run"]["id"] != first["run"]["id"]
@@ -105,7 +131,7 @@ async def test_cancel_ends_an_open_run_once(app: FastAPI, client: AsyncClient) -
     assert r.json()["run"]["reason"] == "head moved"
     assert r.json()["run"]["version"] == 2
     assert r.json()["aborted"] == 0  # no seat was running
-    assert [s["state"] for s in r.json()["run"]["steps"]] == ["skipped", "skipped"]
+    assert [s["state"] for s in r.json()["run"]["steps"]] == ["skipped", "skipped", "skipped"]
 
     again = await client.post(f"/reviews/{run['id']}/cancel", headers=auth)
     assert again.status_code == 409
@@ -180,6 +206,6 @@ async def test_losing_the_insert_race_returns_the_winner_and_keeps_the_callers_w
         await session.flush()
         run, created = await store.create_run(session, repo="tenishai/cabal", pr=9, sha=SHA)
         assert created is False and run.id == winner_id
-        assert [s.seat for s in run.steps] == ["temperance", "prudence"]
+        assert [s.seat for s in run.steps] == ["constance", "temperance", "prudence"]
     async with app.state.sessionmaker() as s:
         assert (await s.get(DispatchPair, ("a", "b"))) is not None

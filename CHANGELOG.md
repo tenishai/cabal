@@ -6,6 +6,19 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Changed
+
+- **A `final` run runs every seat** (issue 566). `cbl review start --final` used to skip the pre-pass seats, a repo's `concordance_seat` included; it now runs the seats any other run gets.
+- **The built-in seats are `constance, temperance, prudence`** (issue 563), in `[review] seats_default`, `create_run` and `seat_kinds` (`constance = "prepass"`). They were `temperance, prudence`, defined twice. A set that names no seats and has no Constance agent now fails its first step on the missing seat; name its seats in `seats_default`.
+- **A review seat gets every passing pre-pass report** (issue 563): `prepare_command` may use `{prepass_dir}`, a directory with one `<n>-<seat>.md` per passing pre-pass seat. `{prepass}` still holds the last one, so which report a reader of `{prepass}` gets still depends on seat order.
+- A run's JSON (`POST`/`GET /reviews`) carries `left_out`, the seats the repo runs by default that the run doesn't have, read from the current config; `cbl review start`, `show` and `list` print it (issue 563).
+
+### Fixed
+
+- `concordance_seat` must be one of the repo's seats; cabal refuses to start otherwise, instead of every PR at round 3 or later ending `unmerged` (issue 562).
+- The merge gate's closing check skips HTML comments and reads a markdown link after the keyword (issue 564). A failed read in the merge checks is named for what failed: the closing issues or the earlier review runs.
+- A final run's brief no longer calls it the final round (issue 561).
+
 ## [0.8.0] — 2026-12-23
 
 ### Added
