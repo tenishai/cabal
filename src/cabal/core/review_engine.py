@@ -395,12 +395,23 @@ class GitHubREST:
     async def compare_files(self, repo: str, base: str, head: str) -> tuple[frozenset[str], bool]:
         """The paths changed from `base` to `head`, and whether that is a plain fast-forward
         listed in full (issue 555). A rebase (status other than `ahead`) or a list cut at
-        GitHub's 300 files is False: the caller can't tell prose from code."""
-        resp = await self._client.get(f"/repos/{repo}/compare/{base}...{head}", params={"per_page": 100})
-        resp.raise_for_status()
-        body = resp.json()
-        files = body.get("files") or []
-        return frozenset(_paths(files)), body.get("status") == "ahead" and len(files) < 300
+        COMPARE_FILE_CAP is False: the caller can't tell prose from code."""
+        files: list[dict[str, Any]] = []
+        status = ""
+        page = 1
+        while True:
+            resp = await self._client.get(
+                f"/repos/{repo}/compare/{base}...{head}", params={"per_page": 100, "page": page}
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            status = status or str(body.get("status", ""))
+            batch = body.get("files") or []
+            files += batch
+            if len(batch) < 100 or len(files) >= COMPARE_FILE_CAP:
+                break
+            page += 1
+        return frozenset(_paths(files)), status == "ahead" and len(files) < COMPARE_FILE_CAP
 
     async def mergeable(self, repo: str, pr: int) -> bool | None:
         """False if the PR conflicts with its base. None while GitHub is still
@@ -501,6 +512,8 @@ class GitHubREST:
 # endpoint at most PR_FILE_CAP.
 COMPARE_FILE_CAP = 300
 PR_FILE_CAP = 3000
+# GitHub's compare lists at most this many files, across its pages (issue 555).
+COMPARE_FILE_CAP = 300
 
 
 def _paths(files: list[dict[str, Any]]) -> set[str]:

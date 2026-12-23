@@ -268,3 +268,50 @@ async def test_after_changes_the_listed_seat_is_skipped(app: FastAPI) -> None:
     run_id = await _claimed(app, HEADS[1])
     await _engine(app, CompareGitHub(set()), after_verdict_skip=["constance"])._narrow(run_id)
     assert await _states(app, run_id) == {"constance": "skipped", "temperance": "pending", "prudence": "pending"}
+
+
+# ---- the REST compare ------------------------------------------------------------------
+
+
+def _compare_client(total: int, status: str = "ahead") -> Any:
+    import httpx
+
+    from cabal.core.review_engine import GitHubREST
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = int(request.url.params["page"])
+        start = (page - 1) * 100
+        names = [f"docs/{i}.md" for i in range(start, min(start + 100, total))]
+        if names and page * 100 >= total and total < 300:
+            names[-1] = "src/hidden.py"  # code on the last page only
+        return httpx.Response(200, json={"status": status, "files": [{"filename": n} for n in names]})
+
+    return GitHubREST("https://api.example/", None, transport=httpx.MockTransport(handler))
+
+
+async def test_the_compare_pages_past_a_hundred_files() -> None:
+    gh = _compare_client(150)
+    try:
+        paths, plain = await gh.compare_files("o/r", HEADS[0], HEADS[1])
+    finally:
+        await gh.aclose()
+    assert plain and len(paths) == 150 and "src/hidden.py" in paths
+    assert not prose_only(paths, PROSE)
+
+
+async def test_a_compare_at_githubs_cap_is_not_plain() -> None:
+    gh = _compare_client(300)
+    try:
+        paths, plain = await gh.compare_files("o/r", HEADS[0], HEADS[1])
+    finally:
+        await gh.aclose()
+    assert len(paths) == 300 and plain is False
+
+
+async def test_a_rebased_compare_is_not_plain() -> None:
+    gh = _compare_client(3, status="diverged")
+    try:
+        _, plain = await gh.compare_files("o/r", HEADS[0], HEADS[1])
+    finally:
+        await gh.aclose()
+    assert plain is False
