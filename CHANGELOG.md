@@ -27,6 +27,11 @@ Pull requests and issues are in tenishai/cabal.
 - `concordance_seat` must be one of the repo's seats; cabal refuses to start otherwise, instead of every PR at round 3 or later ending `unmerged` (issue 562).
 - The merge gate's closing check skips HTML comments and reads a markdown link after the keyword (issue 564). A failed read in the merge checks is named for what failed: the closing issues or the earlier review runs.
 - A final run's brief no longer calls it the final round (issue 561).
+- **A PR's rounds are its own** (issue 570). Review runs were matched by `repo#pr`, so after a repository was deleted and made again, a new PR inherited the old PR's runs under the same number. The round cap refused its first review ("round 12, past the cap of 6"), and seat narrowing, the concordance check, a `reply_review` seat's round notes and `POST /reviews/retry` read the old PR's runs. Each run now records when GitHub says its PR was opened (`pr_opened_at`, in the run's JSON too), and only runs of that PR count. The label watcher takes it from the open-PR list; `POST /reviews` and `POST /reviews/retry` read it from GitHub, and if that read fails it counts every run under the number, as before, and logs `review.opened_at_unreadable`. Runs from before this version have none and count when they were made after the PR was opened.
+
+### Upgrading
+
+- **Database migration: the schema moves from `d4a8f1c6b2e9` to `a5c09e7d3f12`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.pr_opened_at` column (#570); no existing value changes.
 
 ## [0.8.0] — 2026-12-23
 

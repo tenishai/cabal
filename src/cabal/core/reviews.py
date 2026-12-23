@@ -101,8 +101,30 @@ async def find_run(session: AsyncSession, repo: str, pr: int, sha: str) -> Revie
     return result.scalar_one_or_none()
 
 
-async def earlier_runs(session: AsyncSession, repo: str, pr: int, sha: str) -> list[ReviewRun]:
-    """The PR's runs at other heads that count as rounds, newest first (issue 555)."""
+def _utc(t: datetime) -> datetime:
+    """SQLite hands back naive datetimes; cabal writes them in UTC."""
+    return t if t.tzinfo is not None else t.replace(tzinfo=UTC)
+
+
+def same_pr(run: ReviewRun, opened_at: datetime | None) -> bool:
+    """Whether `run` belongs to the PR GitHub says was opened at `opened_at` (issue 570).
+
+    A repository deleted and made again reuses PR numbers, so `repo#pr` can name two
+    PRs. A run that recorded its PR's opening time must match it; an older run with
+    none counts if it was made after the PR was opened. Unknown `opened_at` counts
+    every run, as before."""
+    if opened_at is None:
+        return True
+    if run.pr_opened_at is not None:
+        return _utc(run.pr_opened_at) == _utc(opened_at)
+    return run.created_at is None or _utc(run.created_at) >= _utc(opened_at)
+
+
+async def earlier_runs(
+    session: AsyncSession, repo: str, pr: int, sha: str, opened_at: datetime | None = None
+) -> list[ReviewRun]:
+    """The PR's runs at other heads that count as rounds, newest first (issue 555).
+    With `opened_at`, only runs of the PR opened then (issue 570, `same_pr`)."""
     result = await session.execute(
         select(ReviewRun)
         .where(ReviewRun.repo == repo, ReviewRun.pr == pr, ReviewRun.sha != sha,
@@ -110,7 +132,7 @@ async def earlier_runs(session: AsyncSession, repo: str, pr: int, sha: str) -> l
         .order_by(ReviewRun.created_at.desc(), ReviewRun.id.desc())
         .options(selectinload(ReviewRun.steps))
     )
-    return list(result.scalars())
+    return [run for run in result.scalars() if same_pr(run, opened_at)]
 
 
 def round_of(earlier: list[ReviewRun]) -> int:
@@ -129,6 +151,7 @@ async def create_run(
     trigger: str = "cli",
     retry_failed: bool = False,
     max_rounds: int = 0,
+    pr_opened_at: datetime | None = None,
 ) -> tuple[ReviewRun, bool]:
     """Queue a review of `repo#pr` at `sha`. Returns (run, created): asking
     for a head that already has a run returns that run and False. A head that
@@ -137,7 +160,9 @@ async def create_run(
     that run's next round (`retry_run`) and `created` is True; another writer
     retrying it first leaves this call with the run and False. With `max_rounds`,
     a new head past that many rounds raises RoundCapped unless the trigger is
-    `final` or `base_update` (issue 555)."""
+    `final` or `base_update` (issue 555). `pr_opened_at`, when GitHub's opening time
+    of the PR is known, is stored with the run and keeps another PR that once had
+    the same number out of the count (issue 570)."""
     seats = list(seats) if seats else list(DEFAULT_SEATS)
     validate(repo, pr, sha, seats)
     if trigger not in TRIGGERS:
@@ -153,7 +178,7 @@ async def create_run(
                 return (again if again is not None else existing), False
         return existing, False
     if max_rounds and trigger not in UNCAPPED:
-        round_ = round_of(await earlier_runs(session, repo, pr, sha))
+        round_ = round_of(await earlier_runs(session, repo, pr, sha, pr_opened_at))
         if round_ > max_rounds:
             raise RoundCapped(
                 f"{repo}#{pr} would be round {round_}, past the cap of {max_rounds}: queue a final run "
@@ -171,6 +196,7 @@ async def create_run(
         requested_by=requested_by,
         trigger=trigger,
         version=1,
+        pr_opened_at=pr_opened_at,
         updated_at=datetime.now(UTC),
         steps=[ReviewStep(idx=i, seat=seat, state="pending") for i, seat in enumerate(seats)],
     )
@@ -270,18 +296,19 @@ async def retry_run(
     return again
 
 
-async def latest_run(session: AsyncSession, repo: str, pr: int) -> ReviewRun | None:
+async def latest_run(
+    session: AsyncSession, repo: str, pr: int, opened_at: datetime | None = None
+) -> ReviewRun | None:
     """The newest run of `repo#pr`, at whatever head, or None. `created_at`
     has whole seconds, so two runs queued in one second are told apart by
-    `updated_at`."""
+    `updated_at`. With `opened_at`, only runs of the PR opened then (issue 570)."""
     result = await session.execute(
         select(ReviewRun)
         .where(ReviewRun.repo == repo, ReviewRun.pr == pr)
         .order_by(ReviewRun.created_at.desc(), ReviewRun.updated_at.desc(), ReviewRun.id.desc())
-        .limit(1)
         .options(selectinload(ReviewRun.steps))
     )
-    return result.scalar_one_or_none()
+    return next((run for run in result.scalars() if same_pr(run, opened_at)), None)
 
 
 async def list_runs(
@@ -369,6 +396,7 @@ def to_dict(run: ReviewRun) -> dict[str, Any]:
         "trigger": run.trigger,
         "version": run.version,
         "rule_state": run.rule_state,
+        "pr_opened_at": _iso(run.pr_opened_at),
         "created_at": _iso(run.created_at),
         "updated_at": _iso(run.updated_at),
         "steps": [
