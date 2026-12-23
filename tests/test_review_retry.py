@@ -371,8 +371,8 @@ async def test_retry_route_is_409_when_the_run_moved_underneath(
     await _end(app, run_id, "failed")
     real_latest = store.latest_run
 
-    async def latest_then_moved(session: Any, repo: str, pr: int) -> Any:
-        run = await real_latest(session, repo, pr)
+    async def latest_then_moved(session: Any, repo: str, pr: int, opened_at: Any = None) -> Any:
+        run = await real_latest(session, repo, pr, opened_at)
         # Another writer bumps the run after the route read it.
         await session.execute(
             update(ReviewRun).where(ReviewRun.id == run.id).values(version=run.version + 1)

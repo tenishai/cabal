@@ -296,18 +296,19 @@ async def retry_run(
     return again
 
 
-async def latest_run(session: AsyncSession, repo: str, pr: int) -> ReviewRun | None:
+async def latest_run(
+    session: AsyncSession, repo: str, pr: int, opened_at: datetime | None = None
+) -> ReviewRun | None:
     """The newest run of `repo#pr`, at whatever head, or None. `created_at`
     has whole seconds, so two runs queued in one second are told apart by
-    `updated_at`."""
+    `updated_at`. With `opened_at`, only runs of the PR opened then (issue 570)."""
     result = await session.execute(
         select(ReviewRun)
         .where(ReviewRun.repo == repo, ReviewRun.pr == pr)
         .order_by(ReviewRun.created_at.desc(), ReviewRun.updated_at.desc(), ReviewRun.id.desc())
-        .limit(1)
         .options(selectinload(ReviewRun.steps))
     )
-    return result.scalar_one_or_none()
+    return next((run for run in result.scalars() if same_pr(run, opened_at)), None)
 
 
 async def list_runs(

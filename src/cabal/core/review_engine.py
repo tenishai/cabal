@@ -132,6 +132,7 @@ from cabal.core.reviews import (
     earlier_runs,
     find_run,
     get_run,
+    same_pr,
 )
 
 log = structlog.get_logger(__name__)
@@ -1336,11 +1337,15 @@ class ReviewEngine:
 
     async def _prior_replies(self, snap: _Snapshot, seat: str) -> tuple[int, dict[str, Any] | None]:
         """prior_rounds for a reply_review seat: 1 + the other heads of this PR
-        where `seat` gave a ruling, and the latest of those rulings."""
+        where `seat` gave a ruling, and the latest of those rulings. Only runs of
+        this PR count, not an older PR that had its number (issue 570)."""
         async with open_session(self._state.sessionmaker) as session:
+            opened = (await session.execute(
+                select(ReviewRun.pr_opened_at).where(ReviewRun.id == snap.run_id)
+            )).scalar_one_or_none()
             rows = (
                 await session.execute(
-                    select(ReviewStep.outcome, ReviewStep.finished_at, ReviewRun.sha)
+                    select(ReviewStep.outcome, ReviewStep.finished_at, ReviewRun)
                     .join(ReviewRun, ReviewRun.id == ReviewStep.run_id)
                     .where(
                         ReviewRun.repo == snap.repo,
@@ -1350,9 +1355,10 @@ class ReviewEngine:
                     )
                 )
             ).all()
-        ruled = [(when, r.sha, r.outcome["reply_verdict"])
+        ruled = [(when, r.ReviewRun.sha, r.outcome["reply_verdict"])
                  for r in rows
-                 if (when := _aware(r.finished_at)) is not None and (r.outcome or {}).get("reply_verdict")]
+                 if (when := _aware(r.finished_at)) is not None and (r.outcome or {}).get("reply_verdict")
+                 and same_pr(r.ReviewRun, opened)]
         if not ruled:
             return 1, None
         _, sha, ruling = max(ruled, key=lambda r: r[0])

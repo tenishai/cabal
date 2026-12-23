@@ -175,3 +175,58 @@ async def test_an_unreadable_opening_time_is_none() -> None:
 
     engine = ReviewEngine(app_state=object(), config=ReviewConfig(enabled=True), github=Down())  # type: ignore[arg-type]
     assert await engine.pr_opened_at(REPO, PR) is None
+
+
+# ---- a reply_review seat's round notes and a retry ignore the old PR -------------------
+
+
+class ReviewsGitHub:
+    def __init__(self, head: str) -> None:
+        self.head = head
+
+    async def head_sha(self, repo: str, pr: int) -> str:
+        return self.head
+
+    async def reviews(self, repo: str, pr: int) -> list[Any]:
+        return []
+
+
+async def test_a_reply_review_seat_isnt_told_an_old_prs_ruling(app: FastAPI) -> None:
+    import json
+    from pathlib import Path
+
+    from cabal.core.models import ReviewStep as Step
+
+    async with open_session(app.state.sessionmaker) as session:
+        old, _ = await store.create_run(session, repo=REPO, pr=PR, sha=HEADS[0], seats=["echo"], pr_opened_at=OLD)
+        await session.execute(update(Step).where(Step.run_id == old.id).values(
+            state="passed", outcome={"reply_verdict": "Needs Major Changes", "attempts": 1},
+            finished_at=OLD + timedelta(hours=1)))
+        await session.execute(update(ReviewRun).where(ReviewRun.id == old.id).values(state="changes"))
+        new, _ = await store.create_run(session, repo=REPO, pr=PR, sha=HEADS[1], seats=["echo"], pr_opened_at=NEW)
+        new_id = new.id
+    seen: list[str] = []
+
+    async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        notes = argv[-1]
+        seen.append(Path(notes).read_text() if notes else "")  # noqa: ASYNC240
+        return 0, json.dumps({"workspace": "w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(enabled=True, prepare_command=["prep", "{notes}"], seat_kinds={"echo": "reply_review"}),
+        github=ReviewsGitHub(HEADS[1]), commands=capture,  # type: ignore[arg-type]
+    )
+    await engine.tick()
+    assert seen and "round 2" not in seen[0] and "Needs Major Changes" not in seen[0]
+    async with open_session(app.state.sessionmaker) as session:
+        run = await store.get_run(session, new_id)
+        assert run is not None and run.round == 1 and run.prev_verdict is None
+
+
+async def test_a_retry_finds_only_this_prs_runs(app: FastAPI) -> None:
+    await _seed(app, OLD, HEADS[0], state="failed")
+    async with open_session(app.state.sessionmaker) as session:
+        assert await store.latest_run(session, REPO, PR, NEW) is None
+        assert (await store.latest_run(session, REPO, PR, OLD)).sha == HEADS[0]  # type: ignore[union-attr]
+        assert (await store.latest_run(session, REPO, PR)).sha == HEADS[0]  # type: ignore[union-attr]

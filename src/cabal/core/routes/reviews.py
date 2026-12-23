@@ -109,8 +109,10 @@ async def retry_review(
     anything but `failed` (a verdict is final for its head), or moved
     between the read and the update."""
     claims = _require_operator_claims(request, extract_bearer(authorization))
+    engine = getattr(request.app.state, "review_engine", None)
+    opened_at = await engine.pr_opened_at(req.repo, req.pr) if engine is not None else None
     async with open_session(request.app.state.sessionmaker) as session:
-        run = await store.latest_run(session, req.repo, req.pr)
+        run = await store.latest_run(session, req.repo, req.pr, opened_at)
         if run is None:
             raise HTTPException(status_code=404, detail=f"no review run for {req.repo}#{req.pr}")
         try:
