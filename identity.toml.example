@@ -424,7 +424,7 @@ max_tokens = 16384
 # [review.rounds]
 # max = 3                        # past it a new head is refused unless `cbl review start --final`
 # prose_paths = ["docs/**", "**/*.md", "tests/**"]   # a fix only here, after a pre-pass stop,
-#                                # skips the pre-pass seats
+#                                # skips the pre-pass seats, except a repo's concordance_seat
 # after_verdict_skip = ["constance"]   # seats skipped on the run after a verdict,
 #                                # except a repo's concordance_seat
 # [review.repos."tenishai/techne-next"]
