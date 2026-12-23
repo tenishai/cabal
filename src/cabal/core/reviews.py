@@ -2,7 +2,7 @@
 
 A run is keyed by (repo, pr, sha), so a head has one run: asking again for the
 same head returns the run already there. Its steps are the seats in order, e.g.
-Temperance's pre-pass, then Prudence. This module only records runs; the engine
+Constance's audit, Temperance's pre-pass, then Prudence. This module only records runs; the engine
 that claims and drives them is a later step.
 
 A run that ended `failed` gave no verdict on the code: the review set broke (a
