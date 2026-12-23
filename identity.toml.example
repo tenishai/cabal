@@ -424,8 +424,9 @@ max_tokens = 16384
 # [review.rounds]
 # max = 3                        # past it a new head is refused unless `cbl review start --final`
 # prose_paths = ["docs/**", "**/*.md", "tests/**"]   # a fix only here, after a pre-pass stop,
-#                                # skips the pre-pass seats
-# after_verdict_skip = ["constance"]   # seats skipped on the run after a verdict
+#                                # skips the pre-pass seats, except a repo's concordance_seat
+# after_verdict_skip = ["constance"]   # seats skipped on the run after a verdict,
+#                                # except a repo's concordance_seat
 # [review.repos."tenishai/techne-next"]
 # merge = true                   # approved runs merge once CI is green, pinned to the sha (default false)
 #                                # It refuses when the base branch has changed, since the merge-base,
@@ -443,5 +444,8 @@ max_tokens = 16384
 #                                # a review of it. Needs merge = true. docs/review-base-update.md
 # allow_forks = false           # review fork PRs; never with merge = true
 # max_rounds = 4                 # this repo's round cap; unset: [review.rounds] max
+# check_closing = true           # refuse a closing keyword that binds no issue, or a closed bound issue
+# concordance_seat = "constance" # from round 3, merge only after this seat passed at round 2+
+#                                # (docs/review-merge-checks.md)
 # [review.repos."tenishai/cabal"]
 # seats = ["prudence"]           # this repo's seats; unset: seats_default

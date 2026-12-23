@@ -613,9 +613,11 @@ class ReviewRoundsConfig(_Open):
     # From round max + 1 a run is refused unless its trigger is `final`. 0: no cap.
     max: int = Field(default=0, ge=0)
     # A fix whose every changed file matches one of these is prose: after a pre-pass
-    # stop it goes to the review seats only. Empty: never narrowed this way.
+    # stop its pre-pass seats are skipped, except a repo's concordance_seat. Empty:
+    # never narrowed this way.
     prose_paths: list[str] = Field(default_factory=list)
-    # Seats skipped on the run after a verdict (`changes` or `approved`).
+    # Seats skipped on the run after a verdict (`changes` or `approved`), except a
+    # repo's concordance_seat.
     after_verdict_skip: list[str] = Field(default_factory=list)
 
 
@@ -645,6 +647,13 @@ class ReviewRepoConfig(_Open):
     allow_forks: bool = False
     # This repo's round cap (issue 555); unset: `[review.rounds] max`.
     max_rounds: int | None = Field(default=None, ge=0)
+    # Before a merge (issue 556): refuse a closing keyword that binds no issue, and a
+    # bound issue that is already closed.
+    check_closing: bool = True
+    # A seat that must have passed at round 2 or later before a PR at round 3 or later
+    # merges (agents REVIEW-PROCESS §4 rule 5). Empty: no such check. Seat narrowing
+    # (`prose_paths`, `after_verdict_skip`) never skips it; a `final` run does.
+    concordance_seat: str = ""
 
     @model_validator(mode="after")
     def _no_fork_merges(self) -> ReviewRepoConfig:
