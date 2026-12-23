@@ -72,7 +72,7 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
 - **CLI** — `cbl` covers daemon, login, dispatch (also detached, with `cbl task`),
   chat, tail, `status`, `tasks`, `drain`, `review`, `conversations`,
   `token renew` and `token mint-service`, `secret set|unset|list`,
-  `reload identity`, `persona graduate|absorb`, `primus rotate`, `session`,
+  `reload identity`, `persona reach|graduate|absorb`, `primus rotate`, `session`,
   `reset-auth`, `archivist purge|erase|backfill-origin`, and `cbl guide`.
 - **Review runs and a merge gate** — `cbl review start|list|show|cancel|retry` queue
   and follow review runs. A pull-request head has one run, and only a failed one is
@@ -412,6 +412,15 @@ environment variable is listed, it wins over the file.
 
 `[guardrails] caller_edges` says which personas an `agent:<name>` caller may reach
 when `delegation_edges = true`; see `docs/outside-agents.md`.
+
+A persona's reach is more than its own `mcp.allowed_handlers`. The persona it delegates to
+runs under its own policy, so the reach is the handlers of every persona its
+`may_delegate_to` edges lead to, transitively. With `delegation_edges` off, a persona with a
+dispatch route to the others (SECURITY.md) can reach every handler any persona holds, and cabal
+logs `guardrails.delegation_edges_off` at startup. `cbl persona reach <name>` prints a persona's
+reach and the edge path to each persona in it; with edges off it assumes such a route. It
+walks `may_delegate_to` only: `caller_edges` grants to outside callers and a primus's fan-out
+to its subordinates aren't in it.
 
 ### `CABAL_DISPATCH_TIMEOUT_S`
 

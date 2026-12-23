@@ -65,6 +65,7 @@ There are two kinds, and they live in different places.
 | Mint a token for a service or another agent | `cbl token mint-service ...` |
 | Pick up `identity.toml` edits without a restart | `cbl reload identity` |
 | Hand a persona to a remote peer, or take it back | `cbl persona graduate`, `cbl persona absorb` |
+| See every persona and handler one persona can reach by delegating | `cbl persona reach <name>` |
 | Recover from a lost master key | `cbl reset-auth` |
 | Delete an archivist entry for good | `cbl archivist purge <resource_name>` (dry run), then `--apply` |
 | Serve agents outside cabal | A2A v1.0 at `POST /agents/{name}/a2a`; signed cards once `public_url` is set |
@@ -108,6 +109,11 @@ and `max_tokens_override`, plus these, each with a reason to set it:
   opposite of `mcp.allowed_handlers`, where omitting means every handler. Once delegation
   edges are on, set it on every persona that dispatches to another persona, or that dispatch
   is refused. A primus's fan-out to its own subordinates isn't gated by edges.
+  The persona that takes the work runs under its own `mcp.allowed_handlers`, not the
+  caller's, so a persona can reach its own handlers plus those of every persona its edges
+  lead to, and on through theirs. With edges off, a persona with a dispatch route to the
+  others can reach every handler any persona holds.
+  `cbl persona reach <name>` prints that set (issue 155).
 - `leg_token_budget_override` and `fanout_token_budget_override` (primus personas): the
   tokens each worker, the reviewer included, may spend, and the ceiling for the whole
   fan-out. Unset, a worker gets 200,000 and the fan-out one default budget plus one
