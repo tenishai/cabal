@@ -358,13 +358,15 @@ def build_router_input_guardrails(
             )
         )
     elif identity is not None and len(identity.personas) > 1:
-        # cabal#155: a subordinate runs under its own tool policy, so with no edges every
-        # persona reaches every other persona's handlers. `cbl persona reach` shows it.
+        # cabal#155: a subordinate runs under its own tool policy, so with no edges a persona
+        # with a dispatch route to the others (SECURITY.md) reaches their handlers too.
+        # `cbl persona reach` shows it.
         log.warning(
             "guardrails.delegation_edges_off",
             personas=len(identity.personas),
-            detail="any persona may delegate to any other, so each one's reach is every "
-            "persona's handlers; set [guardrails] delegation_edges = true and may_delegate_to",
+            detail="no edge limits delegation, so a persona with a dispatch route to the others "
+            "reaches every persona's handlers; set [guardrails] delegation_edges = true and "
+            "may_delegate_to",
         )
     return guardrails
 
