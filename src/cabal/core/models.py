@@ -511,6 +511,10 @@ class ReviewRun(Base):
     # the row, the planned task id, attempts, held/gave-up marks. Written without
     # bumping `version` or `updated_at`: it is a record beside the run, not a move.
     rule_state: Mapped[dict | None] = mapped_column(JSON)
+    # Issue 570: when GitHub says the PR was opened. A repository deleted and made again
+    # reuses PR numbers, so `repo#pr` alone would count an old PR's runs as this one's
+    # rounds. NULL when it wasn't known (rows from before, or GitHub unreadable).
+    pr_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )

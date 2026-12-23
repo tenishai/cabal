@@ -184,6 +184,8 @@ class OpenPull:
     labels: frozenset[str]
     # The head branch lives in another repo, or its repo is gone (issue 431).
     fork: bool = False
+    # When GitHub says the PR was opened (issue 570); None if it didn't say.
+    opened_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +220,7 @@ class CheckRun:
 
 class GitHub(Protocol):
     async def head_sha(self, repo: str, pr: int) -> str: ...
+    async def opened_at(self, repo: str, pr: int) -> datetime | None: ...
     async def reviews(self, repo: str, pr: int) -> list[Review]: ...
     async def open_pulls(self, repo: str) -> list[OpenPull]: ...
     async def remove_label(self, repo: str, pr: int, label: str) -> None: ...
@@ -280,6 +283,11 @@ class GitHubREST:
         resp.raise_for_status()
         return str(resp.json()["head"]["sha"])
 
+    async def opened_at(self, repo: str, pr: int) -> datetime | None:
+        resp = await self._client.get(f"/repos/{repo}/pulls/{pr}")
+        resp.raise_for_status()
+        return _gh_time(resp.json().get("created_at"))
+
     async def open_pulls(self, repo: str) -> list[OpenPull]:
         out: list[OpenPull] = []
         page = 1
@@ -296,6 +304,7 @@ class GitHubREST:
                     draft=bool(p.get("draft")),
                     labels=frozenset(str(lb.get("name", "")) for lb in p.get("labels") or []),
                     fork=_is_fork(p),
+                    opened_at=_gh_time(p.get("created_at")),
                 )
                 for p in batch
             ]
@@ -612,6 +621,17 @@ def base_overlap(changes: BaseChanges, pr_files: frozenset[str], pr_complete: bo
         return None
     shown = ", ".join(hit[:5]) + (f" and {len(hit) - 5} more" if len(hit) > 5 else "")
     return f"{changes.ref} moved since the merge-base ({changes.ahead} commits) and touches {shown}; update the branch"
+
+
+def _gh_time(value: Any) -> datetime | None:
+    """GitHub's `2026-12-23T18:00:00Z`, or None for anything else."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        t = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else t.replace(tzinfo=UTC)
 
 
 def _is_fork(p: dict[str, Any]) -> bool:
@@ -1031,7 +1051,7 @@ class ReviewEngine:
                         run, new = await create_run(
                             session, repo=repo, pr=pull.number, sha=pull.sha, seats=seats,
                             requested_by=f"label:{actor}", trigger="label", retry_failed=True,
-                            max_rounds=self._cfg.max_rounds(repo),
+                            max_rounds=self._cfg.max_rounds(repo), pr_opened_at=pull.opened_at,
                         )
                         run_id, state, round_ = run.id, run.state, run.round
                 except RoundCapped as exc:
@@ -1157,6 +1177,15 @@ class ReviewEngine:
                     return str(run_id)
         return None
 
+    async def pr_opened_at(self, repo: str, pr: int) -> datetime | None:
+        """When GitHub says `repo#pr` was opened (issue 570), or None if it can't be read:
+        the round count then covers every run under that number, as before."""
+        try:
+            return await self._gh.opened_at(repo, pr)
+        except Exception as exc:  # noqa: BLE001 -- an unknown time only widens the count
+            log.warning("review.opened_at_unreadable", repo=repo, pr=pr, error=repr(exc))
+            return None
+
     async def _narrow(self, run_id: str) -> None:
         """Mark the seats this run can skip (issue 555), before its first seat starts."""
         async with open_session(self._state.sessionmaker) as session:
@@ -1165,7 +1194,7 @@ class ReviewEngine:
                 return
             repo, pr, sha = run.repo, run.pr, run.sha
             seats = [s.seat for s in sorted(run.steps, key=lambda s: s.idx)]
-            earlier = await earlier_runs(session, repo, pr, sha)
+            earlier = await earlier_runs(session, repo, pr, sha, run.pr_opened_at)
         prior = None
         if earlier:
             last = earlier[0]
@@ -1863,9 +1892,12 @@ class ReviewEngine:
                 if claimed.rowcount != 1:  # type: ignore[attr-defined]
                     log.info("review.requeue_dropped", run_id=run_id)
                     return
+                opened = (await session.execute(
+                    select(ReviewRun.pr_opened_at).where(ReviewRun.id == run_id)
+                )).scalar_one_or_none()
                 queued, _ = await create_run(
                     session, repo=repo, pr=pr, sha=new, seats=seats,
-                    requested_by=f"base-update:{run_id}", trigger="base_update",
+                    requested_by=f"base-update:{run_id}", trigger="base_update", pr_opened_at=opened,
                 )
                 queued_id = queued.id
         except InvalidRun as exc:
@@ -2006,8 +2038,8 @@ class ReviewEngine:
         """From round 3 on, `seat` must have passed in a run of this PR at round 2 or
         later (REVIEW-PROCESS §4 rule 5: the body becomes the squash commit message)."""
         async with open_session(self._state.sessionmaker) as session:
-            earlier = await earlier_runs(session, repo, pr, sha)
             current = await find_run(session, repo, pr, sha)
+            earlier = await earlier_runs(session, repo, pr, sha, current.pr_opened_at if current else None)
             runs = [*reversed(earlier), *([current] if current is not None else [])]
             if len(runs) < 3:
                 return ""
