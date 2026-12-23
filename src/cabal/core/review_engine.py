@@ -98,12 +98,13 @@ Declared background work, in the shape cabal issue 260 asks for:
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import os
 import re
 import tempfile
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -114,13 +115,21 @@ import httpx
 import structlog
 from sqlalchemy import case, func, select, update
 
-from cabal.config.identity import ReviewConfig, ReviewRepoConfig, ReviewRule
+from cabal.config.identity import ReviewConfig, ReviewRepoConfig, ReviewRoundsConfig, ReviewRule
 from cabal.core import review_rules as rules
 from cabal.core.a2a.inbound import inbound_metadata
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.db import open_session
 from cabal.core.models import Conversation, ReviewRun, ReviewStep
-from cabal.core.reviews import OPEN_STATES, RETRYABLE_STATES, InvalidRun, create_run, get_run
+from cabal.core.reviews import (
+    OPEN_STATES,
+    RETRYABLE_STATES,
+    InvalidRun,
+    RoundCapped,
+    create_run,
+    earlier_runs,
+    get_run,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -222,6 +231,7 @@ class GitHub(Protocol):
     async def branch_head(self, repo: str, ref: str) -> str: ...
     async def on_branch(self, repo: str, ref: str, sha: str) -> bool: ...
     async def pr_diff(self, repo: str, pr: int, sha: str) -> PrDiff: ...
+    async def compare_files(self, repo: str, base: str, head: str) -> tuple[frozenset[str], bool]: ...
 
 
 @dataclass(frozen=True)
@@ -381,6 +391,16 @@ class GitHubREST:
             if len(batch) < 100 or listed >= PR_FILE_CAP:
                 return frozenset(out), listed < PR_FILE_CAP
             page += 1
+
+    async def compare_files(self, repo: str, base: str, head: str) -> tuple[frozenset[str], bool]:
+        """The paths changed from `base` to `head`, and whether that is a plain fast-forward
+        listed in full (issue 555). A rebase (status other than `ahead`) or a list cut at
+        GitHub's 300 files is False: the caller can't tell prose from code."""
+        resp = await self._client.get(f"/repos/{repo}/compare/{base}...{head}", params={"per_page": 100})
+        resp.raise_for_status()
+        body = resp.json()
+        files = body.get("files") or []
+        return frozenset(_paths(files)), body.get("status") == "ahead" and len(files) < 300
 
     async def mergeable(self, repo: str, pr: int) -> bool | None:
         """False if the PR conflicts with its base. None while GitHub is still
@@ -704,6 +724,53 @@ def _shown(paths: list[str]) -> str:
     return ", ".join(paths[:5]) + (f" and {len(paths) - 5} more" if len(paths) > 5 else "")
 
 
+def _matches(path: str, pattern: str) -> bool:
+    # fnmatch's * crosses /, so "docs/**" covers every depth; "**/x" also matches x at the root.
+    return fnmatch.fnmatchcase(path, pattern) or (
+        pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:])
+    )
+
+
+def prose_only(paths: frozenset[str], patterns: Sequence[str]) -> bool:
+    """Every changed path matches a prose pattern (issue 555). No paths, or no patterns: False."""
+    return bool(paths) and bool(patterns) and all(any(_matches(p, pat) for pat in patterns) for p in paths)
+
+
+@dataclass(frozen=True)
+class PriorRun:
+    """The PR's newest earlier run that counts as a round, as seat narrowing reads it."""
+
+    sha: str
+    state: str
+    stopped_seat: str | None
+
+
+def plan_skips(
+    seats: Sequence[str],
+    kind_of: Callable[[str], str],
+    trigger: str,
+    prior: PriorRun | None,
+    prose: bool,
+    rounds: ReviewRoundsConfig,
+) -> dict[str, str]:
+    """The seats to skip on a run, each with why (issue 555). Never every review seat:
+    a plan that would leave none is dropped, so the run keeps all its seats."""
+    reviewers = [s for s in seats if kind_of(s) in _REVIEW_KINDS]
+    skips: dict[str, str] = {}
+    if trigger == "final":
+        skips = {s: "the final round runs the review seats only" for s in seats if s not in reviewers}
+    elif prior is not None:
+        if prior.state == "stopped" and prior.stopped_seat and kind_of(prior.stopped_seat) == "prepass" and prose:
+            why = f"the last run stopped at {prior.stopped_seat} and the fix since {prior.sha[:12]} is prose only"
+            skips = {s: why for s in seats if kind_of(s) == "prepass"}
+        elif prior.state in ("changes", "approved"):
+            why = f"skipped after the verdict at {prior.sha[:12]} ([review.rounds] after_verdict_skip)"
+            skips = {s: why for s in seats if s in rounds.after_verdict_skip and s not in reviewers}
+    if not reviewers or all(s in skips for s in reviewers):
+        return {}
+    return skips
+
+
 def prior_rounds(reviews: Sequence[Review], login: str, sha: str) -> tuple[int, dict[str, Any] | None]:
     """(round, previous verdict) for a review at `sha`: 1 + the heads `login`
     gave a verdict on before, and the latest of those."""
@@ -837,6 +904,7 @@ class ReviewEngine:
             claimed = await self._claim_next()
             if claimed is None:
                 break
+            await self._narrow(claimed)
             await self._advance(claimed, now)
         await self._reconcile_rules(now)
 
@@ -879,8 +947,12 @@ class ReviewEngine:
                         run, new = await create_run(
                             session, repo=repo, pr=pull.number, sha=pull.sha, seats=seats,
                             requested_by=f"label:{actor}", trigger="label", retry_failed=True,
+                            max_rounds=self._cfg.max_rounds(repo),
                         )
                         run_id, state, round_ = run.id, run.state, run.round
+                except RoundCapped as exc:
+                    await self._refuse_label(repo, pull, str(exc))
+                    continue
                 except InvalidRun as exc:
                     log.warning("review.watch_refused", repo=repo, pr=pull.number, error=str(exc))
                     continue
@@ -1001,6 +1073,41 @@ class ReviewEngine:
                     return str(run_id)
         return None
 
+    async def _narrow(self, run_id: str) -> None:
+        """Mark the seats this run can skip (issue 555), before its first seat starts."""
+        async with open_session(self._state.sessionmaker) as session:
+            run = await get_run(session, run_id)
+            if run is None or run.state != "running" or any(s.state != "pending" for s in run.steps):
+                return
+            repo, pr, sha, trigger = run.repo, run.pr, run.sha, run.trigger
+            seats = [s.seat for s in sorted(run.steps, key=lambda s: s.idx)]
+            earlier = await earlier_runs(session, repo, pr, sha)
+        prior = None
+        if earlier:
+            last = earlier[0]
+            # A seat that stopped the run on its findings; a stop because the head moved isn't one.
+            stopped = next((s.seat for s in sorted(last.steps, key=lambda s: s.idx)
+                            if s.state == "stopped" and "wrong" in (s.outcome or {})), None)
+            prior = PriorRun(sha=last.sha, state=last.state, stopped_seat=stopped)
+        prose = False
+        if prior is not None and prior.state == "stopped" and self._cfg.rounds.prose_paths:
+            try:
+                paths, plain = await self._gh.compare_files(repo, prior.sha, sha)
+                prose = plain and prose_only(paths, self._cfg.rounds.prose_paths)
+            except Exception as exc:  # noqa: BLE001 -- unread means a full round, never a skipped seat
+                log.warning("review.compare_unreadable", run_id=run_id, error=repr(exc))
+        skips = plan_skips(seats, self._kind, trigger or "cli", prior, prose, self._cfg.rounds)
+        if not skips:
+            return
+        async with open_session(self._state.sessionmaker) as session:
+            for seat, why in skips.items():
+                await session.execute(
+                    update(ReviewStep)
+                    .where(ReviewStep.run_id == run_id, ReviewStep.seat == seat, ReviewStep.state == "pending")
+                    .values(state="skipped", outcome={"skipped": why})
+                )
+        log.info("review.narrowed", run_id=run_id, repo=repo, pr=pr, skipped=sorted(skips))
+
     async def _advance(self, run_id: str, now: datetime) -> None:
         async with open_session(self._state.sessionmaker) as session:
             run = await get_run(session, run_id)
@@ -1044,6 +1151,11 @@ class ReviewEngine:
         reviewer = self._kind(step.seat) in _REVIEW_KINDS
         if reviewer:
             notes = await self._round_notes(snap, step.seat)
+            if snap.trigger == "final":
+                notes = (notes + "\n\n" if notes else "") + (
+                    "This is the final round: the PR is past its round cap. Report every finding; "
+                    "anything below Critical will be filed as an issue rather than fixed in another round."
+                )
         prepass = await self._prepass_text(snap) if reviewer else ""
         try:
             prepared = await self._prepare(snap, step.seat, notes, prepass)
@@ -2332,6 +2444,7 @@ class _Snapshot:
     sha: str
     last_idx: int
     step: _Step | None
+    trigger: str = "cli"
     # (seat, task_id) of each earlier step that passed, in order.
     passed: tuple[tuple[str, str], ...] = ()
 
@@ -2342,6 +2455,7 @@ class _Snapshot:
             repo=run.repo,
             pr=run.pr,
             sha=run.sha,
+            trigger=run.trigger or "cli",
             last_idx=max((s.idx for s in run.steps), default=-1),
             passed=tuple(
                 (s.seat, s.task_id) for s in run.steps

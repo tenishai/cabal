@@ -1158,14 +1158,17 @@ def review_start_cmd(
     seats: str = typer.Option(
         "", "--seats", help="Comma-separated seats in order. Default: temperance,prudence."
     ),
+    final: bool = typer.Option(
+        False, "--final", help="The last round past [review.rounds] max: the review seats only (issue 555)."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
     """Queue a review of REPO#PR at --sha. The same head queued twice returns
     the first run; a head has one run, and only a failed one is queued again
-    (`cbl review retry`)."""
+    (`cbl review retry`). Past the round cap it is refused without --final."""
     seat_list = [s.strip() for s in seats.split(",") if s.strip()] or None
     body = _call_admin(
-        api.review_start, token=_operator_token(), repo=repo, pr=pr, sha=sha, seats=seat_list
+        api.review_start, token=_operator_token(), repo=repo, pr=pr, sha=sha, seats=seat_list, final=final
     )
     if as_json:
         typer.echo(json.dumps(body, indent=2))

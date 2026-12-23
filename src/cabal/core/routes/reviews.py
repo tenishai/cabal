@@ -50,6 +50,12 @@ def _default_seats(request: Request) -> list[str] | None:
     return list(cfg.seats_default) if cfg is not None else None
 
 
+def _max_rounds(request: Request, repo: str) -> int:
+    """The repo's round cap (issue 555), or 0 when cabal has no review config."""
+    cfg = getattr(request.app.state, "review_config", None)
+    return cfg.max_rounds(repo) if cfg is not None else 0
+
+
 @router.post("")
 async def queue_review(
     request: Request,
@@ -67,7 +73,10 @@ async def queue_review(
                 seats=req.seats or _default_seats(request),
                 requested_by=claims.get("sub"),
                 trigger=req.trigger,
+                max_rounds=_max_rounds(request, req.repo),
             )
+        except store.RoundCapped as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except store.InvalidRun as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         body = store.to_dict(run)

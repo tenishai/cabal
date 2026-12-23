@@ -607,6 +607,18 @@ class GuardrailsConfig(_Open):
         return v
 
 
+class ReviewRoundsConfig(_Open):
+    """`[review.rounds]` (issue 555). Off by default: no cap, every seat runs."""
+
+    # From round max + 1 a run is refused unless its trigger is `final`. 0: no cap.
+    max: int = Field(default=0, ge=0)
+    # A fix whose every changed file matches one of these is prose: after a pre-pass
+    # stop it goes to the review seats only. Empty: never narrowed this way.
+    prose_paths: list[str] = Field(default_factory=list)
+    # Seats skipped on the run after a verdict (`changes` or `approved`).
+    after_verdict_skip: list[str] = Field(default_factory=list)
+
+
 class ReviewRepoConfig(_Open):
     """One repo the review watch loop looks at: `[review.repos."owner/name"]`."""
 
@@ -631,6 +643,8 @@ class ReviewRepoConfig(_Open):
     # reviewer's token, and its author can push to the branch, so it's opt-in and
     # never combined with the merge gate.
     allow_forks: bool = False
+    # This repo's round cap (issue 555); unset: `[review.rounds] max`.
+    max_rounds: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _no_fork_merges(self) -> ReviewRepoConfig:
@@ -735,6 +749,7 @@ class ReviewConfig(_Open):
     # other way gets none, and `notify_command` gets a `label_ignored` notice. A
     # repo not listed here is never watched; `cbl review start` still works for it.
     repos: dict[str, ReviewRepoConfig] = Field(default_factory=dict)
+    rounds: ReviewRoundsConfig = Field(default_factory=ReviewRoundsConfig)
     label: str = "ready-for-review"
     # The least repo role whose label starts a run (issue 431). GitHub lets triage
     # add labels; in a repo with the merge gate on, write is required whatever this says.
@@ -766,6 +781,11 @@ class ReviewConfig(_Open):
             if w.round is not None and w.round_lt is not None:
                 raise ValueError(f"review.on[{i}].when: round and round_lt can't both be set")
         return self
+
+    def max_rounds(self, repo: str) -> int:
+        """The round cap for `repo` (issue 555): its own, else `[review.rounds] max`. 0: none."""
+        own = self.repos.get(repo)
+        return own.max_rounds if own is not None and own.max_rounds is not None else self.rounds.max
 
 
 class MeterAgentConfig(_Open):

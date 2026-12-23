@@ -667,12 +667,15 @@ def _admin_json(method: str, path: str, *, token: str, **kw: Any) -> dict[str, A
 
 
 def review_start(
-    *, token: str, repo: str, pr: int, sha: str, seats: list[str] | None = None
+    *, token: str, repo: str, pr: int, sha: str, seats: list[str] | None = None, final: bool = False
 ) -> dict[str, Any]:
-    """POST /reviews (cabal issue 399): queue a review of one PR head."""
+    """POST /reviews (cabal issue 399): queue a review of one PR head. `final` queues the
+    last round past the round cap (issue 555)."""
     payload: dict[str, Any] = {"repo": repo, "pr": pr, "sha": sha}
     if seats:
         payload["seats"] = seats
+    if final:
+        payload["trigger"] = "final"
     return _admin_json("POST", "/reviews", token=token, json=payload)
 
 

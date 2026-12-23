@@ -399,6 +399,25 @@ async def test_a_reply_review_seat_is_told_its_unposted_ruling_from_an_earlier_h
     assert body["round"] == 2 and body["prev_verdict"] == {"state": "Needs Minor Changes", "sha": OTHER}
 
 
+async def test_the_final_round_tells_the_reviewer_so(app: FastAPI) -> None:
+    seen: list[str] = []
+
+    async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        notes = argv[-1]
+        seen.append(Path(notes).read_text() if notes else "")  # noqa: ASYNC240
+        return 0, json.dumps({"workspace": "w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(enabled=True, prepare_command=["prep", "{notes}"], seat_kinds={"echo": "reply_review"}),
+        github=FakeGitHub(), commands=capture,
+    )
+    async with open_session(app.state.sessionmaker) as session:
+        await store.create_run(session, repo=REPO, pr=139, sha=SHA, seats=["echo"], trigger="final")
+    await engine.tick()
+    assert "final round" in seen[0] and "below Critical" in seen[0]
+
+
 async def test_a_first_reply_review_gets_no_round_notes(app: FastAPI) -> None:
     seen: list[str] = []
 
