@@ -78,13 +78,15 @@ Scheduler so a group task waits for an idle member and a `key = "pr"` task waits
 for the PR's concurrency key. No match leaves `notify_command` alone. A rule
 never merges. Each run records what its rule did in `review_runs.rule_state`,
 written before the dispatch with the task id it will use, so a rule fires at most
-once per run: the tick's reconcile pass re-fires an ended run (within
-`rules_window_s`) that matches a row and has no dispatched task, and treats a
+once per run: the tick's reconcile pass re-fires an ended run that
+matches a row and has no dispatched task, and treats a
 planned task id that already exists as dispatched. After `rules_max_attempts`
 failed attempts the rule stops and `notify_command` gets `event: "rule_failed"`.
 A stop flag (global or per repo; `stop_file`, `stop_dir`) holds every rule: the
 run is marked held and fires on the first tick after the flag is cleared, however long
-the stop lasted (a run with no record is only looked at within `rules_window_s` of its end).
+the stop lasted. The reconcile pass looks at a run with no record only within
+`rules_window_s` of its end, and at a run with any record (held, or after a failed or
+interrupted attempt) however long ago it ended.
 Not in this version: conditions on findings (issue 548), `then = "merge"`, a
 fresh worker or stronger model on later rounds, carrying a review over a rebase,
 events other than `run.ended`.
@@ -113,7 +115,7 @@ from urllib.parse import quote
 
 import httpx
 import structlog
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, update
 
 from cabal.config.identity import ReviewConfig, ReviewRepoConfig, ReviewRoundsConfig, ReviewRule
 from cabal.core import review_rules as rules
@@ -138,7 +140,8 @@ _LIVE_TASK = frozenset({"submitted", "working", "scheduled"})
 # Seats briefed as reviewers: the round's notes and the last passing pre-pass reply.
 _REVIEW_KINDS = frozenset({"github_review", "reply_review"})
 _VERDICT = re.compile(r"^##\s*Verdict\b", re.MULTILINE)
-_COUNT = re.compile(r"(\d+)\s+(wrong|risky)\b", re.IGNORECASE)
+# "0 wrong", or as a sentence, "0 are wrong" / "1 is wrong" (issue 554).
+_COUNT = re.compile(r"(\d+)\s+(?:(?:are|is)\s+)?(wrong|risky)\b", re.IGNORECASE)
 # A review's ruling, in the forms tenishai/agents scripts/check_review_verdict.sh reads:
 # `## Verdict: LGTM`, `**Verdict: LGTM**`, `**Verdict:** LGTM`, or a `## Verdict`
 # heading whose section holds `**LGTM**`.
@@ -512,8 +515,6 @@ class GitHubREST:
 # endpoint at most PR_FILE_CAP.
 COMPARE_FILE_CAP = 300
 PR_FILE_CAP = 3000
-# GitHub's compare lists at most this many files, across its pages (issue 555).
-COMPARE_FILE_CAP = 300
 
 
 def _paths(files: list[dict[str, Any]]) -> set[str]:
@@ -1986,8 +1987,12 @@ class ReviewEngine:
         async with open_session(self._state.sessionmaker) as session:
             rows = (
                 await session.execute(
+                    # SQL narrows to recent runs and runs with a record. A retried run's
+                    # rule_state is stored as JSON null, not SQL NULL, so it is read here
+                    # too, and the loop below skips it unless it is recent (issue 552).
                     select(ReviewRun.id, ReviewRun.rule_state, ReviewRun.updated_at).where(
-                        ReviewRun.state.in_(sorted(rules.RULE_STATES))
+                        ReviewRun.state.in_(sorted(rules.RULE_STATES)),
+                        or_(ReviewRun.updated_at >= cutoff, ReviewRun.rule_state.is_not(None)),
                     )
                 )
             ).all()

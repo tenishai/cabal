@@ -42,6 +42,14 @@ def test_parse_prepass_reads_the_verdict_counts() -> None:
     assert parse_prepass("## Verdict\n1 WRONG, 0 risky") == {"wrong": 1, "risky": 0}
 
 
+def test_parse_prepass_reads_counts_written_as_a_sentence() -> None:
+    # Temperance on the scratch bento, 2026-12-21 (issue 554).
+    text = "## Verdict\nI checked 14 assertions. 14 are confirmed, 0 are wrong, 0 are risky and 0 are mechanical."
+    assert parse_prepass(text) == {"wrong": 0, "risky": 0}
+    assert parse_prepass("## Verdict\n1 is wrong, 2 are risky") == {"wrong": 1, "risky": 2}
+    assert parse_prepass("## Verdict\n14 are confirmed") is None
+
+
 @pytest.mark.parametrize("text", ["", "no verdict here, 0 wrong", "## Verdict\nall good", "## Verdict\n## X\n0 wrong"])
 def test_a_missing_verdict_or_count_is_none_never_zero(text: str) -> None:
     assert parse_prepass(text) is None

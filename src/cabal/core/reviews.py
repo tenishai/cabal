@@ -41,11 +41,12 @@ OPEN_STATES = frozenset({"queued", "running", "merging"})
 # A run that ended in one of these can be queued again at its head (issue 505).
 RETRYABLE_STATES = frozenset({"failed"})
 # base_update: the merge gate queued it after a base update changed the PR's diff (issue 499).
-# final: the last round past the cap (issue 555); only the review seats run.
+# final: an operator override past the round cap (issue 555), usable on any later head;
+# only the review seats run.
 TRIGGERS = frozenset({"cli", "label", "base_update", "final"})
 # Runs that gave no verdict on the code, so they aren't rounds (issue 555).
 NOT_A_ROUND = frozenset({"canceled", "failed"})
-# Triggers the round cap doesn't refuse: the final round itself, and the merge gate's
+# Triggers the round cap doesn't refuse: the `final` override, and the merge gate's
 # base update, which isn't the author's rework.
 UNCAPPED = frozenset({"final", "base_update"})
 
