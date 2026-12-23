@@ -418,7 +418,9 @@ runs under its own policy, so the reach is the handlers of every persona its
 `may_delegate_to` edges lead to, transitively. With `delegation_edges` off, a persona with a
 dispatch route to the others (SECURITY.md) can reach every handler any persona holds, and cabal
 logs `guardrails.delegation_edges_off` at startup. `cbl persona reach <name>` prints a persona's
-reach and the edge path to each persona in it; with edges off it assumes such a route.
+reach and the edge path to each persona in it; with edges off it assumes such a route. It
+walks `may_delegate_to` only: `caller_edges` grants to outside callers and a primus's fan-out
+to its subordinates aren't in it.
 
 ### `CABAL_DISPATCH_TIMEOUT_S`
 
