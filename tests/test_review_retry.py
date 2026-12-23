@@ -72,13 +72,13 @@ async def test_watch_known_a_failed_head_relabelled_is_queued_at_round_n_plus_1(
     [run] = await _runs(app)
     assert run["id"] == run_id and run["sha"] == SHA
     assert (run["state"], run["round"], run["reason"], run["trigger"]) == ("queued", 2, None, "label")
-    first, second = run["steps"]
-    assert (first["state"], first["task_id"], second["state"]) == ("pending", None, "pending")
+    first, second, third = run["steps"]
+    assert (first["state"], first["task_id"], second["state"], third["state"]) == ("pending", None, "pending", "pending")
     # What the failed round did is kept on the step, and the untouched seat has no history.
     assert first["outcome"] == {"earlier": [
         {"round": 1, "state": "failed", "task_id": "task-1", "outcome": {"attempts": 2, "error": "timed out"}}
     ]}
-    assert second["outcome"] is None
+    assert second["outcome"] is None and third["outcome"] is None
     assert gh.removed == [(REPO, 139, LABEL), (REPO, 139, LABEL)]
     assert notified.bodies == []  # a retry is not a refusal
 
