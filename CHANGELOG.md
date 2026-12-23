@@ -6,6 +6,14 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- `cbl persona reach <name>` prints what a persona can reach by delegating: every persona its
+  `may_delegate_to` edges lead to, with the path and their handlers. A persona that takes the
+  work runs under its own policy, so a persona's reach includes all of theirs. Startup logs
+  `guardrails.delegation_edges_off` when edges are off and there is more than one persona,
+  since every persona can then reach every handler (issue 155).
+
 ### Changed
 
 - **A `final` run runs every seat** (issue 566). `cbl review start --final` used to skip the pre-pass seats, a repo's `concordance_seat` included; it now runs the seats any other run gets.

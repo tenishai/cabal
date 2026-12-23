@@ -1438,8 +1438,28 @@ def primus_rotate(
         typer.echo(f"  note: {body['note']}")
 
 
-persona_app = typer.Typer(help="Persona lifecycle — graduate and absorb sovereign peers.")
+persona_app = typer.Typer(help="Personas: what one can reach, and graduate or absorb sovereign peers.")
 app.add_typer(persona_app, name="persona")
+
+
+@persona_app.command("reach")
+def persona_reach(
+    name: str = typer.Argument(..., help="The persona whose reach to print."),
+    config: str = typer.Option("", help="Path to identity.toml. Default: as `cbl daemon up` finds it."),
+) -> None:
+    """Print what a persona can reach by delegating: every persona its edges lead to, and
+    their handlers (cabal#155). A subordinate runs under its own policy, not its caller's."""
+    from cabal.config.home import resolve_identity_path
+    from cabal.config.identity import load_identity
+    from cabal.config.reach import reach, render
+
+    identity = load_identity(resolve_identity_path(config))
+    try:
+        typer.echo(render(reach(identity, name)), nl=False)
+    except KeyError:
+        known = ", ".join(sorted(identity.personas)) or "none"
+        typer.echo(f"no persona {name!r} in identity.toml (declared: {known})", err=True)
+        raise typer.Exit(code=2) from None
 
 
 @persona_app.command("graduate")

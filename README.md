@@ -413,6 +413,12 @@ environment variable is listed, it wins over the file.
 `[guardrails] caller_edges` says which personas an `agent:<name>` caller may reach
 when `delegation_edges = true`; see `docs/outside-agents.md`.
 
+A persona's reach is more than its own `mcp.allowed_handlers`. The persona it delegates to
+runs under its own policy, so the reach is the handlers of every persona its
+`may_delegate_to` edges lead to, transitively. With `delegation_edges` off, every persona
+can reach every handler, and cabal logs `guardrails.delegation_edges_off` at startup.
+`cbl persona reach <name>` prints a persona's reach and the edge path to each persona in it.
+
 ### `CABAL_DISPATCH_TIMEOUT_S`
 
 Environment variable (not identity.toml). Bounds the read ceiling of the

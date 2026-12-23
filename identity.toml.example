@@ -154,6 +154,11 @@ safety_tier = "moderate"
 # Names are personas. A role = "primus" persona is reached under the agent name
 # "<persona>-primus"; cabal resolves that, so write the persona name.
 #
+# REACH FOLLOWS THE EDGES (cabal#155). The persona you delegate to works under its own
+# allowed_handlers, not yours, so a persona can reach its own handlers plus those of every
+# persona its edges lead to, and on through theirs. With delegation_edges off, any persona
+# can reach every handler. `cbl persona reach <name>` prints that set.
+#
 # may_delegate_to = ["librarian", "architect"]
 
 # Archivist opts into liminal's tool surface (memory lookups, web fetch,
