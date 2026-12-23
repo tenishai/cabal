@@ -3,8 +3,9 @@
 A subordinate runs under its own tool policy, not its delegator's. So a persona's reach is
 its own handlers plus the handlers of every persona it can delegate to, transitively. With
 ``[guardrails] delegation_edges = true`` that set follows each persona's ``may_delegate_to``.
-With it off, any persona may ask any other, so every persona reaches every handler any
-persona has.
+With it off, nothing in the identity limits who asks whom, so a persona with a dispatch route
+to the others (a token aimed at them, or a colleague pass; SECURITY.md) reaches every handler
+any persona has. The report assumes that route.
 """
 
 from __future__ import annotations
@@ -86,7 +87,7 @@ def render(r: Reach) -> str:
         return ", ".join(hs) if hs else "no handlers"
 
     how = ("through its may_delegate_to edges" if r.edges_on
-           else "with delegation_edges off, so any persona may ask any other")
+           else "with delegation_edges off, so it may ask any persona it has a dispatch route to")
     lines = [f"{r.persona} can reach {len(r.reached) - 1} other persona(s), {how}:"]
     for x in r.reached:
         via = "itself" if len(x.path) == 1 else " -> ".join(x.path)

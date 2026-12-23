@@ -156,8 +156,9 @@ safety_tier = "moderate"
 #
 # REACH FOLLOWS THE EDGES (cabal#155). The persona you delegate to works under its own
 # allowed_handlers, not yours, so a persona can reach its own handlers plus those of every
-# persona its edges lead to, and on through theirs. With delegation_edges off, any persona
-# can reach every handler. `cbl persona reach <name>` prints that set.
+# persona its edges lead to, and on through theirs. With delegation_edges off, a persona with
+# a dispatch route to the others (SECURITY.md) can reach every handler any persona holds.
+# `cbl persona reach <name>` prints that set.
 #
 # may_delegate_to = ["librarian", "architect"]
 

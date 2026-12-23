@@ -12,7 +12,8 @@ Pull requests and issues are in tenishai/cabal.
   `may_delegate_to` edges lead to, with the path and their handlers. A persona that takes the
   work runs under its own policy, so a persona's reach includes all of theirs. Startup logs
   `guardrails.delegation_edges_off` when edges are off and there is more than one persona,
-  since every persona can then reach every handler (issue 155).
+  since a persona with a dispatch route can then reach every handler any persona holds
+  (issue 155).
 
 ### Changed
 
