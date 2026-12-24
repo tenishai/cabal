@@ -1453,7 +1453,11 @@ def persona_reach(
     from cabal.config.identity import load_identity
     from cabal.config.reach import reach, render
 
-    identity = load_identity(resolve_identity_path(config))
+    path = resolve_identity_path(config)
+    if not path.is_file():
+        typer.echo(f"no identity.toml at {path}, so no personas are declared; name another with --config", err=True)
+        raise typer.Exit(code=2)
+    identity = load_identity(path)
     try:
         typer.echo(render(reach(identity, name)), nl=False)
     except KeyError:
