@@ -65,6 +65,12 @@ class DispatchError(RuntimeError):
     """Routing-layer failures: missing target, JWT invalid, transport error."""
 
 
+class NotSentError(DispatchError):
+    """A remote dispatch that never left cabal (`_NOT_SENT`): the agent didn't get
+    the task. Its failure event carries this name, so the review engine can try
+    the seat again without counting an attempt (issue 569)."""
+
+
 class AgentNotFoundError(DispatchError):
     """Target agent has no registered or stored bulletin entry."""
 
@@ -1112,7 +1118,7 @@ class DispatchRouter:
             # before the task fails here, or its run goes on as an orphan that a
             # later CancelTask can't reach (the task is already failed).
             if isinstance(exc, _NOT_SENT):
-                raise DispatchError(f"remote dispatch transport error: {exc!r}") from exc
+                raise NotSentError(f"remote dispatch transport error: {exc!r}") from exc
             _, outcome = await self._cancel_remote(ctx, url, task.id, caller_jwt)
             log.warning("dispatch.remote_failed_cancel_sent", task_id=task.id, error=repr(exc), outcome=outcome)
             raise DispatchError(f"remote dispatch transport error: {exc!r}; {outcome}") from exc

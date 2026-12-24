@@ -10,7 +10,7 @@ import pytest
 
 from cabal.core.auth.jwt import mint
 from cabal.core.broker.bookkeeping import Bookkeeper
-from cabal.core.broker.router import DispatchContext, DispatchError, DispatchRouter
+from cabal.core.broker.router import DispatchContext, DispatchError, DispatchRouter, NotSentError
 from tests.test_broker_router import (  # noqa: F401 -- fixtures
     _sample_task,
     archivist_row,
@@ -172,6 +172,7 @@ async def _dispatch_failing(sessionmaker, signing_key, jwks_provider, dispatch_e
     with pytest.raises(DispatchError) as raised:
         await router.dispatch(target_agent="archivist", target_generation=None, task=_sample_task(), caller_jwt=token)
     await client.aclose()
+    agent.error = raised.value
     return agent, str(raised.value)
 
 
@@ -191,6 +192,7 @@ async def test_a_dispatch_that_fails_after_sending_cancels_the_agents_task(
     assert [r.url.path for r in agent.seen] == ["/a2a/tasks", "/a2a/tasks/t-001/cancel"]
     assert message.startswith("remote dispatch transport error: ")
     assert message.endswith("; archivist stopped it")
+    assert not isinstance(agent.error, NotSentError)  # it may have reached the agent (issue 569)
 
 
 @pytest.mark.asyncio
@@ -207,8 +209,8 @@ async def test_an_unconfirmed_cancel_after_a_failed_dispatch_is_reported(
 
 @pytest.mark.parametrize(
     "error",
-    [httpx.ConnectError("refused"), httpx.ConnectTimeout("connect timed out")],
-    ids=["refused", "connect-timeout"],
+    [httpx.ConnectError("refused"), httpx.ConnectTimeout("connect timed out"), httpx.PoolTimeout("no connection free")],
+    ids=["refused", "connect-timeout", "pool-timeout"],
 )
 @pytest.mark.asyncio
 async def test_a_dispatch_that_never_connected_sends_no_cancel(
@@ -219,3 +221,4 @@ async def test_a_dispatch_that_never_connected_sends_no_cancel(
     )
     assert [r.url.path for r in agent.seen] == ["/a2a/tasks"]
     assert message.startswith("remote dispatch transport error: ")
+    assert isinstance(agent.error, NotSentError)  # never sent: the review engine doesn't count it (issue 569)

@@ -31,6 +31,14 @@ Pull requests and issues are in tenishai/cabal.
 
 ### Fixed
 
+- **A seat that was never reached no longer uses up a review's attempts** (issue 569). After a restart cabal starts
+  before its agents listen, so a seat's dispatch could be refused before it left cabal, and a stop could kill a
+  `prepare_command` mid-run. Each counted as one of the seat's two attempts, so a review could fail without a reviewer
+  seeing it. Now a dispatch that never connected, a seat's task a restart cut off before it was sent, and a
+  `prepare_command` ended by SIGTERM, SIGINT or SIGHUP (directly or through a shell) or while cabal stops, put the seat
+  back to pending without counting. It is tried again 10 seconds later, and the run fails once `step_timeout_s` has
+  passed since cabal first saw the seat not reached, so an agent that never comes up still ends the run; a restart
+  starts that clock again. A seat whose task failed has the error in the run's reason, not just "task failed".
 - `cbl review stop` and `cbl review resume` say so when there is no `identity.toml`, instead of printing a traceback.
 - `concordance_seat` must be one of the repo's seats; cabal refuses to start otherwise, instead of every PR at round 3 or later ending `unmerged` (issue 562).
 - The merge gate's closing check skips HTML comments and reads a markdown link after the keyword (issue 564). A failed read in the merge checks is named for what failed: the closing issues or the earlier review runs.

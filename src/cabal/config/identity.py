@@ -723,7 +723,8 @@ class ReviewConfig(_Open):
     poll_seconds: float = Field(default=30.0, gt=0)
     max_running: int = Field(default=3, ge=1)
     # A seat with no outcome this long after its dispatch fails the step, once
-    # retried. Fates on a large diff take 20-40 minutes.
+    # retried. Fates on a large diff take 20-40 minutes. A seat that was never
+    # reached (issue 569) is retried without counting for this long, then fails.
     step_timeout_s: float = Field(default=5400.0, gt=0)
     seats_default: list[str] = Field(default_factory=lambda: list(DEFAULT_SEATS))
     # How each seat's outcome is read. "prepass": its reply carries `## Verdict`
