@@ -17,6 +17,13 @@ Pull requests and issues are in tenishai/cabal.
 
 ### Changed
 
+- **The README is short, and its detail moved to `docs/reference.md`.** The text moved word for word;
+  "How this was built" is in `CONTRIBUTING.md`. A link to a README section needs repointing.
+- **`cbl guide welcome` tells an agent how to install cabal from PyPI**, step by step. It used to say the
+  install came from private git repositories.
+- `docs/reference.md` now describes `{prepass_dir}` and `left_out`, which only this file and
+  `identity.toml.example` did (issue 563).
+
 - **A `final` run runs every seat** (issue 566). `cbl review start --final` used to skip the pre-pass seats, a repo's `concordance_seat` included; it now runs the seats any other run gets.
 - **The built-in seats are `constance, temperance, prudence`** (issue 563), in `[review] seats_default`, `create_run` and `seat_kinds` (`constance = "prepass"`). They were `temperance, prudence`, defined twice. A set that names no seats and has no Constance agent now fails its first step on the missing seat; name its seats in `seats_default`.
 - **A review seat gets every passing pre-pass report** (issue 563): `prepare_command` may use `{prepass_dir}`, a directory with one `<n>-<seat>.md` per passing pre-pass seat. `{prepass}` still holds the last one, so which report a reader of `{prepass}` gets still depends on seat order.

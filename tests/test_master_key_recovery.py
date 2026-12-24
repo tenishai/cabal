@@ -432,8 +432,8 @@ def test_failed_reset_leaves_no_backup_behind(tmp_path) -> None:
     assert list(tmp_path.glob("*.bak-*")) == []
 
 
-def test_readme_quotes_the_current_mismatch_message() -> None:
-    """ROUND 2, FINDING 2. The README quoted round 1's message — the version
+def test_reference_quotes_the_current_mismatch_message() -> None:
+    """ROUND 2, FINDING 2. The docs (the README then, docs/reference.md now) quoted round 1's message — the version
     that asserted one cause — while the code had been changed to name two.
 
     The operator-facing text is the product here, and drift between the code
@@ -442,8 +442,8 @@ def test_readme_quotes_the_current_mismatch_message() -> None:
     """
     from cabal.core.app import MASTER_KEY_MISMATCH_MSG
 
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    reference = (Path(__file__).resolve().parents[1] / "docs" / "reference.md").read_text()
     first_sentence = MASTER_KEY_MISMATCH_MSG.split(".")[0]
-    # The README wraps the quote across lines, so compare on collapsed
+    # The page wraps the quote across lines, so compare on collapsed
     # whitespace rather than requiring a verbatim single-line match.
-    assert " ".join(first_sentence.split()) in " ".join(readme.split())
+    assert " ".join(first_sentence.split()) in " ".join(reference.split())

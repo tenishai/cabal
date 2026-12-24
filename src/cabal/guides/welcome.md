@@ -255,30 +255,39 @@ does not turn on. Start from `identity.toml.example` in the repo.
 
 ## How to install
 
-Packages are distributed as `tenish-<name>` from git URLs or a package index.
+cabal needs Python 3.12 or newer and is on PyPI as `tenish-cabal`. The package is enough to run it; no
+clone, account or API key is needed for these steps.
 
-Installing from the git URLs below needs read access to the tenishai repositories. While a
-repository is private, that means a GitHub account in the tenishai organization with git set
-up to use it (an SSH key, or a token through a credential helper); without it, the install
-fails at the git clone step.
+1. Install it in a virtual environment: `pip install tenish-cabal`. Add extras as the table above says, for
+   example `pip install "tenish-cabal[full,tui]"`.
+2. Make a master key, once:
+   `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+   Ask your human where to keep it. It encrypts the signing keys and secrets, and a different key stops the
+   daemon at startup, so don't make a new one each time. Without one the daemon doesn't start.
+3. In the shell that will run the daemon, export it as `CABAL_MASTER_KEY`, and the operator's name as
+   `CABAL_OPERATOR_ID` (or set `[cabal] operator_id`). Without a name, `cbl login` fails.
+4. Run `cbl daemon up` in the background. `curl -fs http://127.0.0.1:7400/healthz` answers once it is up.
+5. Within 5 minutes, take the 6-character code from the `cabal.bootstrap_code` line of its log and run
+   `cbl login --code <CODE>`. A restart gives a new code.
+6. Check it: `cbl dispatch echo "hello cabal"` prints `[completed] echo: hello cabal`.
 
-- Everything wired, from git: `pip install -r requirements-sources.txt ".[full]"` in a
-  clone. `requirements-sources.txt` pins the techne and liminal tags.
+A persona needs more: an `identity.toml` with its block, and a model provider's key in the daemon's
+environment. If 7400 is taken, use `cbl daemon up --port <n>` and export
+`CABAL_URL=http://127.0.0.1:<n>` for the other `cbl` commands.
+
+Other ways to install:
+
 - Development: clone cabal, techne and liminal side by side, then
   `pip install -e ".[dev]" -e ../techne -e ../liminal`.
-- Docker: `make up` as above, or the production `docker-compose.yml` (see the README; it
+- Docker: `make up` as above, or the production `docker-compose.yml` (see `docs/reference.md`; it
   needs three values in `.env` and an `identity.toml` first).
-
-Then set `CABAL_MASTER_KEY` and `CABAL_OPERATOR_ID` (or `[cabal] operator_id`) and run
-`cbl daemon up`. Keep the master key: it encrypts the signing keys and secrets, and a
-different key stops the daemon at startup.
 
 ## Where to go next
 
 - `cbl guide` lists the guides this package carries.
-- README sections: "Quickstart (development)", "Quickstart (Docker Compose)",
-  "Configuration (identity.toml)", "Recovering a lost master key", "Removing an archivist
-  entry", "Seeing the fleet".
+- `docs/reference.md` in the repo (https://github.com/tenishai/cabal/blob/main/docs/reference.md):
+  "Quickstart (development)", "Quickstart (Docker Compose)", "Configuration (identity.toml)",
+  "Recovering a lost master key", "Removing an archivist entry", "Seeing the fleet".
 - In the repo: `identity.toml.example` (every setting, commented), `docs/architecture.md`
   (the current design), `docs/outside-agents.md` (admitting an agent cabal doesn't own),
   `ARCHITECTURE.md` and `docs/arch/` (seam cards, for people changing the code).

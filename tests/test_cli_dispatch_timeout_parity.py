@@ -1,7 +1,7 @@
 """The CLI must outlast the daemon it waits on (PR #123 review).
 
 CABAL_DISPATCH_TIMEOUT_S widened the daemon's federated read ceiling, but
-`cbl`'s own client stayed pinned at 30s — so following the README's advice to
+`cbl`'s own client stayed pinned at 30s — so following the docs' advice to
 raise it for a slow peer produced a CLI that aborted at 30s while the daemon
 kept working, which is the exact failure the knob exists to prevent.
 """
