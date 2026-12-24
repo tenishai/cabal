@@ -49,10 +49,21 @@ A few things worth knowing before you spend effort:
   `tests/_vendor/liminal/__init__.py`; `tests/test_vendored_liminal_protocol.py` fails
   against an installed liminal otherwise.
 - **Docker.** `make up` builds the dev stack from sibling checkouts of techne and
-  liminal and needs `docker buildx`; see the README.
+  liminal and needs `docker buildx`; see
+  [docs/reference.md](docs/reference.md#quickstart-docker-compose).
 
 Issues are the place for design discussion. A PR that changes behaviour is easier to
 review when it says what it measured, not only what it intends.
+
+## How this was built
+
+tenishai is a small team of engineers who build with AI coding agents. Most of
+this code was written in pairing sessions with Claude models in Claude Code: a
+person set the design, directed the work and reviewed what landed, and the
+agent wrote much of the code and docs. Many commits name the agent in a
+`Co-Authored-By:` trailer, either a Claude model or the name of the
+agent one of us pairs with. A commit without a trailer may still
+have had AI help.
 
 ## On macOS, put the GNU tools first
 

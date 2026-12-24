@@ -3,7 +3,7 @@
 **Nothing in this directory describes current behaviour.** These are design
 notes: some shipped and drifted since, some were superseded, some were never
 built. For what cabal does today, read [`../architecture.md`](../architecture.md)
-and the README; for why it does it, read
+and [`../reference.md`](../reference.md); for why it does it, read
 [`../../CABAL-DECISIONS.md`](../../CABAL-DECISIONS.md).
 
 They are kept rather than deleted because the reasoning is worth more than the

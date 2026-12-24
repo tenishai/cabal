@@ -416,10 +416,10 @@ def _caller_edges(identity: IdentityConfig | None) -> dict[str, frozenset[str]]:
 
 
 #: The operator-facing text for a key that cannot decrypt the database.
-#: A MODULE CONSTANT because the README quotes it: round 2 of #92's review
-#: found the code hedged ("either ... or ...") while the README still asserted
+#: A MODULE CONSTANT because docs/reference.md quotes it: round 2 of #92's review
+#: found the code hedged ("either ... or ...") while the docs still asserted
 #: a single cause, which is the exact case the hedge exists for. Named here so
-#: test_readme_quotes_the_current_mismatch_message can hold the two together.
+#: test_reference_quotes_the_current_mismatch_message can hold the two together.
 MASTER_KEY_MISMATCH_MSG = (
     "Could not decrypt this database's signing key: either the master key is "
     "not the one that wrote it, or the stored row is damaged. Restore the "
