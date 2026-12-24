@@ -6,6 +6,8 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-24
+
 ### Added
 
 - `cbl persona reach <name>` prints what a persona can reach by delegating: every persona its
@@ -60,7 +62,7 @@ Pull requests and issues are in tenishai/cabal.
   `fates-dispatch.sh` from tenishai/agents v0.1.5; an older one refuses the flag.
 - **A `guardrails.delegation_edges_off` warning at startup is new, and nothing has changed behind it.** It appears
   when more than one persona is declared and `delegation_edges` is off.
-- **Database migration: the schema moves from `d4a8f1c6b2e9` to `a5c09e7d3f12`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.pr_opened_at` column (#570); no existing value changes.
+- **Database migration: the schema moves from `d4a8f1c6b2e9` to `a5c09e7d3f12`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.pr_opened_at` column (issue 570); no existing value changes.
 
 ## [0.8.0] — 2026-12-23
 
