@@ -1238,13 +1238,23 @@ def review_cancel_cmd(
     _print_run(body["run"])
 
 
+def _identity_file(config: str) -> Path:
+    """The identity.toml a command reads, or exit 2 saying there is none, as on a new install."""
+    from cabal.config.home import resolve_identity_path
+
+    path = resolve_identity_path(config)
+    if not path.is_file():
+        typer.echo(f"no identity.toml at {path}; name another with --config", err=True)
+        raise typer.Exit(code=2)
+    return path
+
+
 def _stop_target(config: str, repo: str) -> Path:
     """The stop-flag file for `repo` (or every repo, when empty), from identity.toml."""
-    from cabal.config.home import resolve_identity_path
     from cabal.config.identity import load_identity, resolve_data_dir
     from cabal.core import review_rules as rules
 
-    path = resolve_identity_path(config)
+    path = _identity_file(config)
     identity = load_identity(path)
     cfg = identity.review
     stop_file, stop_dir = rules.stop_paths(cfg.stop_file, cfg.stop_dir, resolve_data_dir(identity, path))
@@ -1449,15 +1459,10 @@ def persona_reach(
 ) -> None:
     """Print what a persona can reach by delegating: every persona its edges lead to, and
     their handlers (cabal#155). A subordinate runs under its own policy, not its caller's."""
-    from cabal.config.home import resolve_identity_path
     from cabal.config.identity import load_identity
     from cabal.config.reach import reach, render
 
-    path = resolve_identity_path(config)
-    if not path.is_file():
-        typer.echo(f"no identity.toml at {path}, so no personas are declared; name another with --config", err=True)
-        raise typer.Exit(code=2)
-    identity = load_identity(path)
+    identity = load_identity(_identity_file(config))
     try:
         typer.echo(render(reach(identity, name)), nl=False)
     except KeyError:
