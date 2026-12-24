@@ -1,4 +1,5 @@
-"""The merge gate: an approved run is merged once CI is green (cabal issue 399, step 5)."""
+"""The merge gate: a run approved by a posted APPROVED review is merged once CI is green
+(cabal issue 399, step 5)."""
 
 from __future__ import annotations
 
