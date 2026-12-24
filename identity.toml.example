@@ -440,7 +440,8 @@ max_tokens = 16384
 # after_verdict_skip = ["constance"]   # seats skipped on the run after a verdict,
 #                                # except a repo's concordance_seat
 # [review.repos."tenishai/techne-next"]
-# merge = true                   # approved runs merge once CI is green, pinned to the sha (default false)
+# merge = true                   # runs approved by a posted APPROVED review merge once CI is green,
+#                                # pinned to the sha (default false); a reply_review or own-PR ruling never does
 #                                # It refuses when the base branch has changed, since the merge-base,
 #                                # a file the PR changes; update the branch and review again. Paths
 #                                # only: a base change to a file the PR merely depends on passes.

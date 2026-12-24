@@ -781,15 +781,16 @@ def review_at(reviews: Sequence[Review], login: str, sha: str) -> Review | None:
 
 
 def own_pr_ruling(reviews: Sequence[Review], login: str, sha: str) -> tuple[Review, str] | None:
-    """`login`'s latest COMMENTED review at `sha` and its one ruling, or None when
-    there is none or it has no single ruling. Counts only on a PR `login` opened,
-    which the caller checks: GitHub refuses an approval of your own PR."""
-    mine = [r for r in reviews if r.login == login and r.commit_id == sha and r.state == "COMMENTED"]
-    if not mine:
-        return None
-    last = max(mine, key=lambda r: (r.submitted_at, r.review_id))
-    ruling = parse_reply_review(last.body)
-    return (last, ruling) if ruling is not None else None
+    """`login`'s latest COMMENTED review at `sha` that has exactly one ruling, and
+    that ruling, or None when there is none. A later comment with no ruling (a
+    follow-up note) doesn't hide it. Counts only on a PR `login` opened, which the
+    caller checks: GitHub refuses an approval of your own PR."""
+    ruled = [
+        (r, ruling) for r in reviews
+        if r.login == login and r.commit_id == sha and r.state == "COMMENTED"
+        and (ruling := parse_reply_review(r.body)) is not None
+    ]
+    return max(ruled, key=lambda x: (x[0].submitted_at, x[0].review_id)) if ruled else None
 
 
 def approval_blocked(reviews: Sequence[Review], approvers: Sequence[str], sha: str) -> str | None:
@@ -1600,7 +1601,7 @@ class ReviewEngine:
         if found is None:
             return None
         author = await self._gh.author(snap.repo, snap.pr)
-        if author.lower() != login.lower():
+        if author != login:
             return None
         log.info("review.own_pr_review", run_id=snap.run_id, login=login, review_id=found[0].review_id, ruling=found[1])
         return found

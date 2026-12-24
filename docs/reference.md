@@ -86,8 +86,8 @@ Details in [Handler status in the shipped stacks](#handler-status-in-the-shipped
   reviews correctness). Off unless `[review] enabled`. A watch loop gives a new
   head a run, and queues a failed head again, for each PR that carries the
   `ready-for-review` label in a repo listed under
-  `[review.repos."owner/name"]`, and a repo that sets `merge = true` has approved runs
-  merged, pinned to the reviewed commit, once CI is green (or, with
+  `[review.repos."owner/name"]`, and a repo that sets `merge = true` has runs approved by a
+  posted APPROVED review merged, pinned to the reviewed commit, once CI is green (or, with
   `update_branch = true`, to the merge of the base into it, when the PR's diff is
   unchanged; see `docs/review-base-update.md`). `identity.toml.example`
   describes every key; the CHANGELOG lists the checks the gate makes.
