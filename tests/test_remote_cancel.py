@@ -209,8 +209,8 @@ async def test_an_unconfirmed_cancel_after_a_failed_dispatch_is_reported(
 
 @pytest.mark.parametrize(
     "error",
-    [httpx.ConnectError("refused"), httpx.ConnectTimeout("connect timed out")],
-    ids=["refused", "connect-timeout"],
+    [httpx.ConnectError("refused"), httpx.ConnectTimeout("connect timed out"), httpx.PoolTimeout("no connection free")],
+    ids=["refused", "connect-timeout", "pool-timeout"],
 )
 @pytest.mark.asyncio
 async def test_a_dispatch_that_never_connected_sends_no_cancel(

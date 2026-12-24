@@ -1,6 +1,6 @@
 ---
 card: arch-card:cabal-dispatch-router
-updated: 2026-12-12
+updated: 2026-12-24
 anchor: src/cabal/core/broker/router.py sha=f8faad4cd71044bf482923660dffd34caa645fd2
 ---
 # dispatch-router — the one place every Task hop goes through

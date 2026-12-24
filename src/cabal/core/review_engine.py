@@ -26,22 +26,25 @@ Collecting a seat depends on its kind (`seat_kinds`):
   ones, is a failure. It is briefed like a github_review seat. Its LGTM is never
   an approval the merge gate counts, because nothing is on the PR.
 
-A seat that fails (dispatch error, no verdict, timeout) is retried once, then
-fails the run. A github_review seat's reviews are read once more before it
+A seat that fails (a dispatch error that may have reached the agent, no
+verdict, timeout) is retried once, then fails the run. A github_review seat's reviews are read once more before it
 times out and before its retry dispatches (issue 500): a review she already
 posted at the sha is her outcome, as if her task had ended. A GitHub read the step needs that fails with a 4xx (not 429) is
 such a failure; an outage (5xx, 429, network) is waited out for at most
 `step_timeout_s`, then is one too. A timed-out seat's task is aborted before
 the retry. When a run ends, `cleanup_command` and `notify_command` run.
 
-A seat that was never reached isn't a failure (issue 569). A dispatch whose
-request never left cabal (the router's `NotSentError`: the agent wasn't
-listening yet, as just after a restart) and a `prepare_command` stopped by
-SIGTERM, SIGINT or SIGHUP, or while the engine stops, put the seat back to
-pending without counting an attempt. It is tried again `NOT_REACHED_RETRY_S`
-later, and the run fails once `step_timeout_s` has passed since the first such
-try, so an agent that never comes up still ends the run. A seat's task that
-failed has its error in the run's reason.
+A seat that was never reached isn't a failure (issue 569). It is one whose
+request never left cabal: the router's `NotSentError` (the agent wasn't
+listening yet, as just after a restart), or a task a restart cut off while it
+was still `submitted`. A `prepare_command` stopped by SIGTERM, SIGINT or
+SIGHUP (exit -15, -2, -1, or 143, 130, 129 from a shell), or ending non-zero
+while the engine stops, counts the same. Such a seat goes back to pending
+without counting an attempt and is tried again `NOT_REACHED_RETRY_S` later.
+The run fails once `step_timeout_s` has passed since the engine first saw the
+seat not reached, so an agent that never comes up still ends the run. That
+clock starts again after a cabal restart, and a real outcome clears it. A
+seat's task that failed has its error in the run's reason.
 
 Seat tasks the engine has let go of (issue 503). A timed-out attempt is
 aborted when it times out. Each tick, after the runs move on, the engine also
@@ -170,6 +173,8 @@ MAX_ATTEMPTS = 2
 NOT_REACHED_RETRY_S = 10.0
 #: The signals a stop sends: a prepare_command they ended was interrupted, not failed.
 _STOP_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+#: The exit codes such an end reads as: -n for the process itself, 128+n from a shell around it.
+_STOP_CODES = frozenset({-s for s in _STOP_SIGNALS} | {128 + s for s in _STOP_SIGNALS})
 #: How long an abort has to take (the task leaves _LIVE_TASK) before the
 #: engine says it didn't (issue 503). An in-process seat sees the abort at its
 #: next await, so a minute is generous.
@@ -942,7 +947,8 @@ def _fill(argv: list[str], **values: Any) -> list[str]:
 
 
 class StepError(Exception):
-    """A seat couldn't be started or read; retried once, then fails the run."""
+    """A seat couldn't be started or read; retried once, then fails the run
+    (an `_Interrupted` one isn't counted, issue 569)."""
 
 
 class _Interrupted(StepError):
@@ -979,6 +985,9 @@ class ReviewEngine:
         # overdue check still finds a live row by its caller.
         self._aborts: dict[str, _Abort] = {}
         self._overdue: set[str] = set()
+        # A not-reached clock older than this engine restarts (issue 569): cabal
+        # was down in between, which says nothing about the agent.
+        self._born = datetime.now(UTC)
 
     # -- lifecycle
 
@@ -1434,7 +1443,7 @@ class ReviewEngine:
             if tmpdir is not None:
                 tmpdir.cleanup()
         if rc != 0:
-            if (rc < 0 and -rc in _STOP_SIGNALS) or self._stop.is_set():
+            if rc in _STOP_CODES or self._stop.is_set():
                 raise _Interrupted(f"prepare interrupted (exit {rc}): {err.strip()[-300:]}")
             raise StepError(f"prepare exited {rc}: {err.strip()[-300:]}")
         lines = [ln for ln in out.splitlines() if ln.strip()]
@@ -1502,7 +1511,7 @@ class ReviewEngine:
                 await self._step_failed(snap, f"no outcome within {self._cfg.step_timeout_s:.0f}s", step.workspace)
             return
         failure = await self._failure(step.task_id) if row is not None and row.state == "failed" else None
-        if failure is not None and failure[0] == "NotSentError":
+        if failure is not None and failure[0] == _NEVER_SENT:
             await self._not_reached(snap, failure[1], now)
             return
         kind = self._kind(step.seat)
@@ -1645,7 +1654,8 @@ class ReviewEngine:
         """The seat was never reached (issue 569): its dispatch never left cabal,
         or its prepare_command was stopped from outside. Back to pending, the
         attempt not counted, tried again NOT_REACHED_RETRY_S later. Once
-        `step_timeout_s` has passed since the first such try, the run fails."""
+        `step_timeout_s` has passed since this engine first saw it not reached,
+        the run fails."""
         step = snap.step
         assert step is not None
         workspace = step.workspace if step.state == "running" else None
@@ -1653,7 +1663,9 @@ class ReviewEngine:
         outcome = dict(step.outcome or {})
         # A running step's attempts already count this try; take it back.
         attempts = step.attempts - (1 if step.state == "running" else 0)
-        since = outcome.get("unreached_since") or now.isoformat()
+        since = outcome.get("unreached_since")
+        if since is None or datetime.fromisoformat(since) < self._born:
+            since = now.isoformat()
         waited = (now - datetime.fromisoformat(since)).total_seconds()
         if waited > self._cfg.step_timeout_s:
             async with open_session(self._state.sessionmaker) as session:
@@ -1681,19 +1693,28 @@ class ReviewEngine:
         log.warning("review.seat_not_reached", run_id=snap.run_id, seat=step.seat, waited_s=round(waited), reason=why)
 
     async def _failure(self, task_id: str | None) -> tuple[str, str] | None:
-        """(error type, error) of a failed task's dispatch_failure event, or None."""
+        """(kind, error) of why a failed task failed, or None if nothing says.
+        The kind is `_NEVER_SENT` for a dispatch that never left cabal: a
+        `NotSentError`, or a restart that cut the task off while it was still
+        `submitted` (issue 569). Otherwise it is the dispatch error's type."""
         if not task_id:
             return None
         async with open_session(self._state.sessionmaker) as session:
-            payload = (await session.execute(
-                select(Event.payload_json)
-                .where(Event.task_id == task_id, Event.event_type == "dispatch_failure")
+            event = (await session.execute(
+                select(Event.event_type, Event.payload_json)
+                .where(Event.task_id == task_id, Event.event_type.in_(("dispatch_failure", "dispatch_interrupted")))
                 .order_by(Event.id.desc())
                 .limit(1)
-            )).scalar_one_or_none()
-        if not payload:
+            )).first()
+        if event is None:
             return None
-        return str(payload.get("error_type") or ""), str(payload.get("error") or "")
+        payload = event.payload_json or {}
+        if event.event_type == "dispatch_interrupted":
+            if payload.get("previous_state") == "submitted":
+                return _NEVER_SENT, "interrupted by a restart before it was sent"
+            return "interrupted", "interrupted by a restart"
+        kind = str(payload.get("error_type") or "")
+        return (_NEVER_SENT if kind == "NotSentError" else kind), str(payload.get("error") or "")
 
     async def _finish(self, snap: _Snapshot, state: str, reason: str | None) -> None:
         """End the run, if nobody moved it since this tick read it (a cancel wins).
@@ -2674,6 +2695,10 @@ def _message(exc: Exception) -> str:
 def _without_since(outcome: dict[str, Any]) -> dict[str, Any]:
     outcome.pop("github_error_since", None)
     return outcome
+
+
+#: The kind `_failure` gives a task whose request never left cabal (issue 569).
+_NEVER_SENT = "never_sent"
 
 
 def _reached(outcome: dict[str, Any]) -> dict[str, Any]:

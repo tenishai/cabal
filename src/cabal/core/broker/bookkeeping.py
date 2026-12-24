@@ -290,6 +290,10 @@ class Bookkeeper:
                 )
             ).scalars().all()
             for row in rows:
+                # Read before the update below, which also moves this loaded row to
+                # `failed` (issue 569: the review engine reads it to tell a task
+                # that was never sent from one that was).
+                previous = row.state
                 # A2A has no `interrupted` state, so the task is `failed`;
                 # `cabal_interrupted` tells a caller cabal went down under the
                 # work, not that the work failed (issue 405).
@@ -316,7 +320,7 @@ class Bookkeeper:
                     Event(
                         task_id=row.task_id,
                         event_type="dispatch_interrupted",
-                        payload_json={"previous_state": row.state},
+                        payload_json={"previous_state": previous},
                     )
                 )
         if rows:
