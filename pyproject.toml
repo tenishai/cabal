@@ -42,8 +42,8 @@ dependencies = [
     # docker-compose.yml and k8s/litellm.yaml is pinned by digest to the same version.
     "litellm==1.104.2",
     # techne + liminal are optional extras (see [project.optional-dependencies]
-    # below: `mcp`, `memory`, `full`). Neither is on a public index; the concrete
-    # git sources are pinned in `requirements-sources.txt` for clean-machine
+    # below: `mcp`, `memory`, `full`). Both are on PyPI; `requirements-sources.txt`
+    # pins the git tags this checkout is meant to run with, for clean-machine
     # installs. Dev/CI keep editable sibling checkouts (`-e ../techne -e ../liminal`; D-008).
 ]
 
