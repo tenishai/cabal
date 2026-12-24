@@ -730,7 +730,9 @@ class ReviewConfig(_Open):
     # How each seat's outcome is read. "prepass": its reply carries `## Verdict`
     # with an "N wrong" count, and any WRONG stops the run. "github_review": the
     # outcome is the review `review_logins[seat]` posted on the PR at the run's sha,
-    # never the seat's reply or exit code. "reply_review": a reviewer that doesn't
+    # never the seat's reply or exit code; on a PR that login opened, GitHub refuses
+    # its approval, so a COMMENTED review with one ruling counts instead, and like a
+    # reply_review ruling it is never an approval. "reply_review": a reviewer that doesn't
     # post; the outcome is the ruling (LGTM, Needs Minor/Major Changes) in her
     # reply's verdict, and it never counts as an approval for the merge gate.
     seat_kinds: dict[str, SeatKind] = Field(

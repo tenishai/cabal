@@ -398,6 +398,9 @@ max_tokens = 16384
 # # A Prudence that writes her review and posts nothing: "reply_review" reads her
 # # ruling from her reply. Its LGTM is never merged on.
 # review_logins = { prudence = "prudence-tenishai" }
+# # GitHub won't let a login approve a PR it opened, so on those PRs Prudence comments
+# # instead. A COMMENTED review there with one ruling ("**Verdict: LGTM**") is her outcome,
+# # and it is never merged on. Give her a login of her own to get real approvals.
 # # Prints {"workspace": ..., "brief": ..., "metadata": {...}} as its last stdout line.
 # # {prepass} is the last passing pre-pass seat's reply; {prepass_dir} is a directory with
 # # every passing pre-pass seat's reply, `<n>-<seat>.md` in seat order (issue 563). To use it
@@ -437,7 +440,8 @@ max_tokens = 16384
 # after_verdict_skip = ["constance"]   # seats skipped on the run after a verdict,
 #                                # except a repo's concordance_seat
 # [review.repos."tenishai/techne-next"]
-# merge = true                   # approved runs merge once CI is green, pinned to the sha (default false)
+# merge = true                   # runs approved by a posted APPROVED review merge once CI is green,
+#                                # pinned to the sha (default false); a reply_review or own-PR ruling never does
 #                                # It refuses when the base branch has changed, since the merge-base,
 #                                # a file the PR changes; update the branch and review again. Paths
 #                                # only: a base change to a file the PR merely depends on passes.

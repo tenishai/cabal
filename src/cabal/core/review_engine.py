@@ -19,7 +19,11 @@ Collecting a seat depends on its kind (`seat_kinds`):
 - "github_review": the outcome is the review `review_logins[seat]` posted on the
   PR with `commit_id` equal to the run's sha. APPROVED passes, CHANGES_REQUESTED
   ends the run as `changes`; no such review is a failure. The seat's reply and
-  exit code are not read.
+  exit code are not read. On a PR opened by `review_logins[seat]` itself, GitHub
+  refuses her approval and she leaves a COMMENTED review instead: there, a
+  COMMENTED review at the sha with exactly one ruling (`parse_reply_review`) is
+  her outcome, recorded as `reply_verdict` like a reply_review seat's, so the
+  merge gate never counts it as an approval.
 - "reply_review": a review seat that doesn't post (issue 514). The outcome is the
   ruling in her reply's verdict (`parse_reply_review`): LGTM passes, Needs Minor
   or Needs Major Changes ends the run as `changes`; no ruling, or two different
@@ -66,7 +70,7 @@ a seat cabal dispatches to over HTTP the router sends the agent a cancel
 doesn't confirm stays live and is marked, which is what tells the operator
 the seat is wedged.
 
-The merge gate (step 5) merges an approved run once CI is green at its sha,
+The merge gate (step 5) merges a run approved by a posted APPROVED review once CI is green at its sha,
 pinned to it, and refuses when the base changed one of the PR's files. With the
 repo's `update_branch` on (issue 499), that refusal instead asks GitHub to merge
 the base into the PR branch, once per approval. The gate then follows the merge
@@ -194,6 +198,7 @@ class Review:
     commit_id: str
     review_id: int
     submitted_at: str
+    body: str = ""
 
 
 @dataclass(frozen=True)
@@ -241,6 +246,7 @@ class CheckRun:
 class GitHub(Protocol):
     async def head_sha(self, repo: str, pr: int) -> str: ...
     async def opened_at(self, repo: str, pr: int) -> datetime | None: ...
+    async def author(self, repo: str, pr: int) -> str: ...
     async def reviews(self, repo: str, pr: int) -> list[Review]: ...
     async def open_pulls(self, repo: str) -> list[OpenPull]: ...
     async def remove_label(self, repo: str, pr: int, label: str) -> None: ...
@@ -307,6 +313,12 @@ class GitHubREST:
         resp = await self._client.get(f"/repos/{repo}/pulls/{pr}")
         resp.raise_for_status()
         return _gh_time(resp.json().get("created_at"))
+
+    async def author(self, repo: str, pr: int) -> str:
+        """The login that opened the PR."""
+        resp = await self._client.get(f"/repos/{repo}/pulls/{pr}")
+        resp.raise_for_status()
+        return str((resp.json().get("user") or {}).get("login") or "")
 
     async def open_pulls(self, repo: str) -> list[OpenPull]:
         out: list[OpenPull] = []
@@ -557,6 +569,7 @@ class GitHubREST:
                     commit_id=r.get("commit_id") or "",
                     review_id=int(r["id"]),
                     submitted_at=r.get("submitted_at") or "",
+                    body=r.get("body") or "",
                 )
                 for r in batch
             ]
@@ -765,6 +778,19 @@ def review_at(reviews: Sequence[Review], login: str, sha: str) -> Review | None:
         if r.login == login and r.commit_id == sha and r.state in ("APPROVED", "CHANGES_REQUESTED")
     ]
     return max(mine, key=lambda r: (r.submitted_at, r.review_id)) if mine else None
+
+
+def own_pr_ruling(reviews: Sequence[Review], login: str, sha: str) -> tuple[Review, str] | None:
+    """`login`'s latest COMMENTED review at `sha` that has exactly one ruling, and
+    that ruling, or None when there is none. A later comment with no ruling (a
+    follow-up note) doesn't hide it. Counts only on a PR `login` opened, which the
+    caller checks: GitHub refuses an approval of your own PR."""
+    ruled = [
+        (r, ruling) for r in reviews
+        if r.login == login and r.commit_id == sha and r.state == "COMMENTED"
+        and (ruling := parse_reply_review(r.body)) is not None
+    ]
+    return max(ruled, key=lambda x: (x[0].submitted_at, x[0].review_id)) if ruled else None
 
 
 def approval_blocked(reviews: Sequence[Review], approvers: Sequence[str], sha: str) -> str | None:
@@ -1291,7 +1317,7 @@ class ReviewEngine:
             # second full review of the same sha.
             late = await self._posted_review(snap)
             if late is not None:
-                await self._collect_review(snap, late, read_after="retry")
+                await self._collect_review(snap, late[0], read_after="retry", ruling=late[1])
                 return
         notes = ""
         reviewer = self._kind(step.seat) in _REVIEW_KINDS
@@ -1506,7 +1532,7 @@ class ReviewEngine:
                 # and _check_seats checks that it took (issue 503).
                 snap = self._abort_step_task(snap, "review posted" if late else "review step timed out", now)
                 if late is not None:
-                    await self._collect_review(snap, late, read_after="timeout")
+                    await self._collect_review(snap, late[0], read_after="timeout", ruling=late[1])
                     return
                 await self._step_failed(snap, f"no outcome within {self._cfg.step_timeout_s:.0f}s", step.workspace)
             return
@@ -1549,6 +1575,16 @@ class ReviewEngine:
             await self._github_unreadable(snap, exc, now, "reviews")
             return
         found = review_at(reviews, login, snap.sha) if login else None
+        own: tuple[Review, str] | None = None
+        if found is None and login:
+            try:
+                own = await self._own_pr_review(snap, reviews, login)
+            except Exception as exc:  # noqa: BLE001 -- sorted by _github_unreadable
+                await self._github_unreadable(snap, exc, now, "author")
+                return
+        if own is not None:
+            await self._collect_review(snap, own[0], ruling=own[1])
+            return
         if found is None:
             why = f"no review by {login or '?'} at {snap.sha[:12]}"
             if failure is not None:
@@ -1557,26 +1593,49 @@ class ReviewEngine:
             return
         await self._collect_review(snap, found)
 
-    async def _collect_review(self, snap: _Snapshot, found: Review, read_after: str | None = None) -> None:
+    async def _own_pr_review(self, snap: _Snapshot, reviews: Sequence[Review], login: str) -> tuple[Review, str] | None:
+        """`login`'s COMMENTED review with a ruling at the run's sha, when `login`
+        opened the PR. The author is read only when there is such a review, and a
+        failed read raises."""
+        found = own_pr_ruling(reviews, login, snap.sha)
+        if found is None:
+            return None
+        author = await self._gh.author(snap.repo, snap.pr)
+        if author != login:
+            return None
+        log.info("review.own_pr_review", run_id=snap.run_id, login=login, review_id=found[0].review_id, ruling=found[1])
+        return found
+
+    async def _collect_review(
+        self, snap: _Snapshot, found: Review, read_after: str | None = None, ruling: str | None = None
+    ) -> None:
         """A github_review seat's review at the run's sha is her outcome:
         APPROVED passes, CHANGES_REQUESTED ends the run as `changes`.
         `read_after` records a review taken on the timeout or retry path
-        (issue 500) rather than after her task ended."""
-        outcome: dict[str, Any] = {"verdict": found.state, "review_id": found.review_id}
+        (issue 500) rather than after her task ended. `ruling` is set for a
+        COMMENTED review on her own PR: LGTM passes, anything else ends the
+        run as `changes`, and it is kept as "reply_verdict", never "verdict",
+        so the merge gate doesn't count it."""
+        outcome: dict[str, Any]
+        if ruling is not None:
+            outcome = {"reply_verdict": ruling, "review_id": found.review_id, "own_pr": True}
+        else:
+            outcome = {"verdict": found.state, "review_id": found.review_id}
         if read_after is not None:
             outcome["read_after"] = read_after
         await self._end_step(snap, "passed", outcome)
-        if found.state == "CHANGES_REQUESTED":
+        if found.state == "CHANGES_REQUESTED" or (ruling is not None and ruling != "LGTM"):
             await self._finish(snap, "changes", None)
             return
         await self._advance_after(snap)
 
-    async def _posted_review(self, snap: _Snapshot) -> Review | None:
+    async def _posted_review(self, snap: _Snapshot) -> tuple[Review, str | None] | None:
         """The review a github_review seat has already posted at the run's sha,
         read once on the timeout and retry paths (issue 500). None for any other
         seat kind, a seat with no login, no such review, or a read that failed:
         this read only spares a retry, so a GitHub error leaves the step to
-        today's timeout and retry handling instead of holding it."""
+        today's timeout and retry handling instead of holding it. The ruling is
+        set for a COMMENTED review on her own PR (`_own_pr_review`)."""
         step = snap.step
         assert step is not None
         if self._kind(step.seat) != "github_review":
@@ -1592,7 +1651,12 @@ class ReviewEngine:
         found = review_at(reviews, login, snap.sha)
         if found is not None:
             log.info("review.late_review", run_id=snap.run_id, seat=step.seat, review_id=found.review_id)
-        return found
+            return found, None
+        try:
+            return await self._own_pr_review(snap, reviews, login)
+        except Exception as exc:  # noqa: BLE001 -- a courtesy read, never a gate
+            log.warning("review.author_unreadable", run_id=snap.run_id, error=repr(exc))
+            return None
 
     async def _advance_after(self, snap: _Snapshot) -> None:
         assert snap.step is not None
@@ -1718,7 +1782,7 @@ class ReviewEngine:
 
     async def _finish(self, snap: _Snapshot, state: str, reason: str | None) -> None:
         """End the run, if nobody moved it since this tick read it (a cancel wins).
-        An approved run goes to the merge gate instead, when its repo merges."""
+        A run approved by a posted APPROVED review goes to the merge gate instead, when its repo merges."""
         if state == "approved" and await self._merge_wanted(snap.run_id, snap.repo):
             state = "merging"
         async with open_session(self._state.sessionmaker) as session:
