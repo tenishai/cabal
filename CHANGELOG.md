@@ -21,16 +21,17 @@ Pull requests and issues are in tenishai/cabal.
   "How this was built" is in `CONTRIBUTING.md`. A link to a README section needs repointing.
 - **`cbl guide welcome` tells an agent how to install cabal from PyPI**, step by step. It used to say the
   install came from private git repositories.
-- `docs/reference.md` now describes `{prepass_dir}` and `left_out`, which only this file and
-  `identity.toml.example` did (issue 563).
-
+- `docs/reference.md` describes `{prepass_dir}` and `left_out` (issue 563).
 - **A `final` run runs every seat** (issue 566). `cbl review start --final` used to skip the pre-pass seats, a repo's `concordance_seat` included; it now runs the seats any other run gets.
 - **The built-in seats are `constance, temperance, prudence`** (issue 563), in `[review] seats_default`, `create_run` and `seat_kinds` (`constance = "prepass"`). They were `temperance, prudence`, defined twice. A set that names no seats and has no Constance agent now fails its first step on the missing seat; name its seats in `seats_default`.
+- **`POST /reviews` and `cbl review start` use the repo's `seats` when none are named** (issue 566), then
+  `seats_default`. The repo's own were skipped before.
 - **A review seat gets every passing pre-pass report** (issue 563): `prepare_command` may use `{prepass_dir}`, a directory with one `<n>-<seat>.md` per passing pre-pass seat. `{prepass}` still holds the last one, so which report a reader of `{prepass}` gets still depends on seat order.
 - A run's JSON (`POST`/`GET /reviews`) carries `left_out`, the seats the repo runs by default that the run doesn't have, read from the current config; `cbl review start`, `show` and `list` print it (issue 563).
 
 ### Fixed
 
+- `cbl review stop` and `cbl review resume` say so when there is no `identity.toml`, instead of printing a traceback.
 - `concordance_seat` must be one of the repo's seats; cabal refuses to start otherwise, instead of every PR at round 3 or later ending `unmerged` (issue 562).
 - The merge gate's closing check skips HTML comments and reads a markdown link after the keyword (issue 564). A failed read in the merge checks is named for what failed: the closing issues or the earlier review runs.
 - A final run's brief no longer calls it the final round (issue 561).
@@ -38,6 +39,19 @@ Pull requests and issues are in tenishai/cabal.
 
 ### Upgrading
 
+- **With `[review]` on, check your seats before you restart.** `seats_default` now starts with `constance`. If you
+  don't set it and have no Constance agent, a review of any repo without its own `seats` fails at its first step:
+  add `seats_default = ["temperance", "prudence"]` to keep what you had, or add her.
+- **`cbl review start` without `--seats` now runs a repo's own `seats`**, as the label already did. It used to run
+  `seats_default` whatever the repo said. The same goes for `POST /reviews`.
+- **A `concordance_seat` that isn't one of the repo's seats now stops cabal from starting.** The error names the
+  repo and its seats.
+- **`cbl review start --final` runs the pre-pass seats too**, unless `[review.rounds]` skips them, so it takes longer
+  and a pre-pass finding can stop it. Pass `--seats prudence` for the old behaviour.
+- **To give Prudence every pre-pass report**, add `"--prepass-dir", "{prepass_dir}"` to `prepare_command`. That needs
+  `fates-dispatch.sh` from tenishai/agents v0.1.5; an older one refuses the flag.
+- **A `guardrails.delegation_edges_off` warning at startup is new, and nothing has changed behind it.** It appears
+  when more than one persona is declared and `delegation_edges` is off.
 - **Database migration: the schema moves from `d4a8f1c6b2e9` to `a5c09e7d3f12`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.pr_opened_at` column (#570); no existing value changes.
 
 ## [0.8.0] — 2026-12-23

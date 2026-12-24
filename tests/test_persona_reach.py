@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import structlog
 from typer.testing import CliRunner
 
@@ -74,6 +75,13 @@ def test_cli_prints_reach_and_refuses_an_unknown_persona(tmp_path):
     bad = CliRunner().invoke(cli_app, ["persona", "reach", "zz", "--config", str(cfg)])
     assert bad.exit_code == 2
     assert "no persona 'zz'" in bad.output and "declared: a, b" in bad.output
+
+
+@pytest.mark.parametrize("command", [["persona", "reach", "a"], ["review", "stop", "--why", "x"], ["review", "resume"]])
+def test_cli_says_when_there_is_no_identity_file(tmp_path, command):
+    r = CliRunner().invoke(cli_app, [*command, "--config", str(tmp_path / "identity.toml")])
+    assert r.exit_code == 2, r.exception  # an uncaught FileNotFoundError exits 1
+    assert "no identity.toml at" in r.output
 
 
 def test_startup_warns_when_edges_are_off_and_not_when_on():
