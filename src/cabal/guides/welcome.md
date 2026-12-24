@@ -55,7 +55,7 @@ There are two kinds, and they live in different places.
 | Be told when a detached task settles | `cbl dispatch --detach --notify <agent> "text"` hands the result to that agent, or `--notify command:<name>` runs a command the operator names under `[notify.commands]` in identity.toml; one subscriber per dispatch, and it needs `--detach` |
 | Send work to whichever member of a group is free | `[groups]` in identity.toml names the members in order; `cbl dispatch --detach group:<name> "text"` starts it on the first member with nothing running, and it waits as `scheduled` while all are busy |
 | Answer a task that stopped with questions | `cbl task <id> --answer "text"` (state `input-required`) puts it back in the queue; a group task goes to the next idle member, any other to the agent that asked |
-| Have a pull request reviewed, and merged when approved | `cbl review start <owner/repo> <pr> --sha <sha>`, or label the PR `ready-for-review` in a repo under `[review.repos]`; `cbl review list`, `show`, `cancel` follow it, and `retry` queues a failed run again. Needs `[review] enabled = true`; `merge = true` on a repo adds the merge gate |
+| Have a pull request reviewed, and merged once a reviewer posts an approval | `cbl review start <owner/repo> <pr> --sha <sha>`, or label the PR `ready-for-review` in a repo under `[review.repos]`; `cbl review list`, `show`, `cancel` follow it, and `retry` queues a failed run again. Needs `[review] enabled = true`; `merge = true` on a repo adds the merge gate |
 | Talk to a persona | `cbl chat <agent>`, or the terminal UI `cabal` (boots its own in-process app) |
 | See who is registered | `cbl status`, which also shows live Claude Code sessions that run the presence hook |
 | Watch events as they happen | `cbl tail` |
