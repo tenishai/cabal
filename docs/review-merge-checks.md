@@ -1,6 +1,6 @@
 # Merge gate: closing keywords and concordance (issue 556)
 
-The merge gate (`ReviewEngine._gate`) merges an approved run once CI is green, the approval still stands and the base hasn't moved under the PR's files. Just before the merge call it also checks the PR's closing lines and, if a repo asks, a concordance pass. Both are ported from tenishai/agents `scripts/fates-merge.sh`. A refusal ends the run `unmerged` with the reason.
+The merge gate (`ReviewEngine._gate`) merges a run approved by a posted APPROVED review once CI is green, the approval still stands and the base hasn't moved under the PR's files. Just before the merge call it also checks the PR's closing lines and, if a repo asks, a concordance pass. Both are ported from tenishai/agents `scripts/fates-merge.sh`. A refusal ends the run `unmerged` with the reason.
 
 ## Closing keywords (`check_closing`, on by default)
 

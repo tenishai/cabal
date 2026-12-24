@@ -1,6 +1,6 @@
 # The merge gate's base update (issue 499)
 
-The review engine's merge gate (`ReviewEngine._gate` in `src/cabal/core/review_engine.py`) merges an approved run once CI is green at the approved head, pinned to that head. It refuses when the base branch has changed, since the merge-base, a file the PR changes (`base_overlap`), because the merged tree is then one nobody reviewed.
+The review engine's merge gate (`ReviewEngine._gate` in `src/cabal/core/review_engine.py`) merges a run approved by a posted APPROVED review once CI is green at the approved head, pinned to that head. It refuses when the base branch has changed, since the merge-base, a file the PR changes (`base_overlap`), because the merged tree is then one nobody reviewed.
 
 Without the base update, that refusal ends the run `unmerged`. Someone then merges the base in, pushes, waits for CI, labels the PR again, and sits through a full review of a head whose own change didn't move. The base update does those steps in the gate, and skips the review when the PR's own diff is unchanged.
 

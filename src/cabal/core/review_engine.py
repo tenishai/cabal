@@ -70,7 +70,7 @@ a seat cabal dispatches to over HTTP the router sends the agent a cancel
 doesn't confirm stays live and is marked, which is what tells the operator
 the seat is wedged.
 
-The merge gate (step 5) merges an approved run once CI is green at its sha,
+The merge gate (step 5) merges a run approved by a posted APPROVED review once CI is green at its sha,
 pinned to it, and refuses when the base changed one of the PR's files. With the
 repo's `update_branch` on (issue 499), that refusal instead asks GitHub to merge
 the base into the PR branch, once per approval. The gate then follows the merge
@@ -1782,7 +1782,7 @@ class ReviewEngine:
 
     async def _finish(self, snap: _Snapshot, state: str, reason: str | None) -> None:
         """End the run, if nobody moved it since this tick read it (a cancel wins).
-        An approved run goes to the merge gate instead, when its repo merges."""
+        A run approved by a posted APPROVED review goes to the merge gate instead, when its repo merges."""
         if state == "approved" and await self._merge_wanted(snap.run_id, snap.repo):
             state = "merging"
         async with open_session(self._state.sessionmaker) as session:
