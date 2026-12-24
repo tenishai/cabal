@@ -33,6 +33,14 @@ Pull requests and issues are in tenishai/cabal.
 
 ### Fixed
 
+- **A review of a PR opened by the seat's own login ends properly.** GitHub won't let a login approve a pull
+  request it opened, so a `github_review` seat whose `review_logins` account also opens the PRs, as one person
+  working alone does, leaves her verdict as a COMMENTED review. cabal saw no review, ran her again and failed the
+  run with "no review by" while her review sat on the PR. Now, on a PR its own login opened, her COMMENTED review at
+  the run's sha with exactly one ruling is her outcome: LGTM passes and Needs Minor or Major Changes ends the run as
+  `changes`. It is recorded as `reply_verdict` with `own_pr`, as a `reply_review` seat's is, so the merge gate never
+  counts it as an approval. The timeout and retry paths read it too, so she isn't run twice. A comment with no
+  ruling, or one on someone else's PR, still fails as before.
 - **A seat that was never reached no longer uses up a review's attempts** (issue 569). After a restart cabal starts
   before its agents listen, so a seat's dispatch could be refused before it left cabal, and a stop could kill a
   `prepare_command` mid-run. Each counted as one of the seat's two attempts, so a review could fail without a reviewer
