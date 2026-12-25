@@ -617,7 +617,7 @@ class ReviewRoundsConfig(_Open):
     # never narrowed this way.
     prose_paths: list[str] = Field(default_factory=list)
     # Seats skipped on the run after a verdict (`changes` or `approved`), except a
-    # repo's concordance_seat.
+    # repo's concordance_seat and a seat whose findings that run collected (issue 577).
     after_verdict_skip: list[str] = Field(default_factory=list)
 
 
@@ -727,8 +727,13 @@ class ReviewConfig(_Open):
     # reached (issue 569) is retried without counting for this long, then fails.
     step_timeout_s: float = Field(default=5400.0, gt=0)
     seats_default: list[str] = Field(default_factory=lambda: list(DEFAULT_SEATS))
+    # What a pre-pass seat's WRONG does (issue 577). "stop": ends the run there, so later
+    # seats never see the head. "collect": every seat runs; the run then ends `changes` if
+    # a finding is about behaviour, whatever the reviewer ruled, and wording findings are
+    # only listed in its reason (docs/review-rounds.md).
+    prepass_findings: Literal["stop", "collect"] = "stop"
     # How each seat's outcome is read. "prepass": its reply carries `## Verdict`
-    # with an "N wrong" count, and any WRONG stops the run. "github_review": the
+    # with an "N wrong" count; `prepass_findings` says what a WRONG does. "github_review": the
     # outcome is the review `review_logins[seat]` posted on the PR at the run's sha,
     # never the seat's reply or exit code; on a PR that login opened, GitHub refuses
     # its approval, so a COMMENTED review with one ruling counts instead, and like a
@@ -742,8 +747,8 @@ class ReviewConfig(_Open):
     # Prepares one seat's checkout. argv; each element may use {seat}, {repo}, {pr},
     # {sha}, {notes} (a file holding the round's notes for the brief, or empty),
     # {prepass} (for a github_review or reply_review seat, a file holding the reply of the
-    # last pre-pass seat that passed before it, or empty) and {prepass_dir} (for the same
-    # seats, a directory holding the reply of every pre-pass seat that passed, one
+    # last pre-pass seat that reported before it, or empty) and {prepass_dir} (for the same
+    # seats, a directory holding the reply of every pre-pass seat that reported, one
     # `<n>-<seat>.md` each, numbered in seat order, or empty; issue 563).
     # Its stdout's last line is one JSON object: {"workspace": <path>, "brief":
     # <text>, "metadata": {...}}. The brief and metadata go to the seat as they are.

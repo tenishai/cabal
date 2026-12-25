@@ -17,7 +17,7 @@ If a read fails, the run's reason names it: "the PR's closing issues unreadable"
 
 agents REVIEW-PROCESS §4 rule 5 asks for a Constance pass before a PR that reached round 3 merges, because the PR body becomes the squash commit message. With `concordance_seat = "constance"`, from a PR's third round on the gate refuses unless that seat passed in a run of the PR at round 2 or later. Rounds count heads, as the round cap does (docs/review-rounds.md).
 
-Only a passing step counts. Issue 556 also allowed a step whose dissents were answered; cabal has no record of an answer, so that case is left to an operator merging by hand.
+Only a passing step counts, so one that ended `found` (docs/review-rounds.md, issue 577) doesn't. Issue 556 also allowed a step whose dissents were answered; cabal has no record of an answer, so that case is left to an operator merging by hand.
 
 Seat narrowing (docs/review-rounds.md) never skips the concordance seat, after a verdict or after a prose-only fix, so the pass can happen, and a `final` run (`--final`) runs it too (issue 566). The seat must be one of the repo's seats (its `seats`, else `[review] seats_default`); cabal refuses to start with one that isn't (issue 562).
 

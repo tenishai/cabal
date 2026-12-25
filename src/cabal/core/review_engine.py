@@ -15,7 +15,10 @@ scope, through the same dispatch-token policy as any caller.
 
 Collecting a seat depends on its kind (`seat_kinds`):
 - "prepass": the seat's reply must carry `## Verdict` with an "N wrong" count.
-  Any WRONG stops the run. No verdict is a failure, never a pass.
+  No verdict is a failure, never a pass. With `prepass_findings = "stop"` any
+  WRONG stops the run. With "collect" (issue 577) the seat's step ends `found`
+  and the next seat starts; a run that would end approved ends `changes` if a
+  finding is about behaviour (`blocking`).
 - "github_review": the outcome is the review `review_logins[seat]` posted on the
   PR with `commit_id` equal to the run's sha. APPROVED passes, CHANGES_REQUESTED
   ends the run as `changes`; no such review is a failure. The seat's reply and
@@ -158,9 +161,15 @@ log = structlog.get_logger(__name__)
 _LIVE_TASK = frozenset({"submitted", "working", "scheduled"})
 # Seats briefed as reviewers: the round's notes and the last passing pre-pass reply.
 _REVIEW_KINDS = frozenset({"github_review", "reply_review"})
+# A step whose seat finished and reported: `found` is a pre-pass with findings (issue 577).
+_REPORTED = frozenset({"passed", "found"})
 _VERDICT = re.compile(r"^##\s*Verdict\b", re.MULTILINE)
 # "0 wrong", or as a sentence, "0 are wrong" / "1 is wrong" (issue 554).
 _COUNT = re.compile(r"(\d+)\s+(?:(?:are|is)\s+)?(wrong|risky)\b", re.IGNORECASE)
+# The kinds behind a wrong count: "2 wrong (1 behaviour, 1 wording)" (issue 577).
+_SPLIT = re.compile(
+    r"(\d+)\s+(?:(?:are|is)\s+)?wrong\s*\(\s*(\d+)\s+behaviou?r\s*,\s*(\d+)\s+wording\s*\)", re.IGNORECASE
+)
 # A review's ruling, in the forms tenishai/agents scripts/check_review_verdict.sh reads:
 # `## Verdict: LGTM`, `**Verdict: LGTM**`, `**Verdict:** LGTM`, or a `## Verdict`
 # heading whose section holds `**LGTM**`.
@@ -720,7 +729,8 @@ def label_trail(events: list[TimelineEvent], label: str, sha: str) -> tuple[str 
 def parse_prepass(text: str) -> dict[str, int] | None:
     """The counts from a pre-pass reply's `## Verdict` section, or None if it has
     none. A verdict with no "N wrong" count reads as malformed (None): a missing
-    count must never pass as zero."""
+    count must never pass as zero. `behaviour` is there only when the section says
+    once how its wrong count splits, and the split adds up (issue 577)."""
     match = _VERDICT.search(text)
     if match is None:
         return None
@@ -728,10 +738,30 @@ def parse_prepass(text: str) -> dict[str, int] | None:
     nxt = re.search(r"^##\s", section, re.MULTILINE)
     if nxt is not None:
         section = section[: nxt.start()]
-    counts = {kind.lower(): int(n) for n, kind in _COUNT.findall(section)}
+    found = [(kind.lower(), int(n)) for n, kind in _COUNT.findall(section)]
+    counts = dict(found)
     if "wrong" not in counts:
         return None
-    return {"wrong": counts["wrong"], "risky": counts.get("risky", 0)}
+    out = {"wrong": counts["wrong"], "risky": counts.get("risky", 0)}
+    splits = _SPLIT.findall(section)
+    if len(splits) == 1 and {n for kind, n in found if kind == "wrong"} == {out["wrong"]}:
+        behaviour, wording = int(splits[0][1]), int(splits[0][2])
+        if behaviour + wording == out["wrong"]:
+            out["behaviour"] = behaviour
+    return out
+
+
+def blocking(counts: dict[str, Any]) -> int:
+    """How many of a pre-pass seat's wrong items block a merge: the behaviour ones, or
+    all of them when the report didn't say which they are (issue 577)."""
+    return int(counts.get("behaviour", counts["wrong"]))
+
+
+def _findings_line(seat: str, counts: dict[str, Any]) -> str:
+    wrong = int(counts["wrong"])
+    if "behaviour" not in counts:
+        return f"{seat} found {wrong} wrong"
+    return f"{seat} found {wrong} wrong ({counts['behaviour']} behaviour, {wrong - int(counts['behaviour'])} wording)"
 
 
 def parse_reply_review(text: str) -> str | None:
@@ -885,6 +915,8 @@ class PriorRun:
     sha: str
     state: str
     stopped_seat: str | None
+    # Pre-pass seats whose findings the run collected (issue 577).
+    found_seats: frozenset[str] = frozenset()
 
 
 def plan_skips(
@@ -906,6 +938,8 @@ def plan_skips(
             skips = {s: why for s in seats if kind_of(s) == "prepass" and s not in keep}
         elif prior.state in ("changes", "approved"):
             why = f"skipped after the verdict at {prior.sha[:12]} ([review.rounds] after_verdict_skip)"
+            # A seat with findings checks the fix itself: skipping it would drop them (issue 577).
+            keep = keep | prior.found_seats
             skips = {s: why for s in seats if s in rounds.after_verdict_skip and s not in reviewers and s not in keep}
     if not reviewers or all(s in skips for s in reviewers):
         return {}
@@ -1255,7 +1289,8 @@ class ReviewEngine:
             # A seat that stopped the run on its findings; a stop because the head moved isn't one.
             stopped = next((s.seat for s in sorted(last.steps, key=lambda s: s.idx)
                             if s.state == "stopped" and "wrong" in (s.outcome or {})), None)
-            prior = PriorRun(sha=last.sha, state=last.state, stopped_seat=stopped)
+            prior = PriorRun(sha=last.sha, state=last.state, stopped_seat=stopped,
+                             found_seats=frozenset(s.seat for s in last.steps if s.state == "found"))
         prose = False
         if prior is not None and prior.state == "stopped" and self._cfg.rounds.prose_paths:
             try:
@@ -1327,6 +1362,14 @@ class ReviewEngine:
                 notes = (notes + "\n\n" if notes else "") + (
                     "This is a final run past the round cap. Report every finding; anything below "
                     "Critical will be filed as an issue rather than fixed on another head."
+                )
+            if findings := await self._findings(snap.run_id):
+                lines = "; ".join(_findings_line(seat, counts) for seat, counts in findings)
+                notes = (notes + "\n\n" if notes else "") + (
+                    f"Pre-pass findings on this commit: {lines}. This run went on so that the author gets every "
+                    "finding at once. Check the ones about behaviour, and don't approve if one is right. While one "
+                    "is reported, or a report doesn't say which kind its findings are, the run ends as changes "
+                    "asked, whatever you rule."
                 )
         reports = await self._prepass_reports(snap) if reviewer else []
         try:
@@ -1427,10 +1470,10 @@ class ReviewEngine:
         return 1 + len({r[1] for r in ruled}), {"state": ruling, "sha": sha}
 
     async def _prepass_reports(self, snap: _Snapshot) -> list[tuple[str, str]]:
-        """(seat, reply) of every earlier pre-pass seat that passed, in seat order, for a
-        review seat's brief (issue 563). Empty if there was none."""
+        """(seat, reply) of every earlier pre-pass seat that reported, in seat order, for a
+        review seat's brief (issue 563), findings included (issue 577). Empty if there was none."""
         out: list[tuple[str, str]] = []
-        for seat, task_id in snap.passed:
+        for seat, task_id in snap.reported:
             if self._kind(seat) != "prepass":
                 continue
             async with open_session(self._state.sessionmaker) as session:
@@ -1546,6 +1589,10 @@ class ReviewEngine:
             if counts is None:
                 why = "no verdict" if row is None or row.state == "completed" else _ended(row.state, failure)
                 await self._step_failed(snap, why, step.workspace)
+                return
+            if counts["wrong"] > 0 and self._cfg.prepass_findings == "collect":
+                await self._end_step(snap, "found", counts)
+                await self._advance_after(snap)
                 return
             if counts["wrong"] > 0:
                 await self._end_step(snap, "stopped", counts)
@@ -1780,9 +1827,21 @@ class ReviewEngine:
         kind = str(payload.get("error_type") or "")
         return (_NEVER_SENT if kind == "NotSentError" else kind), str(payload.get("error") or "")
 
+    async def _findings(self, run_id: str) -> list[tuple[str, dict[str, Any]]]:
+        """(seat, counts) of each pre-pass seat whose findings this run collected (issue 577)."""
+        async with open_session(self._state.sessionmaker) as session:
+            run = await get_run(session, run_id)
+            return [(s.seat, dict(s.outcome or {})) for s in run.steps if s.state == "found"] if run else []
+
     async def _finish(self, snap: _Snapshot, state: str, reason: str | None) -> None:
         """End the run, if nobody moved it since this tick read it (a cancel wins).
-        A run approved by a posted APPROVED review goes to the merge gate instead, when its repo merges."""
+        A run approved by a posted APPROVED review goes to the merge gate instead, when its repo merges.
+        Collected findings (issue 577) are named in the reason, and one about behaviour
+        turns an approval into `changes`, so it never reaches the gate."""
+        if state in ("approved", "changes") and (findings := await self._findings(snap.run_id)):
+            if state == "approved" and any(blocking(counts) for _, counts in findings):
+                state = "changes"
+            reason = reason or "; ".join(_findings_line(seat, counts) for seat, counts in findings)
         if state == "approved" and await self._merge_wanted(snap.run_id, snap.repo):
             state = "merging"
         async with open_session(self._state.sessionmaker) as session:
@@ -2628,7 +2687,7 @@ class ReviewEngine:
         for task_id, (run_id, idx, run_state, step_state) in owners.items():
             known = self._aborts.get(task_id)
             ended = run_state != "running"
-            if known is not None and (known.run_ended or not ended or step_state == "passed"):
+            if known is not None and (known.run_ended or not ended or step_state in _REPORTED):
                 continue  # already told, and nothing has changed since
             reason = f"review run {run_state}" if ended else "review step ended"
             self.abort_task(task_id, reason, run_id=run_id, idx=idx, now=now)
@@ -2839,8 +2898,8 @@ class _Snapshot:
     last_idx: int
     step: _Step | None
     trigger: str = "cli"
-    # (seat, task_id) of each earlier step that passed, in order.
-    passed: tuple[tuple[str, str], ...] = ()
+    # (seat, task_id) of each earlier step that passed or found something, in order.
+    reported: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def of(cls, run: ReviewRun, step: ReviewStep | None) -> _Snapshot:
@@ -2851,9 +2910,9 @@ class _Snapshot:
             sha=run.sha,
             trigger=run.trigger or "cli",
             last_idx=max((s.idx for s in run.steps), default=-1),
-            passed=tuple(
+            reported=tuple(
                 (s.seat, s.task_id) for s in run.steps
-                if s.state == "passed" and s.task_id and (step is None or s.idx < step.idx)
+                if s.state in _REPORTED and s.task_id and (step is None or s.idx < step.idx)
             ),
             step=None
             if step is None

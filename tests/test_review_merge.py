@@ -828,6 +828,7 @@ async def _earlier(app: FastAPI, sha: str, steps: dict[str, str], hours_ago: int
     [
         ([{"constance": "passed"}, {"constance": "stopped"}], False),  # passed only in round 1
         ([{"constance": "stopped"}, {"constance": "passed"}], True),   # passed in round 2
+        ([{"constance": "passed"}, {"constance": "found"}], False),    # findings aren't a pass (issue 577)
         ([{"constance": "passed"}], True),                              # this run is round 2
     ],
 )

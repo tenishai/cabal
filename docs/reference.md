@@ -611,10 +611,11 @@ filled only for a seat that gives a verdict (kind `github_review` or `reply_revi
 
 | Placeholder | What it holds |
 |---|---|
-| `{prepass}` | A file with the reply of the last pre-pass seat that passed, so which one depends on the seat order |
-| `{prepass_dir}` | A directory with the reply of every pre-pass seat that passed, one `<n>-<seat>.md` each, numbered from 0 in seat order |
+| `{prepass}` | A file with the reply of the last pre-pass seat that reported, so which one depends on the seat order |
+| `{prepass_dir}` | A directory with the reply of every pre-pass seat that reported, one `<n>-<seat>.md` each, numbered from 0 in seat order |
 
-Each is empty when no pre-pass seat has passed. cabal removes them when the command exits, so the command
+With `prepass_findings = "collect"` that includes a seat that found something wrong (docs/review-rounds.md).
+Each is empty when no pre-pass seat has reported. cabal removes them when the command exits, so the command
 must copy what it needs.
 
 A run's JSON (`POST` and `GET /reviews`) has `left_out`: the seats the repo runs by default that this run

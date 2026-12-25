@@ -135,6 +135,12 @@ async def earlier_runs(
     return [run for run in result.scalars() if same_pr(run, opened_at)]
 
 
+def stopped_on_findings(run: ReviewRun) -> bool:
+    """A pre-pass seat's findings ended this run before any verdict. A stop because the
+    head moved isn't one: its step has no `wrong` count."""
+    return run.state == "stopped" and any(s.state == "stopped" and "wrong" in (s.outcome or {}) for s in run.steps)
+
+
 def round_of(earlier: list[ReviewRun]) -> int:
     """1 + the earlier heads. A head has one run (a retry reuses it), so runs count heads."""
     return 1 + len(earlier)
@@ -178,7 +184,9 @@ async def create_run(
                 return (again if again is not None else existing), False
         return existing, False
     if max_rounds and trigger not in UNCAPPED:
-        round_ = round_of(await earlier_runs(session, repo, pr, sha, pr_opened_at))
+        # A pre-pass stop gave no verdict, so it doesn't use up a round (issue 577).
+        earlier = await earlier_runs(session, repo, pr, sha, pr_opened_at)
+        round_ = round_of([r for r in earlier if not stopped_on_findings(r)])
         if round_ > max_rounds:
             raise RoundCapped(
                 f"{repo}#{pr} would be round {round_}, past the cap of {max_rounds}: queue a final run "
