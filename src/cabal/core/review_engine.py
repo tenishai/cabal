@@ -159,7 +159,7 @@ log = structlog.get_logger(__name__)
 
 #: A conversation in one of these hasn't ended.
 _LIVE_TASK = frozenset({"submitted", "working", "scheduled"})
-# Seats briefed as reviewers: the round's notes and the last passing pre-pass reply.
+# Seats briefed as reviewers: the round's notes and the reports of the pre-pass seats before them.
 _REVIEW_KINDS = frozenset({"github_review", "reply_review"})
 # A step whose seat finished and reported: `found` is a pre-pass with findings (issue 577).
 _REPORTED = frozenset({"passed", "found"})
@@ -910,7 +910,8 @@ def prose_only(paths: frozenset[str], patterns: Sequence[str]) -> bool:
 
 @dataclass(frozen=True)
 class PriorRun:
-    """The PR's newest earlier run that counts as a round, as seat narrowing reads it."""
+    """The PR's newest earlier run (`earlier_runs`), as seat narrowing reads it. It may be one a
+    pre-pass seat stopped, which the round cap leaves out (issue 577)."""
 
     sha: str
     state: str

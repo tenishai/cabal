@@ -44,7 +44,7 @@ RETRYABLE_STATES = frozenset({"failed"})
 # final: an operator override past the round cap (issue 555), usable on any later head;
 # it runs the same seats as any other run (issue 566).
 TRIGGERS = frozenset({"cli", "label", "base_update", "final"})
-# Runs that gave no verdict on the code, so they aren't rounds (issue 555).
+# Runs that were cut short or broke, so they are never rounds (issue 555).
 NOT_A_ROUND = frozenset({"canceled", "failed"})
 # Triggers the round cap doesn't refuse: the `final` override, and the merge gate's
 # base update, which isn't the author's rework.
@@ -123,7 +123,8 @@ def same_pr(run: ReviewRun, opened_at: datetime | None) -> bool:
 async def earlier_runs(
     session: AsyncSession, repo: str, pr: int, sha: str, opened_at: datetime | None = None
 ) -> list[ReviewRun]:
-    """The PR's runs at other heads that count as rounds, newest first (issue 555).
+    """The PR's runs at other heads, newest first, without those in `NOT_A_ROUND` (issue 555).
+    The round cap also leaves out the ones `stopped_on_findings` (issue 577).
     With `opened_at`, only runs of the PR opened then (issue 570, `same_pr`)."""
     result = await session.execute(
         select(ReviewRun)
