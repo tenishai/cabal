@@ -545,7 +545,8 @@ class ReviewStep(Base):
     sha: Mapped[str | None] = mapped_column(String)
     task_id: Mapped[str | None] = mapped_column(String)
     workspace: Mapped[str | None] = mapped_column(String)
-    # pending, running, passed, stopped, failed, skipped
+    # pending, running, passed, found, stopped, failed, skipped. found: a pre-pass seat that
+    # reported something wrong while the run went on (issue 577)
     state: Mapped[str] = mapped_column(String, nullable=False, default="pending")
     outcome: Mapped[dict | None] = mapped_column(JSON)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

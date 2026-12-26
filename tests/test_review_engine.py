@@ -341,7 +341,7 @@ async def test_the_next_seat_gets_the_prepass_reply(app: FastAPI) -> None:
 
 
 async def test_a_review_seat_gets_every_prepass_report_in_seat_order(app: FastAPI) -> None:
-    """Issue 563: {prepass_dir} holds each passing pre-pass reply under its seat's name,
+    """Issue 563: {prepass_dir} holds each pre-pass reply under its seat's name,
     whatever the order; {prepass} still holds the last one."""
     got: dict[str, Any] = {}
 

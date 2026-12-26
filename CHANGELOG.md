@@ -6,6 +6,19 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Added
+
+- **`[review] prepass_findings = "collect"` runs every seat even when a pre-pass seat finds something wrong**
+  (issue 577), so an author gets every finding in one run. The run ends `changes` if a finding is about
+  behaviour, whatever the reviewer ruled; wording findings are named in its reason and don't block. A seat
+  says which is which in its counts line, `2 wrong (1 behaviour, 1 wording)`, and without that every wrong
+  item blocks. The default, `"stop"`, still ends the run at the first one. See `docs/review-rounds.md`.
+
+### Changed
+
+- **A run stopped by a pre-pass seat's findings no longer uses up a round** of `[review.rounds] max` or a
+  repo's `max_rounds` (issue 577). This applies with either setting, so nothing caps repeated pre-pass stops.
+
 ## [0.9.0] — 2026-12-24
 
 ### Added

@@ -394,6 +394,8 @@ max_tokens = 16384
 # max_running = 3
 # step_timeout_s = 5400
 # seats_default = ["constance", "temperance", "prudence"]   # the default (issue 563)
+# prepass_findings = "collect"   # run every seat even when a pre-pass seat finds something wrong; the default,
+#                                # "stop", ends the run there (issue 577, docs/review-rounds.md)
 # seat_kinds = { constance = "prepass", temperance = "prepass", prudence = "github_review" }
 # # A Prudence that writes her review and posts nothing: "reply_review" reads her
 # # ruling from her reply. Its LGTM is never merged on.
@@ -402,8 +404,8 @@ max_tokens = 16384
 # # instead. A COMMENTED review there with one ruling ("**Verdict: LGTM**") is her outcome,
 # # and it is never merged on. Give her a login of her own to get real approvals.
 # # Prints {"workspace": ..., "brief": ..., "metadata": {...}} as its last stdout line.
-# # {prepass} is the last passing pre-pass seat's reply; {prepass_dir} is a directory with
-# # every passing pre-pass seat's reply, `<n>-<seat>.md` in seat order (issue 563). To use it
+# # {prepass} is the last reporting pre-pass seat's reply; {prepass_dir} is a directory with
+# # every reporting pre-pass seat's reply, `<n>-<seat>.md` in seat order (issue 563). To use it
 # # with fates-dispatch.sh from tenishai/agents v0.1.5 or later, add "--prepass-dir", "{prepass_dir}".
 # prepare_command = ["/path/to/agents/scripts/fates-dispatch.sh", "--prepare-only", "--notes", "{notes}",
 #                    "--prepass", "{prepass}", "{seat}", "{repo}", "{pr}", "{sha}"]
