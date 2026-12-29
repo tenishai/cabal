@@ -16,6 +16,9 @@ Pull requests and issues are in tenishai/cabal.
 - **Sending a task can claim a plan's issue** (issue 581): an operator sets `cabal_work_issue` in the dispatch's
   metadata. The claim and the task are saved together, so two dispatches can't both get the issue, and a refused claim
   sends nothing. The issue is let go when the task settles. The upgrade adds one column to `conversations`.
+- **A merged pull request finishes its issue, and you are told once what waits for you** (issue 581): cabal asks GitHub
+  about each issue's pull request every minute. `cbl work show` says who acts next on each issue. A new `[work]` section
+  has `poll_seconds` and `notify_command`.
 - **`[review] prepass_findings = "collect"` runs every seat even when a pre-pass seat finds something wrong**
   (issue 577), so an author gets every finding in one run. The run ends `changes` if a finding is about
   behaviour, whatever the reviewer ruled; wording findings are named in its reason and don't block. A seat

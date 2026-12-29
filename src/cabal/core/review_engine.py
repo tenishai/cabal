@@ -290,6 +290,17 @@ class FileDiff:
 
 
 @dataclass(frozen=True)
+class PullState:
+    """Whether a PR was merged, and as what (issue 581)."""
+
+    closed: bool
+    merged_at: datetime | None  # None: not merged
+    merge_sha: str
+    branch: str
+    base: str
+
+
+@dataclass(frozen=True)
 class PrDiff:
     """A PR head's own diff: from its merge-base with the base branch to the head."""
 
@@ -322,6 +333,21 @@ class GitHubREST:
         resp = await self._client.get(f"/repos/{repo}/pulls/{pr}")
         resp.raise_for_status()
         return _gh_time(resp.json().get("created_at"))
+
+    async def pull(self, repo: str, pr: int) -> PullState | None:
+        """The PR as it stands, or None if GitHub shows this token none by that number."""
+        resp = await self._client.get(f"/repos/{repo}/pulls/{pr}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        body = resp.json()
+        return PullState(
+            closed=body.get("state") == "closed",
+            merged_at=_gh_time(body.get("merged_at")),
+            merge_sha=str(body.get("merge_commit_sha") or ""),
+            branch=str((body.get("head") or {}).get("ref") or ""),
+            base=str((body.get("base") or {}).get("ref") or ""),
+        )
 
     async def author(self, repo: str, pr: int) -> str:
         """The login that opened the PR."""

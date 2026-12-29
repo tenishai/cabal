@@ -181,7 +181,8 @@ def shown(monkeypatch) -> dict[str, Any]:
     """A proposed plan as the API returns it, and what the command then posts."""
     issue = {
         "id": "i-1", "position": 1, "title": "Add it", "state": "open", "ready": False, "needs": [], "task_id": None,
-        "owner": None, "pr": None, "repo": "o/r", "failed_tries": 1, "failures": ["it hung\nlong trace"], "tokens": 1200, "blocked_on": None, "blocked_reason": None,
+        "owner": None, "pr": None, "repo": "o/r", "failed_tries": 1, "failures": ["it hung\nlong trace"], "tokens": 1200,
+        "next": {"who": "operator", "why": "approve the plan"}, "blocked_on": None, "blocked_reason": None,
         "brief": "Build it.\x1b[2K hidden", "acceptance": [{"id": "AC-1", "text": "works", "verify": "a test"}],
         "non_goals": ["per route"], "files": ["src/x.py"], "done_kind": "check", "done_check": "make docs",
     }
@@ -213,7 +214,7 @@ def test_approve_shows_every_word_and_posts_that_text(shown, monkeypatch, typed,
 
     monkeypatch.setattr(cli, "sys", Terminal)
     result = CliRunner().invoke(cbl, ["work", "approve", "p-1"], input=typed)
-    for text in ("G", "Build it.", "works", "checked by: a test", "not included: per route", "src/x.py", "make docs", "- it hung", "1,200"):
+    for text in ("G", "Build it.", "works", "checked by: a test", "not included: per route", "src/x.py", "make docs", "- it hung", "1,200", "! next: operator"):
         assert text in result.output
     # An escape sequence that would blank the line is shown as text.
     assert "\x1b" not in result.output and "\\x1b[2K hidden" in result.output

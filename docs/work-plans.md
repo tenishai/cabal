@@ -102,6 +102,50 @@ A task that is waiting for an answer (`input-required`) keeps its issue.
 `cbl work show` lists why each counted try failed, and what the issue's own tasks have spent in input and
 output tokens, as far as the meter saw. Tasks they started in turn aren't included.
 
+## When an issue is done
+
+An issue with `done_kind` `pr_merged` is done when its pull request is merged, whoever merges it. Record the
+pull request first, with the branch it comes from:
+
+```sh
+curl -X POST "$CABAL_URL/work/issues/<issue>/pr" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"pr": 7, "branch": "feat/limiter"}'
+```
+
+cabal then asks GitHub about it every minute, with the token named by `[review] github_token_env`
+(`CABAL_GITHUB_TOKEN`). Without a token GitHub answers only for public repos, and only 60 times an hour. A
+pull request blocks its `in_review` issue, with the reason, when it was closed without a merge, comes from
+another branch, or was merged before the plan was approved.
+
+An issue with `done_kind` `check` is done when a caller reports that `done_check` exited 0
+(`POST /work/issues/<issue>/check`). cabal doesn't run it. The report must carry the exact command from the
+plan, the commit it ran at and a digest of its output, and only an operator token may send it.
+
+A plan is done when every issue is done or dropped, and at least one is done.
+
+## Who acts next
+
+`cbl work show` gives each issue a `next` line: who, and why. `lead` is whoever runs the plan, `review` is
+whoever decides on the pull request, and `operator` is you.
+
+To be told when something waits for you, name a command in `identity.toml`:
+
+```toml
+[work]
+poll_seconds = 60
+notify_command = ["/usr/local/bin/tell-me"]
+```
+
+It runs once for each plan that waits for approval, each paused plan and each blocked issue, with this on
+stdin. If it doesn't exit 0 it runs again at the next look.
+
+```json
+{"plan": {"id": "...", "title": "Rate limits"}, "issue": {"id": "...", "title": "Add the limiter"},
+ "who": "operator", "why": "3 tries failed; the last one: tests hang"}
+```
+
+`issue` is null when it is about the whole plan.
+
 ## Who may do what
 
 | Caller | May |
@@ -121,3 +165,7 @@ can call the API as you. An agent that runs under your own account, outside a co
 
 `work_events` holds every change with who made it. The database refuses to edit or delete a row there, and
 the current state can be rebuilt from it.
+
+Plans live only in cabal's database, so back that up. With SQLite, copy it while cabal runs with
+`sqlite3 <data_dir>/cabal.db ".backup plans-backup.db"`; copying the file itself can miss recent writes.
+`cbl work show <plan> --json` saves one plan as text.

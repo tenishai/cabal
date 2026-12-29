@@ -177,7 +177,8 @@ async def list_plans(session: AsyncSession, *, state: str | None = None, limit: 
 
 async def view(session: AsyncSession, plan: WorkPlan) -> dict[str, Any]:
     """A plan as JSON with its issues. Each issue also carries `needs`, what it is
-    `waiting_on` now, whether it is `ready` to be claimed, `failures` (why each try
+    `waiting_on` now, whether it is `ready` to be claimed, who acts `next` and why,
+    `failures` (why each try
     that counts against it failed) and `tokens` (what its own tasks have spent, as
     far as the meter saw)."""
     issues = await plan_issues(session, plan.id)
@@ -197,6 +198,9 @@ async def view(session: AsyncSession, plan: WorkPlan) -> dict[str, Any]:
         .group_by(Conversation.work_issue_id)
     )
     tokens = {row[0]: int(row[1]) for row in spent}
+    held = select(Conversation).where(Conversation.task_id.in_({i.task_id for i in issues if i.task_id}))
+    tasks = {t.task_id: t for t in (await session.execute(held)).scalars()}
+    position = {i.id: i.position for i in issues}
     body = to_dict(plan)
     body["issues"] = []
     for issue in issues:
@@ -206,11 +210,74 @@ async def view(session: AsyncSession, plan: WorkPlan) -> dict[str, Any]:
             **to_dict(issue),
             "needs": [link.needs_id for link in mine],
             "waiting_on": waiting,
+            "next": _next(plan, issue, [position.get(w, w) for w in waiting], tasks.get(issue.task_id or "")),
             "failures": failures[issue.id],
             "tokens": tokens.get(issue.id, 0),
             "ready": plan.state == "approved" and plan.paused_reason is None and issue.state == "open" and not waiting,
         })
     return body
+
+
+def _next(
+    plan: WorkPlan, issue: WorkIssue, waiting: Sequence[int | str], task: Conversation | None
+) -> dict[str, str] | None:
+    """Who acts next on an issue, and why. `lead` is whoever runs the plan; `review`
+    is whoever decides on the pull request; None once the issue has ended."""
+    if issue.state in ENDED:
+        return None
+    if issue.state == "claimed":
+        if task is not None and task.state == "input-required":
+            return {"who": task.caller_agent or "lead", "why": f"task {task.task_id} waits for an answer"}
+        return {"who": issue.owner or "", "why": f"working on it in task {issue.task_id}"}
+    if issue.state == "blocked":
+        return {"who": issue.blocked_on or OPERATOR, "why": issue.blocked_reason or ""}
+    if issue.state == "in_review":
+        if issue.done_kind == "check":
+            return {"who": "lead", "why": "run its check"}
+        if issue.pr is None:
+            return {"who": "lead", "why": "record its pull request"}
+        return {"who": "review", "why": f"{issue.repo}#{issue.pr} isn't merged yet"}
+    if plan.state == "proposed":
+        return {"who": OPERATOR, "why": "approve the plan"}
+    if plan.paused_reason is not None:
+        return {"who": OPERATOR, "why": "the plan is paused"}
+    if waiting:
+        return {"who": "nobody", "why": f"waits for {', '.join(str(w) for w in waiting)}"}
+    return {"who": "lead", "why": "start it"}
+
+
+async def waiting_for_a_person(session: AsyncSession) -> list[dict[str, Any]]:
+    """What waits for a person who hasn't been told: a proposed plan, a paused one,
+    a blocked issue. Read from the events, so what was told is part of the record."""
+    plans = await session.execute(
+        select(WorkPlan).where(WorkPlan.state.in_(("proposed", "approved"))).order_by(WorkPlan.created_at, WorkPlan.id)
+    )
+    found: list[dict[str, Any]] = []
+    for plan in plans.scalars().all():
+        asked: set[str | None] = set()  # an issue's id, or None for the plan itself
+        for item in await history(session, plan.id):
+            if item.event_type == "told":
+                asked.discard(item.issue_id)
+            elif item.changes.get("state") in ("proposed", "blocked") or item.changes.get("paused_reason"):
+                asked.add(item.issue_id)
+            elif "state" in item.changes or "paused_reason" in item.changes:
+                asked.discard(item.issue_id)  # it no longer waits
+        about = {"plan": {"id": plan.id, "title": plan.title}}
+        if None in asked:
+            why = plan.paused_reason or f"approve the plan: cbl work approve {plan.id}"
+            found.append({**about, "issue": None, "who": OPERATOR, "why": why})
+        found.extend(
+            {**about, "issue": {"id": i.id, "title": i.title}, "who": i.blocked_on, "why": i.blocked_reason}
+            for i in await plan_issues(session, plan.id) if i.id in asked
+        )
+    return found
+
+
+async def told(session: AsyncSession, plan_id: str, issue_id: str | None, *, who: str, by: str) -> None:
+    """Record that `who` was told what waits for them."""
+    plan = await _lock(session, plan_id)
+    row = plan if issue_id is None else await get_issue(session, issue_id)
+    _event(session, row, "told", by, {}, {"who": who}, datetime.now(UTC))
 
 
 # ---- rows as JSON ---------------------------------------------------------------
@@ -707,8 +774,9 @@ async def record_pr(session: AsyncSession, issue_id: str, *, pr: int, branch: st
     return issue
 
 
-async def close_merged(session: AsyncSession, issue_id: str, *, pr: int, merge_sha: str, by: str) -> WorkIssue:
-    """The issue's pull request was merged as `merge_sha`: it is done, if that is what makes it done."""
+async def close_merged(session: AsyncSession, issue_id: str, *, pr: int, merge_sha: str, by: str, base: str | None = None) -> WorkIssue:
+    """The issue's pull request was merged into `base` as `merge_sha`: it is done, if
+    that is what makes it done."""
     plan, issue = await _lock_issue(session, issue_id)
     if issue.done_kind != "pr_merged":
         raise Refused("this issue is done when its check passes, not when a pull request merges")
@@ -716,7 +784,7 @@ async def close_merged(session: AsyncSession, issue_id: str, *, pr: int, merge_s
         raise Refused(f"the issue's pull request is {issue.pr}, not {pr}")
     if not _SHA.match(merge_sha):
         raise Refused("merge_sha must be the full 40-character commit id")
-    await _close(session, plan, issue, by, {"pr": pr, "merge_sha": merge_sha})
+    await _close(session, plan, issue, by, {"pr": pr, "merge_sha": merge_sha, "base": base})
     return issue
 
 
