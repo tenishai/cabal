@@ -109,6 +109,7 @@ from cabal.core.routes import (
     reviews,
     tasks,
     well_known,
+    work,
 )
 
 log = structlog.get_logger(__name__)
@@ -986,6 +987,7 @@ def create_app(
     app.include_router(tasks.router)
     app.include_router(admin.router)
     app.include_router(reviews.router)
+    app.include_router(work.router)
     app.include_router(directory.router)
     app.include_router(meter.router)
     app.include_router(a2a_jsonrpc.router)

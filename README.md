@@ -71,6 +71,7 @@ Each of these is optional.
 | [Reference](https://github.com/tenishai/cabal/blob/main/docs/reference.md) | What works, Docker Compose, configuration, recovery, operator tools |
 | [Outside agents](https://github.com/tenishai/cabal/blob/main/docs/outside-agents.md) | Let an agent cabal doesn't own call yours |
 | [Review rules](https://github.com/tenishai/cabal/blob/main/docs/review-rules.md), [rounds](https://github.com/tenishai/cabal/blob/main/docs/review-rounds.md), [merge checks](https://github.com/tenishai/cabal/blob/main/docs/review-merge-checks.md) | How pull request reviews run and merge |
+| [Plans](https://github.com/tenishai/cabal/blob/main/docs/work-plans.md) | Work that outlives one run: propose, approve, follow |
 | [Architecture](https://github.com/tenishai/cabal/blob/main/docs/architecture.md) | The design, in one diagram |
 | [Security](https://github.com/tenishai/cabal/blob/main/SECURITY.md) | What cabal protects, what it doesn't, and how to report a problem |
 | [Contributing](https://github.com/tenishai/cabal/blob/main/CONTRIBUTING.md) | Tests, pull requests, the DCO, and how this was built |

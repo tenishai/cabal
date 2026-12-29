@@ -158,6 +158,37 @@ async def waiting_on(session: AsyncSession, issue_id: str) -> list[WorkIssue]:
     return list(result.scalars())
 
 
+async def list_plans(session: AsyncSession, *, state: str | None = None, limit: int = 100) -> list[WorkPlan]:
+    """Plans, newest first."""
+    if state is not None and state not in PLAN_STATES:
+        raise InvalidPlan(f"unknown plan state {state!r}; one of {', '.join(sorted(PLAN_STATES))}")
+    query = select(WorkPlan).order_by(WorkPlan.created_at.desc(), WorkPlan.id).limit(limit)
+    if state is not None:
+        query = query.where(WorkPlan.state == state)
+    return list((await session.execute(query)).scalars())
+
+
+async def view(session: AsyncSession, plan: WorkPlan) -> dict[str, Any]:
+    """A plan as JSON with its issues. Each issue also carries `needs`, what it is
+    `waiting_on` now, and whether it is `ready` to be claimed."""
+    issues = await plan_issues(session, plan.id)
+    links = await plan_links(session, plan.id)
+    needed = select(WorkIssue.id, WorkIssue.state).where(WorkIssue.id.in_({link.needs_id for link in links}))
+    states = {row.id: row.state for row in await session.execute(needed)}
+    body = to_dict(plan)
+    body["issues"] = []
+    for issue in issues:
+        mine = [link for link in links if link.issue_id == issue.id]
+        waiting = [link.needs_id for link in mine if not link.waived and states[link.needs_id] != "done"]
+        body["issues"].append({
+            **to_dict(issue),
+            "needs": [link.needs_id for link in mine],
+            "waiting_on": waiting,
+            "ready": plan.state == "approved" and plan.paused_reason is None and issue.state == "open" and not waiting,
+        })
+    return body
+
+
 # ---- rows as JSON ---------------------------------------------------------------
 
 
