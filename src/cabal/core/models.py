@@ -11,7 +11,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -21,6 +23,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -596,3 +599,128 @@ class MeterSpend(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+
+
+# ---------- work plans (cabal issue 581) -------------------------------------
+
+
+class WorkPlan(Base):
+    """A goal broken into issues, kept after the run that made it ends.
+
+    `core/work.py` is the only writer of the four `work_*` tables. A plan's
+    text never changes once written: a revision is a new plan that abandons
+    this one. `digest` covers the text a person reads when approving.
+
+    `paused_reason` stops new claims while set. It is set when
+    `outage_streak` tasks in a row never reached a working agent.
+    """
+
+    __tablename__ = "work_plans"
+    __table_args__ = (Index("ix_work_plans_state", "state"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    goal: Mapped[str] = mapped_column(Text, nullable=False)
+    # proposed, approved, done, abandoned
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    digest: Mapped[str] = mapped_column(String, nullable=False)
+    proposed_by: Mapped[str] = mapped_column(String, nullable=False)
+    approved_by: Mapped[str | None] = mapped_column(String)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paused_reason: Mapped[str | None] = mapped_column(Text)
+    outage_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WorkIssue(Base):
+    """One piece of a plan. `task_id` is the task that holds the claim, set
+    only while `state` is `claimed`; no other task can release it.
+
+    `done_kind` says what makes it done: `pr_merged` (its pull request `pr` in
+    `repo`) or `check` (the exact command `done_check` exits 0).
+    """
+
+    __tablename__ = "work_issues"
+    __table_args__ = (
+        UniqueConstraint("plan_id", "position", name="uq_work_issues_position"),
+        Index("ix_work_issues_state", "state"),
+        Index("ix_work_issues_task", "task_id", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    plan_id: Mapped[str] = mapped_column(String, ForeignKey("work_plans.id"), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    brief: Mapped[str] = mapped_column(Text, nullable=False)
+    # [{"id": "AC-1", "text": ..., "verify": ...}]
+    acceptance: Mapped[list] = mapped_column(JSON, nullable=False)
+    non_goals: Mapped[list] = mapped_column(JSON, nullable=False)
+    files: Mapped[list] = mapped_column(JSON, nullable=False)
+    done_kind: Mapped[str] = mapped_column(String, nullable=False)
+    done_check: Mapped[str | None] = mapped_column(Text)
+    repo: Mapped[str | None] = mapped_column(String)
+    # open, claimed, in_review, blocked, done, dropped
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    owner: Mapped[str | None] = mapped_column(String)
+    task_id: Mapped[str | None] = mapped_column(String)
+    branch: Mapped[str | None] = mapped_column(String)
+    pr: Mapped[int | None] = mapped_column(Integer)
+    failed_tries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Set together, and only while `state` is `blocked`.
+    blocked_reason: Mapped[str | None] = mapped_column(Text)
+    blocked_on: Mapped[str | None] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WorkIssueLink(Base):
+    """`issue_id` can't start until `needs_id` is done. `waived` is set when a
+    person unblocks an issue whose prerequisite was dropped."""
+
+    __tablename__ = "work_issue_links"
+    __table_args__ = (Index("ix_work_issue_links_needs", "needs_id"),)
+
+    issue_id: Mapped[str] = mapped_column(String, ForeignKey("work_issues.id"), primary_key=True)
+    needs_id: Mapped[str] = mapped_column(String, ForeignKey("work_issues.id"), primary_key=True)
+    waived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class WorkEvent(Base):
+    """The permanent record of a plan. `changes` holds every column value the
+    event wrote, so the current rows can be rebuilt from these alone
+    (`work.replay`). The database refuses an update or a delete here.
+    """
+
+    __tablename__ = "work_events"
+    __table_args__ = (Index("ix_work_events_plan", "plan_id", "id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    plan_id: Mapped[str] = mapped_column(String, ForeignKey("work_plans.id"), nullable=False)
+    issue_id: Mapped[str | None] = mapped_column(String, ForeignKey("work_issues.id"))
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    actor: Mapped[str] = mapped_column(String, nullable=False)
+    changes: Mapped[dict] = mapped_column(JSON, nullable=False)
+    detail: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+#: Makes `work_events` append-only, per backend. The migration carries its own
+#: copy, since a migration must not change when this does; a test compares them.
+WORK_EVENTS_GUARD: dict[str, tuple[str, ...]] = {
+    "sqlite": (
+        "CREATE TRIGGER work_events_no_update BEFORE UPDATE ON work_events "
+        "BEGIN SELECT RAISE(ABORT, 'work_events is append-only'); END",
+        "CREATE TRIGGER work_events_no_delete BEFORE DELETE ON work_events "
+        "BEGIN SELECT RAISE(ABORT, 'work_events is append-only'); END",
+    ),
+    "postgresql": (
+        "CREATE FUNCTION work_events_append_only() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN RAISE EXCEPTION 'work_events is append-only'; END $$",
+        "CREATE TRIGGER work_events_no_change BEFORE UPDATE OR DELETE OR TRUNCATE ON work_events "
+        "FOR EACH STATEMENT EXECUTE FUNCTION work_events_append_only()",
+    ),
+}
+for _dialect, _statements in WORK_EVENTS_GUARD.items():
+    for _statement in _statements:
+        event.listen(WorkEvent.__table__, "after_create", DDL(_statement).execute_if(dialect=_dialect))
