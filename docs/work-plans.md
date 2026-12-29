@@ -47,7 +47,7 @@ cbl work history <plan>        # everything that happened to it
 - `needs` names keys in the same plan, or ids of issues already stored. A circle is refused.
 - `done_kind` is `pr_merged` (the issue's pull request, in `repo`) or `check` (`done_check` exits 0). Only
   that exact command counts.
-- Two issues in one repo that list the same file must run one after the other, through `needs`.
+- Two issues of one plan, in the same repo, that list the same file must run one after the other, through `needs`.
 - A field cabal doesn't know is refused.
 
 A plan's text can't be changed. To revise a proposal, propose again with `--replaces <plan>`. For more work

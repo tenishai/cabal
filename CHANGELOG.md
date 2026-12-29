@@ -15,11 +15,10 @@ Pull requests and issues are in tenishai/cabal.
   with the new `work-propose` scope can propose and read. See `docs/work-plans.md`.
 - **Sending a task can claim a plan's issue** (issue 581): an operator sets `cabal_work_issue` in the dispatch's
   metadata. The claim and the task are saved together, so two dispatches can't both get the issue, and a refused claim
-  sends nothing. The issue is let go when the task settles. The upgrade adds one column to `conversations`.
+  sends nothing. The issue is let go when the task settles.
 - **A merged pull request finishes its issue, and you are told once what waits for you** (issue 581): cabal asks GitHub
   about each issue's pull request every minute. `cbl work show` says who acts next on each issue. A new `[work]` section
   has `poll_seconds` and `notify_command`.
-  sends nothing. The issue is let go when the task settles.
 - **Database migration: the schema moves from `a5c09e7d3f12` to `f3a8d1c6b742`, in two steps.** cabal applies them when it
   starts, so back up the database first. They add those four tables, the triggers that keep `work_events` append-only, and
   an empty column, `conversations.work_issue_id` (issue 581); no existing value changes.
