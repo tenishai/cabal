@@ -189,10 +189,10 @@ async def test_a_person_is_told_once_about_each_thing(app: FastAPI) -> None:
 
 
 async def test_what_no_longer_waits_is_not_told(app: FastAPI) -> None:
-    ids = await _plan(app, "a")
+    ids = await _plan(app, "a", "b")  # "b" keeps the plan open, so its events are read
     async with open_session(app.state.sessionmaker) as s:
         await work.block(s, ids["a"], reason="r", by="primus")
-        await work.drop(s, ids["a"], by="rich", reason="no")
+        await work.unblock(s, ids["a"], by="rich", note="here")
     assert await Keeper(app.state.sessionmaker, notify=["tell-me"], command=_Command()).tell() == 0
 
 

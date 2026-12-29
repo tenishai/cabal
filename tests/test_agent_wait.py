@@ -18,12 +18,14 @@ from httpx import AsyncClient
 from sqlalchemy import update
 from typer.testing import CliRunner
 
+from cabal.core import scheduler as scheduler_module
 from cabal.core.db import open_session
 from cabal.core.models import Agent
-from tests.test_concurrency_key import KEY, _task_id, _v1
+from tests.test_concurrency_key import KEY, _hold, _task_id, _v1
 from tests.test_group_dispatch import _queue, gapp, gclient  # noqa: F401 -- fixtures
 from tests.test_run_tree import _operator
 from tests.test_schedule import _row, _schedule, _until_state
+from tests.test_serial_agents import _busy, sapp, sclient  # noqa: F401 -- fixtures
 
 WEEK = 7 * 24 * 60 * 60
 
@@ -169,6 +171,75 @@ async def test_a_down_first_of_key_row_still_holds_back_a_newer_same_key_row(
     assert await scheduler.tick(now=due) == 1  # the older row; the newer waits for the key
     assert (await _row(gapp, older)).state != "scheduled"
     assert (await _row(gapp, newer)).state == "scheduled"
+
+
+async def _book(app: FastAPI, client: AsyncClient, when: datetime, *, to: str = "echo", key: str | None = None) -> str:
+    meta = {"cabal_not_before": when.isoformat()} | ({"cabal_concurrency_key": key} if key else {})
+    return _task_id(await _v1(client, await _operator(app), meta, to=to))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["down", "busy", "key held"])
+async def test_pages_of_rows_that_cannot_start_do_not_hide_another_agent_s_row(
+    why: str, sapp: FastAPI, sclient: AsyncClient, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Issue 583. The five share a start time, so the pages split inside a tie."""
+    monkeypatch.setattr(scheduler_module, "_DUE_PAGE", 2)
+    scheduler = sapp.state.scheduler
+    await scheduler.stop()
+    if why == "down":
+        await _remote(sapp, "echo")
+    elif why == "busy":
+        _busy(sapp, "echo")
+    else:
+        await _hold(sapp)
+    when = datetime.now(UTC) + timedelta(minutes=1)
+    stuck = [await _book(sapp, sclient, when, key=KEY if why == "key held" else None) for _ in range(5)]
+    other = await _book(sapp, sclient, when + timedelta(seconds=1), to="tck")
+    assert await scheduler.tick(now=when + timedelta(seconds=2)) == 1
+    await _until_state(sapp, other, "completed")
+    assert {(await _row(sapp, t)).state for t in stuck} == {"scheduled"}
+
+
+@pytest.mark.asyncio
+async def test_rows_past_the_wait_bound_fail_on_every_page(
+    gapp: FastAPI, gclient: AsyncClient, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    monkeypatch.setattr(scheduler_module, "_DUE_PAGE", 2)
+    scheduler = gapp.state.scheduler
+    await scheduler.stop()
+    scheduler._agent_wait = 60
+    await _remote(gapp, "echo")
+    when = datetime.now(UTC) + timedelta(minutes=1)
+    waiting = [await _book(gapp, gclient, when + timedelta(seconds=50)) for _ in range(3)]
+    late = [await _book(gapp, gclient, when) for _ in range(3)]
+    assert await scheduler.tick(now=when + timedelta(seconds=61)) == 0
+    assert {(await _row(gapp, t)).state for t in late} == {"failed"}
+    assert {(await _row(gapp, t)).state for t in waiting} == {"scheduled"}
+
+
+@pytest.mark.asyncio
+async def test_the_first_submitted_of_a_key_goes_first_from_a_later_page(
+    gapp: FastAPI, gclient: AsyncClient, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """The row submitted first is due last, so it is on a page the read reaches after the newer one's."""
+    monkeypatch.setattr(scheduler_module, "_DUE_PAGE", 2)
+    scheduler = gapp.state.scheduler
+    await scheduler.stop()
+    agents = await _remote(gapp, "echo")
+    when = datetime.now(UTC) + timedelta(minutes=1)
+    first = await _book(gapp, gclient, when + timedelta(seconds=9), key=KEY)
+    newer = await _book(gapp, gclient, when, to="tck", key=KEY)
+    for _ in range(3):
+        await _book(gapp, gclient, when + timedelta(seconds=1))
+    due = when + timedelta(seconds=10)
+    assert await scheduler.tick(now=due) == 0
+    assert (await _row(gapp, newer)).state == "scheduled"
+    agents.up.add("echo")
+    assert await scheduler.tick(now=due) == 4  # the first of the key and the three without one
+    await _until_state(gapp, first, "completed")
+    assert await scheduler.tick(now=due) == 1
+    await _until_state(gapp, newer, "completed")
 
 
 @pytest.mark.asyncio

@@ -113,7 +113,9 @@ curl -X POST "$CABAL_URL/work/issues/<issue>/pr" -H "Authorization: Bearer $TOKE
 ```
 
 cabal then asks GitHub about it every minute, with the token named by `[review] github_token_env`
-(`CABAL_GITHUB_TOKEN`). Without a token GitHub answers only for public repos, and only 60 times an hour. A
+(`CABAL_GITHUB_TOKEN`). Without a token GitHub answers only for public repos, and only 60 times an hour, which
+one waiting issue uses up. With more, the calls run out and a merge can go unseen until the next hour starts, so set a
+token or raise `poll_seconds`. A
 pull request blocks its `in_review` issue, with the reason, when it was closed without a merge, comes from
 another branch, was merged before the plan was approved, or isn't there as far as GitHub tells cabal (a wrong
 number, or a token that can't read the repo). If GitHub can't be reached, nothing changes and cabal looks again.
