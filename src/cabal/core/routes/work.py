@@ -83,6 +83,7 @@ class ReasonRequest(_Body):
 
 class BlockRequest(ReasonRequest):
     on: str = Field(default=store.OPERATOR, min_length=1, max_length=200)
+    agent: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class NoteRequest(_Body):
@@ -238,7 +239,7 @@ async def block_issue(
 ) -> dict[str, Any]:
     claims = _require_operator_claims(request, extract_bearer(authorization))
     async with _store(request) as session:
-        issue = await store.block(session, issue_id, by=_name(claims), reason=req.reason, on=req.on)
+        issue = await store.block(session, issue_id, by=_name(claims, req.agent), reason=req.reason, on=req.on)
         return await _plan_body(session, issue.plan_id)
 
 
