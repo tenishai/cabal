@@ -4,7 +4,7 @@ updated: 2026-12-02
 anchor: src/cabal/core/tools/mcp_proxy.py sha=4623908dbaddc1f2ba1688ddad9834fa73f1d5a1
 anchor: src/cabal/core/persona_factory.py sha=466a077cf4016055624a89187423dd74bcece0ed
 anchor: src/cabal/handlers/__init__.py sha=2e5f64bd92cf389a3ccaffb7bf7c44fdeef49580
-anchor: pyproject.toml sha=b1082e41daf30a0079eab5460e61e78bbd305a89
+anchor: pyproject.toml sha=dd80df5dd58ea4e81b80327dd492c0cde2c0420e
 ---
 # liminal-boundary — cabal ↔ liminal (MCP gateway), three directions
 
