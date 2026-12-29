@@ -898,7 +898,7 @@ class WorkConfig(_Open):
 
     `notify_command` is an argv, run with one JSON object on stdin for each thing
     that newly waits for a person. It is run once for each, or again at the next
-    look if it doesn't exit 0.
+    look if it doesn't exit 0; a stop just after it ran can also run it twice.
     """
 
     poll_seconds: float = Field(default=60.0, gt=0)

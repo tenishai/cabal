@@ -904,7 +904,7 @@ def create_app(
         await notifier.start()
 
         # Plan issues (issue 581): end the claims whose task settled while no one
-        # was looking, now and then every few minutes. After fail_interrupted.
+        # was looking, now and then every `[work] poll_seconds`. After fail_interrupted.
         from cabal.config.identity import ReviewConfig, WorkConfig
         from cabal.core.review_engine import GitHubREST, ReviewEngine
         from cabal.core.work_tasks import Keeper
