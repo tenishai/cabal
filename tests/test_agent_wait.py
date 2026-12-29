@@ -203,19 +203,22 @@ async def test_pages_of_rows_that_cannot_start_do_not_hide_another_agent_s_row(
 
 @pytest.mark.asyncio
 async def test_rows_past_the_wait_bound_fail_on_every_page(
-    gapp: FastAPI, gclient: AsyncClient, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+    sapp: FastAPI, sclient: AsyncClient, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
+    """echo is busy, which has no bound, and its rows fill the first page; tck is down."""
     monkeypatch.setattr(scheduler_module, "_DUE_PAGE", 2)
-    scheduler = gapp.state.scheduler
+    scheduler = sapp.state.scheduler
     await scheduler.stop()
     scheduler._agent_wait = 60
-    await _remote(gapp, "echo")
+    _busy(sapp, "echo")
+    await _remote(sapp, "tck")
     when = datetime.now(UTC) + timedelta(minutes=1)
-    waiting = [await _book(gapp, gclient, when + timedelta(seconds=50)) for _ in range(3)]
-    late = [await _book(gapp, gclient, when) for _ in range(3)]
-    assert await scheduler.tick(now=when + timedelta(seconds=61)) == 0
-    assert {(await _row(gapp, t)).state for t in late} == {"failed"}
-    assert {(await _row(gapp, t)).state for t in waiting} == {"scheduled"}
+    busy = [await _book(sapp, sclient, when) for _ in range(3)]
+    late = [await _book(sapp, sclient, when + timedelta(seconds=1), to="tck") for _ in range(3)]
+    waiting = [await _book(sapp, sclient, when + timedelta(seconds=50), to="tck") for _ in range(3)]
+    assert await scheduler.tick(now=when + timedelta(seconds=62)) == 0
+    assert {(await _row(sapp, t)).state for t in late} == {"failed"}
+    assert {(await _row(sapp, t)).state for t in busy + waiting} == {"scheduled"}
 
 
 @pytest.mark.asyncio
