@@ -22,7 +22,8 @@ timer, and releases those whose task has already settled.
 Declared background work, in the shape cabal issue 260 asks for:
     what: one asyncio task; each pass reads the claimed issues, one GitHub pull
           request per issue that waits for a merge, and what waits for a person
-    started by: the app lifespan, after the interrupted-task sweep; stopped first
+    started by: the app lifespan, after the interrupted-task sweep; stopped right
+          after the Scheduler, before the drain
     reason: a claim nobody ends would hold its issue for ever, and a merge tells
           cabal nothing
 """
