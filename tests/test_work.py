@@ -334,6 +334,36 @@ async def test_dropping_an_issue_blocks_what_needs_it_until_a_person_decides(db)
     assert (await read_plan(db, plan))["state"] == "done"
 
 
+@pytest.mark.parametrize("how", ["drop", "abandon", "replace"])
+async def test_plans_are_taken_oldest_first_whatever_order_their_issues_have(db, monkeypatch, how) -> None:
+    # On Postgres two writers that take two plans in opposite orders wait for each other for ever.
+    first, a = await make(db, issue("x"), issue("y"), approve=False)
+    other, o = await make(db, issue("z"))
+    old, _ = await make(db, issue("p"), issue("q"), issue("w", needs=[a["x"]]))
+    new, _ = await make(db, issue("w", needs=[a["x"]]), issue("v", needs=[a["y"]]))
+    taken: list[str] = []
+    lock = work._lock
+
+    async def noted(session, plan_id):
+        taken.append(plan_id)
+        return await lock(session, plan_id)
+
+    monkeypatch.setattr(work, "_lock", noted)
+    async with open_session(db) as s:
+        if how == "drop":
+            await work.drop(s, a["x"], by="rich", reason="r")
+        elif how == "abandon":
+            await work.abandon(s, first, by="rich", reason="r")
+        else:
+            await work.propose(
+                s, title="P", goal="g", issues=[issue("n", needs=[o["z"]])], by="primus", replaces=first
+            )
+    want = [first, other, old, new] if how == "replace" else [first, old, new]
+    assert list(dict.fromkeys(taken)) == want  # taking one again while it is held waits for no one
+    async with open_session(db) as s:
+        assert [i.state for i in await work.plan_issues(s, old)] == ["open", "open", "blocked"]
+
+
 async def test_work_in_hand_must_be_canceled_before_it_is_dropped(db) -> None:
     plan, ids = await make(db, issue("a"), issue("b"))
     await claim(db, ids["a"], "t1")
