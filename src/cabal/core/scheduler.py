@@ -62,7 +62,7 @@ Declared background work, in the shape cabal issue 260 asks for:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -77,6 +77,8 @@ from cabal.core.models import Conversation, Event
 log = structlog.get_logger(__name__)
 
 SCHEDULED = "scheduled"
+#: How many due rows one read takes. The Scheduler reads on until a row can start.
+_DUE_PAGE = 200
 
 
 def group_members(app_state: Any, group: str) -> list[str] | None:
@@ -120,6 +122,51 @@ async def held_keys(session: AsyncSession) -> set[str]:
         .distinct()
     )
     return {key for (key,) in rows if key}
+
+
+async def _first_of_each_key(session: AsyncSession, now: datetime) -> dict[str, str]:
+    """The first-submitted due row of each key, as key -> task id (issue 535): by
+    created_at, which an answer (issue 145) leaves alone, so an answered task goes
+    before the same-key tasks that queued behind it."""
+    rows = await session.execute(
+        select(Conversation.concurrency_key, Conversation.task_id)
+        .where(
+            Conversation.state == SCHEDULED,
+            Conversation.not_before <= now,
+            Conversation.concurrency_key.is_not(None),
+        )
+        .order_by(Conversation.created_at, Conversation.task_id)
+    )
+    first: dict[str, str] = {}
+    for key, task_id in rows:
+        first.setdefault(key, task_id)
+    return first
+
+
+async def _due_rows(session: AsyncSession, now: datetime) -> AsyncIterator[Conversation]:
+    """Every due row, earliest first, read `_DUE_PAGE` at a time. All of them, because
+    any number may wait for one agent, and a row for another agent can be behind them
+    (issue 583)."""
+    after: tuple[datetime | None, str] | None = None
+    while True:
+        query = select(Conversation).where(Conversation.state == SCHEDULED, Conversation.not_before <= now)
+        if after is not None:
+            start, task_id = after
+            query = query.where(
+                or_(
+                    Conversation.not_before > start,
+                    and_(Conversation.not_before == start, Conversation.task_id > task_id),
+                )
+            )
+        rows = await session.execute(
+            query.order_by(Conversation.not_before, Conversation.task_id).limit(_DUE_PAGE)
+        )
+        page = rows.scalars().all()
+        for row in page:
+            yield row
+        if len(page) < _DUE_PAGE:
+            return
+        after = (page[-1].not_before, page[-1].task_id)
 
 
 async def key_holder(
@@ -402,27 +449,8 @@ class Scheduler:
         serial = serial_agents(self._state)
         down = down or set()
         async with open_session(self._state.sessionmaker) as session:
-            candidates = (
-                await session.execute(
-                    select(Conversation)
-                    .where(Conversation.state == SCHEDULED, Conversation.not_before <= now)
-                    .order_by(Conversation.not_before, Conversation.task_id)
-                    .limit(200)
-                )
-            ).scalars().all()
             held: set[str] = set(claimed_keys or ())
-            # The first-submitted due row of each key (issue 535): by created_at,
-            # which an answer (issue 145) leaves alone, so an answered task goes
-            # before the same-key tasks that queued behind it.
-            first_of_key: dict[str, Conversation] = {}
-            for row in candidates:
-                if row.concurrency_key is None:
-                    continue
-                first = first_of_key.get(row.concurrency_key)
-                if first is None or (_aware(row.created_at), row.task_id) < (
-                    _aware(first.created_at), first.task_id
-                ):
-                    first_of_key[row.concurrency_key] = row
+            first_of_key = await _first_of_each_key(session, now)
             if first_of_key:
                 # Set before the read, not only after the loop: a holder that
                 # ends while this read awaits must still wake the next tick,
@@ -431,14 +459,14 @@ class Scheduler:
                 self._key_waiting = True
                 held |= await held_keys(session)
             skipped_key = False
-            for row in candidates:
+            async for row in _due_rows(session, now):
                 values: dict[str, Any] = {"state": "submitted", "updated_at": datetime.now(UTC)}
                 problem: str | None = None
                 if row.concurrency_key is not None and row.concurrency_key in held:
                     log.debug("schedule.key_held", task_id=row.task_id, key=row.concurrency_key)
                     skipped_key = True
                     continue
-                if row.concurrency_key is not None and first_of_key[row.concurrency_key] is not row:
+                if row.concurrency_key is not None and first_of_key.get(row.concurrency_key, row.task_id) != row.task_id:
                     # An older row with this key goes first, even one passed
                     # over below for a busy agent or group.
                     log.debug("schedule.key_queued", task_id=row.task_id, key=row.concurrency_key)

@@ -33,6 +33,11 @@ Pull requests and issues are in tenishai/cabal.
 - **A run stopped by a pre-pass seat's findings no longer uses up a round** of `[review.rounds] max` or a
   repo's `max_rounds` (issue 577). This applies with either setting, so nothing caps repeated pre-pass stops.
 
+### Fixed
+
+- **Tasks waiting for a down or busy agent no longer stop other agents' tasks from starting** (issue 583). The
+  Scheduler looked only at the 200 earliest due tasks, so 200 that couldn't start hid every later one.
+
 ## [0.9.0] — 2026-12-24
 
 ### Added
