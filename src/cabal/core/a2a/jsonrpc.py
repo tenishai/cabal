@@ -35,6 +35,9 @@ ERROR_DRAINING = -32004
 # and message/stream can't wait for it: retry once that task has ended, or send
 # through A2A v1.0 SendMessage with returnImmediately to queue behind it.
 ERROR_CONCURRENCY_KEY_HELD = -32005
+# The plan issue in the dispatch's `cabal_work_issue` can't be claimed now (issue 581).
+# The message says why; sending the same thing again won't help until that changes.
+ERROR_ISSUE_NOT_CLAIMED = -32006
 
 
 class _Open(BaseModel):

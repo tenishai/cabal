@@ -31,6 +31,7 @@ from cabal.core.a2a.jsonrpc import (
     ERROR_INTERNAL,
     ERROR_INVALID_PARAMS,
     ERROR_INVALID_REQUEST,
+    ERROR_ISSUE_NOT_CLAIMED,
     ERROR_METHOD_NOT_FOUND,
     ERROR_UNAUTHORIZED,
     JSONRPCRequest,
@@ -43,7 +44,7 @@ from cabal.core.a2a.jsonrpc import (
 from cabal.core.a2a.types import Task, TaskStatus
 from cabal.core.a2a.v1_errors import VERSION_NOT_SUPPORTED, a2a_error
 from cabal.core.a2a.version import requested_version
-from cabal.core.broker.bookkeeping import Staged
+from cabal.core.broker.bookkeeping import IssueNotClaimed, Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
@@ -314,7 +315,7 @@ async def _stream_task_events(
     """
     full_text = ""
     if bookkeeper is not None and tree is not None:
-        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget))
+        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget, work_issue=tree.work_issue))
     try:
         async for delta in router_.dispatch_streaming(
             target_agent=agent_name,
@@ -345,6 +346,9 @@ async def _stream_task_events(
         return
     except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
         yield _sse_event("error", {"jsonrpc": "2.0", "id": request_id, "error": {"code": ERROR_CONCURRENCY_KEY_HELD, "message": str(exc), "partial_text": full_text}})
+        return
+    except IssueNotClaimed as exc:  # issue 581
+        yield _sse_event("error", {"jsonrpc": "2.0", "id": request_id, "error": {"code": ERROR_ISSUE_NOT_CLAIMED, "message": str(exc), "partial_text": full_text}})
         return
     except DispatchError as exc:
         yield _sse_event(
@@ -457,7 +461,7 @@ async def _message_send(
 
     bookkeeper = None if tree.empty else request.app.state.bookkeeper
     if bookkeeper is not None:
-        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget))
+        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget, work_issue=tree.work_issue))
     try:
         response = await request.app.state.dispatch_router.dispatch(
             target_agent=agent_name,
@@ -481,6 +485,8 @@ async def _message_send(
         return make_error_response(id=rpc_req.id, code=ERROR_DRAINING, message=str(exc))
     except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
         return make_error_response(id=rpc_req.id, code=ERROR_CONCURRENCY_KEY_HELD, message=str(exc))
+    except IssueNotClaimed as exc:  # issue 581
+        return make_error_response(id=rpc_req.id, code=ERROR_ISSUE_NOT_CLAIMED, message=str(exc))
     except DispatchError as exc:
         return make_error_response(id=rpc_req.id, code=ERROR_INTERNAL, message=str(exc))
     finally:

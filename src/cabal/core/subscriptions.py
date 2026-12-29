@@ -335,6 +335,7 @@ async def settle(
     *,
     depth: int = 0,
     woke: list[str] | None = None,
+    release: Callable[[str], Awaitable[None]] | None = None,
 ) -> int:
     """The one place a task's subscriptions become due (cabal issue 482),
     and its waits are looked at again (cabal issue 483, `core/waits.py`).
@@ -342,7 +343,9 @@ async def settle(
     Call it after any write that may have ended a task's turn; calling it
     again for the same settle changes nothing. Returns how many subscriptions
     it made due, its parent's included. The ids of the waits it fired, its
-    parent's included, are added to `woke`."""
+    parent's included, are added to `woke`. `release` is called for each settled
+    task that was sent to do a plan's issue (cabal issue 581, `work_tasks.py`)
+    before anyone is told the task settled."""
     from cabal.core import waits
 
     fired = await waits.reconcile(sessionmaker, task_id)
@@ -350,12 +353,14 @@ async def settle(
         woke.extend(fired)
     made_due = 0
     parent: str | None = None
+    works = False
     async with open_session(sessionmaker) as session:
         row = await session.get(Conversation, task_id)
         if row is None:
             return 0
         parent = row.parent_task_id
         if await is_settled(session, row):
+            works = row.work_issue_id is not None
             continued = ((row.result_json or {}).get("metadata") or {}).get("cabal_continued_by")
             if row.state == "completed" and isinstance(continued, str) and continued:
                 moved = await _follow_continuation(session, row.task_id, continued)
@@ -378,8 +383,10 @@ async def settle(
             made_due = int(result.rowcount or 0)  # type: ignore[attr-defined]
             if made_due:
                 log.info("push.settled", task_id=task_id, state=row.state, due=made_due)
+    if works and release is not None:
+        await release(task_id)
     if parent and depth < MAX_DEPTH:
-        made_due += await settle(sessionmaker, parent, depth=depth + 1, woke=woke)
+        made_due += await settle(sessionmaker, parent, depth=depth + 1, woke=woke, release=release)
     return made_due
 
 
@@ -547,6 +554,11 @@ class Notifier:
         sessionmaker: async_sessionmaker[AsyncSession] = self._state.sessionmaker
         return sessionmaker
 
+    async def _release(self, task_id: str) -> None:
+        keeper = getattr(self._state, "work_keeper", None)
+        if keeper is not None:
+            await keeper.release(task_id)
+
     # -- lifecycle
 
     async def start(self) -> None:
@@ -609,7 +621,7 @@ class Notifier:
         ended may have been what kept a queued notice's subscriber busy."""
         try:
             woke: list[str] = []
-            await settle(self._sessionmaker, task_id, woke=woke)
+            await settle(self._sessionmaker, task_id, woke=woke, release=self._release)
             self._wake_scheduler(woke)
             await self.deliver_due()
         except Exception as exc:  # noqa: BLE001 -- the next startup sweep settles it
@@ -618,7 +630,7 @@ class Notifier:
     async def settled(self, task_id: str) -> int:
         """Settle `task_id` and deliver what became due."""
         woke: list[str] = []
-        due = await settle(self._sessionmaker, task_id, woke=woke)
+        due = await settle(self._sessionmaker, task_id, woke=woke, release=self._release)
         self._wake_scheduler(woke)
         if due:
             await self.deliver_due()
@@ -672,7 +684,7 @@ class Notifier:
             ).scalars().all()
         woke: list[str] = []
         for task_id in task_ids:
-            await settle(self._sessionmaker, task_id, woke=woke)
+            await settle(self._sessionmaker, task_id, woke=woke, release=self._release)
         self._wake_scheduler(woke)
 
     async def deliver_due(self) -> int:

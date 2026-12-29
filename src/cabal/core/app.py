@@ -903,6 +903,14 @@ def create_app(
         await notifier.sweep()
         await notifier.start()
 
+        # Plan issues (issue 581): end the claims whose task settled while no one
+        # was looking, now and then every few minutes. After fail_interrupted.
+        from cabal.core.work_tasks import Keeper
+
+        metered = set(identity.meter.agents) if identity is not None and identity.meter.enabled else set()
+        _app.state.work_keeper = Keeper(sessionmaker, metered=metered.__contains__)
+        await _app.state.work_keeper.start()
+
         # The review engine (issue 399): only when [review] enabled is set.
         review_cfg = identity.review if identity is not None else None
         _app.state.review_config = review_cfg
@@ -949,6 +957,7 @@ def create_app(
             yield
         finally:
             await scheduler.stop()  # before the drain, so nothing new starts under it
+            await _app.state.work_keeper.stop()
             if _app.state.review_engine is not None:
                 await _app.state.review_engine.stop()
             if review_github is not None:

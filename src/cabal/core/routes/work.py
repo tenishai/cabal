@@ -145,7 +145,8 @@ async def propose_plan(
         if req.replaces is not None and "operator" not in (claims.get("cabal_scope") or []):
             old = await store.get_plan(session, req.replaces)
             if old.proposed_by != by:
-                raise HTTPException(403, detail="only the operator can replace another planner's plan")
+                raise HTTPException(403, detail=f"this plan was proposed by {old.proposed_by}, and you are {by}; "
+                                    "only the operator can replace it for you")
         plan = await store.propose(
             session, title=req.title, goal=req.goal, issues=issues, by=by, replaces=req.replaces
         )

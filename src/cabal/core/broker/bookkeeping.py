@@ -24,6 +24,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cabal.core import work
 from cabal.core.a2a.codes import CabalReason, make_status
 from cabal.core.a2a.types import Task
 from cabal.core.bulletin.store import AgentRow
@@ -47,12 +48,19 @@ class Staged:
     """What a dispatch's `conversations` row is written with besides the task
     (cabal issue 482): the task it was dispatched from inside of, and the
     caller's push subscription. `push` is a `subscriptions.Requested`.
-    `root_budget` is an operator's token budget for the task's tree (issue 533)."""
+    `root_budget` is an operator's token budget for the task's tree (issue 533).
+    `work_issue` is the plan issue the task claims (issue 581)."""
 
     parent_task_id: str | None = None
     root_budget: int | None = None
     push: Any = None
     claims: dict[str, Any] | None = None
+    work_issue: str | None = None
+
+
+class IssueNotClaimed(RuntimeError):
+    """The task's `cabal_work_issue` can't be claimed now (issue 581). Nothing was
+    written, the task's row included; the message says why."""
 
 
 class Bookkeeper:
@@ -108,6 +116,17 @@ class Bookkeeper:
             await subscriptions.subscribe(
                 session, task_id=task_id, req=staged.push, claims=staged.claims or {}
             )
+        if staged.work_issue is not None:
+            row = await session.get(Conversation, task_id)
+            assert row is not None
+            row.work_issue_id = staged.work_issue
+            owner = f"group:{row.target_group}" if row.target_group else row.target_agent
+            try:
+                await work.claim(
+                    session, staged.work_issue, task_id=task_id, owner=owner, by=row.caller_agent or "cabal"
+                )
+            except (work.NotFound, work.Refused) as exc:
+                raise IssueNotClaimed(f"the issue wasn't claimed, so no task was sent: {exc.args[0]}") from exc
 
     def _end_reason(self, task_id: str) -> CabalReason | None:
         for ask in self.end_reason:
@@ -252,6 +271,7 @@ class Bookkeeper:
                 )
             )
             await self._write_staged(session, task.id)
+            await work.hand_over(session, task.metadata.get("cabal_continues"), task.id)
         # A group task is addressed through a member, but runs on whichever member
         # is idle when it starts (schedule.started names that one), so log the group.
         log.info(

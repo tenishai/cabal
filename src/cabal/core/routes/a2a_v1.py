@@ -107,7 +107,7 @@ from cabal.core.a2a.v1_errors import (
 )
 from cabal.core.a2a.version import is_v1, requested_version
 from cabal.core.auth.keys import load_active_signing_key
-from cabal.core.broker.bookkeeping import Staged
+from cabal.core.broker.bookkeeping import IssueNotClaimed, Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
@@ -565,12 +565,12 @@ async def _send_message(
     # The child link and the subscription are written with the task's row, in
     # its transaction (issue 482): a dispatch refused before the row is
     # written stores neither, and the run's end always finds them.
-    staged = parent is not None or push is not None or tree.root_budget is not None
+    staged = parent is not None or push is not None or not tree.empty
     bookkeeper = request.app.state.bookkeeper if staged else None
     if bookkeeper is not None:
         bookkeeper.stage(
             task.id,
-            Staged(parent_task_id=parent, push=push, claims=verified, root_budget=tree.root_budget),
+            Staged(parent_task_id=parent, push=push, claims=verified, root_budget=tree.root_budget, work_issue=tree.work_issue),
         )
     try:
         try:
@@ -626,7 +626,7 @@ async def _send_message(
         raise forbidden(str(exc)) from exc
     except DrainingError as exc:  # before DispatchError too (issue 405)
         return _error(request_id, a2a_error(UNSUPPORTED_OPERATION, message=str(exc)))
-    except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
+    except (ConcurrencyKeyHeld, IssueNotClaimed) as exc:  # before DispatchError too (issues 535, 581)
         return _error(request_id, a2a_error(UNSUPPORTED_OPERATION, message=str(exc)))
     except DispatchError as exc:
         return _error(request_id, jsonrpc_error(INTERNAL_ERROR, str(exc)))

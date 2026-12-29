@@ -36,10 +36,17 @@ from pathlib import PurePosixPath
 from typing import Any
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cabal.core.models import WorkEvent, WorkIssue, WorkIssueLink, WorkPlan
+from cabal.core.models import (
+    Conversation,
+    MeterSpend,
+    WorkEvent,
+    WorkIssue,
+    WorkIssueLink,
+    WorkPlan,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -173,11 +180,26 @@ async def list_plans(session: AsyncSession, *, state: str | None = None, limit: 
 
 async def view(session: AsyncSession, plan: WorkPlan) -> dict[str, Any]:
     """A plan as JSON with its issues. Each issue also carries `needs`, what it is
-    `waiting_on` now, and whether it is `ready` to be claimed."""
+    `waiting_on` now, whether it is `ready` to be claimed, `failures` (why each try
+    that counts against it failed) and `tokens` (what its own tasks have spent, as
+    far as the meter saw)."""
     issues = await plan_issues(session, plan.id)
     links = await plan_links(session, plan.id)
     needed = select(WorkIssue.id, WorkIssue.state).where(WorkIssue.id.in_({link.needs_id for link in links}))
     states = {row.id: row.state for row in await session.execute(needed)}
+    failures: dict[str, list[str]] = defaultdict(list)
+    for item in await history(session, plan.id):
+        if item.issue_id and item.event_type == "unblocked":
+            failures[item.issue_id].clear()  # its tries started again from zero
+        elif item.issue_id and item.detail.get("outcome") == FAILED:
+            failures[item.issue_id].append(item.detail["reason"])
+    spent = await session.execute(
+        select(Conversation.work_issue_id, func.sum(MeterSpend.input_tokens + MeterSpend.output_tokens))
+        .join(MeterSpend, MeterSpend.task_id == Conversation.task_id)
+        .where(Conversation.work_issue_id.in_({i.id for i in issues}))
+        .group_by(Conversation.work_issue_id)
+    )
+    tokens = {row[0]: int(row[1]) for row in spent}
     body = to_dict(plan)
     body["issues"] = []
     for issue in issues:
@@ -187,6 +209,8 @@ async def view(session: AsyncSession, plan: WorkPlan) -> dict[str, Any]:
             **to_dict(issue),
             "needs": [link.needs_id for link in mine],
             "waiting_on": waiting,
+            "failures": failures[issue.id],
+            "tokens": tokens.get(issue.id, 0),
             "ready": plan.state == "approved" and plan.paused_reason is None and issue.state == "open" and not waiting,
         })
     return body
@@ -617,6 +641,27 @@ async def claim(session: AsyncSession, issue_id: str, *, task_id: str, owner: st
         state="claimed", owner=owner, task_id=task_id,
     )
     return issue
+
+
+async def hand_over(session: AsyncSession, from_task: str | None, to_task: str) -> None:
+    """Give the claim `from_task` holds, if any, to the task that continues it. Call
+    it in the transaction that writes `to_task`'s row."""
+    if from_task is None:
+        return
+    found = await session.execute(select(WorkIssue.id).where(WorkIssue.task_id == from_task))
+    issue_id = found.scalar_one_or_none()
+    if issue_id is None:
+        return
+    _, issue = await _lock_issue(session, issue_id)
+    if issue.task_id != from_task:
+        return
+    await session.flush()
+    await session.execute(
+        update(Conversation).where(Conversation.task_id == to_task).values(work_issue_id=issue_id)
+    )
+    await _move(
+        session, issue, "handed_over", "cabal", allowed={"claimed"}, detail={"from": from_task}, task_id=to_task
+    )
 
 
 async def release(session: AsyncSession, task_id: str, *, outcome: str, reason: str, by: str) -> WorkIssue | None:

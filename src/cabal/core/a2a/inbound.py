@@ -45,7 +45,10 @@ CALLER_DECLARED = frozenset({"cabal_delegation_depth", "cabal_trace_id", "cabal_
 #: dispatcher (`ergon run`, ergon's ledger) holds an operator token and uses them to keep
 #: every task of a run in one tree with one budget.
 #: `cabal_concurrency_key` (issue 535) lets one run hold one live task per piece of work.
-OPERATOR_DECLARED = frozenset({"cabal_parent_task", "cabal_root_budget", "cabal_concurrency_key"})
+#: `cabal_work_issue` (issue 581) claims that plan issue for the task.
+OPERATOR_DECLARED = frozenset(
+    {"cabal_parent_task", "cabal_root_budget", "cabal_concurrency_key", "cabal_work_issue"}
+)
 
 #: Longest `cabal_concurrency_key` accepted: a repo and PR number fit many times over.
 CONCURRENCY_KEY_MAX = 200
@@ -72,8 +75,8 @@ def inbound_metadata(metadata: dict[str, Any] | None, *, operator: bool = False)
 
 
 class TreeRefused(ValueError):
-    """An operator's `cabal_parent_task`, `cabal_root_budget` or `cabal_concurrency_key`
-    can't be honoured. The door answers it as a bad request, in its own wire form."""
+    """An operator's `cabal_parent_task`, `cabal_root_budget`, `cabal_concurrency_key` or
+    `cabal_work_issue` can't be honoured. The door answers it as a bad request, in its own wire form."""
 
 
 @dataclass(frozen=True)
@@ -82,16 +85,18 @@ class Tree:
     recorded under (`conversations.parent_task_id`), and the budget it gets as a root
     (`conversations.root_budget`). `concurrency_key` (issue 535) is checked here with
     them; it stays in the task's metadata, which is where the router and the
-    Bookkeeper read it, so it needs no staging."""
+    Bookkeeper read it, so it needs no staging. `work_issue` (issue 581) is only checked
+    for shape here: whether it can be claimed is decided as the task's row is written."""
 
     parent: str | None = None
     root_budget: int | None = None
     concurrency_key: str | None = None
+    work_issue: str | None = None
 
     @property
     def empty(self) -> bool:
         """Nothing to stage on the task's row (`Bookkeeper.stage`)."""
-        return self.parent is None and self.root_budget is None
+        return self.parent is None and self.root_budget is None and self.work_issue is None
 
 
 async def operator_tree(
@@ -128,4 +133,7 @@ async def operator_tree(
             raise TreeRefused("cabal_root_budget must be a positive integer (input + output tokens)")
         if parent is not None:
             raise TreeRefused("cabal_root_budget is for a root task; this one has cabal_parent_task")
-    return Tree(parent=parent, root_budget=budget, concurrency_key=key)
+    issue = metadata.get("cabal_work_issue")
+    if issue is not None and (not isinstance(issue, str) or not issue.strip()):
+        raise TreeRefused("cabal_work_issue must be the id of a plan's issue")
+    return Tree(parent=parent, root_budget=budget, concurrency_key=key, work_issue=issue)
