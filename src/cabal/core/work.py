@@ -583,7 +583,7 @@ async def drop(session: AsyncSession, issue_id: str, *, by: str, reason: str) ->
     plan, issue = await _lock_issue(session, issue_id)
     if issue.state == "claimed":
         raise Refused(f"task {issue.task_id} is still working on it; cancel it first")
-    # A plan can only need an issue that was there first, so these are newer than this one.
+    # A plan can only need an issue that was there first, so any other plan here is newer than this one.
     await _lock_oldest_first(session, await _plans_waiting_on(session, [issue_id]))
     await _drop(session, issue, by, reason)
     await _settle_plan(session, plan, by)
