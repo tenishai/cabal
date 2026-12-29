@@ -10,7 +10,7 @@ Pull requests and issues are in tenishai/cabal.
 
 - **Tables for a plan that outlives one run** (issue 581, first part): `work_plans`, `work_issues`,
   `work_issue_links` and `work_events`, with the rules for proposing, approving, claiming, releasing and
-  closing in `core/work.py`. The upgrade only adds tables.
+  closing in `core/work.py`.
 - **`cbl work` and `/work`: propose, approve and follow a plan** (issue 581): an operator can do everything; a token
   with the new `work-propose` scope can propose and read. See `docs/work-plans.md`.
 - **Sending a task can claim a plan's issue** (issue 581): an operator sets `cabal_work_issue` in the dispatch's
@@ -19,6 +19,10 @@ Pull requests and issues are in tenishai/cabal.
 - **A merged pull request finishes its issue, and you are told once what waits for you** (issue 581): cabal asks GitHub
   about each issue's pull request every minute. `cbl work show` says who acts next on each issue. A new `[work]` section
   has `poll_seconds` and `notify_command`.
+  sends nothing. The issue is let go when the task settles.
+- **Database migration: the schema moves from `a5c09e7d3f12` to `f3a8d1c6b742`, in two steps.** cabal applies them when it
+  starts, so back up the database first. They add those four tables, the triggers that keep `work_events` append-only, and
+  an empty column, `conversations.work_issue_id` (issue 581); no existing value changes.
 - **`[review] prepass_findings = "collect"` runs every seat even when a pre-pass seat finds something wrong**
   (issue 577), so an author gets every finding in one run. The run ends `changes` if a finding is about
   behaviour, whatever the reviewer ruled; wording findings are named in its reason and don't block. A seat
