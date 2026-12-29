@@ -169,8 +169,9 @@ update, if the PR's diff is unchanged (`docs/review-base-update.md`). Its keys, 
 checks made on a label, are in `identity.toml.example`. `[[review.on]]` rules turn a run's
 end into a dispatch (a fix round, say) and `cbl review stop` holds them (`docs/review-rules.md`).
 
-By default a run ends at the first seat that reports something wrong. `prepass_findings = "collect"` under
-`[review]` runs every seat, so one round shows everything they found (`docs/review-rounds.md`).
+By default a run ends at the first pre-pass seat that reports something wrong. `prepass_findings = "collect"`
+under `[review]` runs every seat, so one round shows everything they found. A finding about behaviour still
+blocks the run, even when the reviewer approves (`docs/review-rounds.md`).
 
 ### Plans
 
@@ -178,8 +179,9 @@ A plan is a goal split into issues, kept in cabal's database, so it outlives the
 Reach for one when the work needs several pull requests, or when the operator wants to read the breakdown
 before anything starts. For a single task, `cbl dispatch` is enough.
 
-- **An agent may propose, and only the operator approves.** `cbl work propose` stores a plan and starts
-  nothing. Show the operator the full text and stop there: never run `cbl work approve` for them.
+- **An agent with a `work-propose` token may propose, and only the operator approves.** `cbl work propose`
+  stores a plan and starts nothing. Show the operator the full text and stop there: never run `cbl work approve`
+  for them.
 - **Sending a task claims its issue.** Give `cbl dispatch --detach` the option
   `--metadata '{"cabal_work_issue": "<issue>"}'`, with an operator token. Two tasks can't hold the same issue.
 - **An issue is done** when its pull request merges, or when its check is reported to have passed. After three
