@@ -20,10 +20,11 @@ spec:
     spec:
       containers:
         - name: litellm
-          # Pinned by digest (issue #383): v1.104.2, the same version as the Python
-          # pin in pyproject.toml, built 2026-10-08, before the 2026-10-21 compromise.
-          # A bump is a reviewed change to this line.
-          image: ghcr.io/berriai/litellm:v1.104.2@sha256:3d88bd757134a00e8c00237b85a021ab1f6d54abb9c1df750f411dbe7256a500
+          # Pinned by digest (issues #383, #481): v1.108.33, the same version as the
+          # Python pin in pyproject.toml. Published 2026-12-18 by LiteLLM's post-incident
+          # release workflow; verify with keyless cosign (RELEASING.md). A bump is a
+          # reviewed change to this line.
+          image: ghcr.io/berriai/litellm:v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c
           imagePullPolicy: IfNotPresent
           args:
             - "--config"

@@ -40,8 +40,12 @@ dependencies = [
     # Pinned exactly after litellm 1.107.0 shipped a credential stealer on PyPI
     # (2026-10-21; 1.82.7/1.82.8 in March): an open lower bound lets any rebuild
     # take whatever is newest that hour. The LiteLLM Proxy image in
-    # docker-compose.yml and k8s/litellm.yaml is pinned by digest to the same version.
-    "litellm==1.104.2",
+    # docker-compose.yml and k8s/litellm.yaml is pinned by digest to the same version
+    # (tests/test_litellm_pin.py). 1.108.33 (issue #481) fixes LiteLLM's advisories
+    # of 2026-12-18. It came through LiteLLM's new release workflow: the wheel carries
+    # a PyPI attestation from BerriAI/project-releaser, the image a keyless cosign
+    # signature.
+    "litellm==1.108.33",
     # techne + liminal are optional extras (see [project.optional-dependencies]
     # below: `mcp`, `memory`, `full`). Both are on PyPI; `requirements-sources.txt`
     # pins the git tags this checkout is meant to run with, for clean-machine

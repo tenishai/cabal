@@ -6,6 +6,14 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Upgrading
+
+- **litellm moves from 1.104.2 to 1.108.33, in the Python pin and in the LiteLLM Proxy image** (issue 481). Reinstall
+  to pick it up. **If you run the proxy, update it now**: LiteLLM's advisories of 2026-12-18 say versions before
+  1.108.21 let someone without a key become the proxy's admin (GHSA-pr9m-xfj5-j534), and versions before 1.108.33 let
+  anyone with a key read the proxy's secrets (GHSA-6g5v-v6mm-qqfv). The image is pinned by digest, and
+  `scripts/check-litellm-release.sh` checks that a release's files and image come from LiteLLM's own release workflow.
+
 ### Added
 
 - **Tables for a plan that outlives one run** (issue 581, first part): `work_plans`, `work_issues`,
