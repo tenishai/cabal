@@ -4,12 +4,15 @@ A plan is proposed, then a person approves it, then its issues are claimed by
 tasks until none is left. This module holds the rules; it doesn't decide who
 may call what (the routes do) and it starts no task.
 
-Every write goes the same way:
+Every write to a plan or issue that exists goes the same way (`propose` adds new
+rows, and takes the turn of each plan those rows need an issue from):
 
 1. `_lock` updates the plan's row, so writers of one plan take turns: SQLite
    takes its write lock there, Postgres the row's. What is read after that
    can't change before the commit. (An issue in another plan can only matter
-   once it is `done` or `dropped`, and neither state is ever left.)
+   once it is `done` or `dropped`, and neither state is ever left.) A write that
+   needs the turn of several plans takes them oldest first (`_lock_oldest_first`),
+   so two of them can't wait for each other.
 2. `_move` changes the row only from the states the caller allows, and adds a
    `work_events` row with the same values, in the same transaction.
 
@@ -310,6 +313,24 @@ async def _lock_issue(session: AsyncSession, issue_id: str) -> tuple[WorkPlan, W
     return plan, await get_issue(session, issue_id)
 
 
+async def _lock_oldest_first(session: AsyncSession, plan_ids: Iterable[str]) -> None:
+    rows = await session.execute(
+        select(WorkPlan.id).where(WorkPlan.id.in_(set(plan_ids))).order_by(WorkPlan.created_at, WorkPlan.id)
+    )
+    for plan_id in rows.scalars().all():
+        await _lock(session, plan_id)
+
+
+async def _plans_waiting_on(session: AsyncSession, issue_ids: Iterable[str]) -> set[str]:
+    """The plans with an issue that needs one of these. Dropping one can block an issue there."""
+    rows = await session.execute(
+        select(WorkIssue.plan_id)
+        .join(WorkIssueLink, WorkIssueLink.issue_id == WorkIssue.id)
+        .where(WorkIssueLink.needs_id.in_(set(issue_ids)), WorkIssueLink.waived.is_(False))
+    )
+    return set(rows.scalars())
+
+
 def _event(
     session: AsyncSession,
     row: WorkPlan | WorkIssue,
@@ -496,17 +517,16 @@ async def propose(
         rows[key] = _check_issue(new)
         needed[key] = set(_strings(new.needs, f"issue {key!r}: needs"))
     # An issue this plan needs in another one can't be dropped until this commits.
-    # Oldest plan first, the order `_drop` takes them in.
     known = await session.execute(
-        select(WorkIssue.plan_id)
-        .join(WorkPlan, WorkPlan.id == WorkIssue.plan_id)
-        .where(WorkIssue.id.in_(set().union(*needed.values()) - set(rows)))
-        .order_by(WorkPlan.created_at, WorkPlan.id)
+        select(WorkIssue.plan_id).where(WorkIssue.id.in_(set().union(*needed.values()) - set(rows)))
     )
-    for plan_id in dict.fromkeys(known.scalars()):
-        await _lock(session, plan_id)
+    turns = set(known.scalars())
     if replaces is not None:
-        old = await _lock(session, replaces)
+        replaced = [i.id for i in await plan_issues(session, replaces)]
+        turns |= {replaces} | await _plans_waiting_on(session, replaced)
+    await _lock_oldest_first(session, turns)
+    if replaces is not None:
+        old = await get_plan(session, replaces)
         if old.state != "proposed":
             raise Refused(f"plan {replaces} is {old.state}; only a proposed plan can be replaced")
         await _abandon(session, old, by, f"replaced by a new proposal from {by}")
@@ -593,6 +613,8 @@ async def abandon(session: AsyncSession, plan_id: str, *, by: str, reason: str) 
     plan = await _lock(session, plan_id)
     if plan.state not in ("proposed", "approved"):
         raise Refused(f"the plan is already {plan.state}")
+    waiting = await _plans_waiting_on(session, [i.id for i in await plan_issues(session, plan_id)])
+    await _lock_oldest_first(session, waiting)
     await _abandon(session, plan, by, reason)
     return plan
 
@@ -600,6 +622,7 @@ async def abandon(session: AsyncSession, plan_id: str, *, by: str, reason: str) 
 async def _drop(
     session: AsyncSession, issue: WorkIssue, by: str, reason: str, *, whole_plan: bool = False
 ) -> None:
+    """The caller has the turn of this plan and of every plan that waits for the issue."""
     await _move(
         session, issue, "dropped", by, allowed={"open", "in_review", "blocked"}, detail={"reason": reason},
         state="dropped", blocked_reason=None, blocked_on=None,
@@ -612,13 +635,8 @@ async def _drop(
         .order_by(WorkIssue.position)
     )
     for waiting in result.scalars().all():
-        if waiting.plan_id == issue.plan_id:
-            if whole_plan:
-                continue  # it is being dropped too
-        else:
-            # A link only points at an issue that was there first, so plans are
-            # always locked oldest first and two drops can't wait for each other.
-            await _lock(session, waiting.plan_id)
+        if whole_plan and waiting.plan_id == issue.plan_id:
+            continue  # it is being dropped too
         waiting = await get_issue(session, waiting.id)
         if waiting.state == "open":
             await block(
@@ -632,6 +650,8 @@ async def drop(session: AsyncSession, issue_id: str, *, by: str, reason: str) ->
     plan, issue = await _lock_issue(session, issue_id)
     if issue.state == "claimed":
         raise Refused(f"task {issue.task_id} is still working on it; cancel it first")
+    # A plan can only need an issue that was there first, so these are newer than this one.
+    await _lock_oldest_first(session, await _plans_waiting_on(session, [issue_id]))
     await _drop(session, issue, by, reason)
     await _settle_plan(session, plan, by)
     return issue
