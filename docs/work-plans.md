@@ -151,7 +151,7 @@ stdin. If it doesn't exit 0 it runs again at the next look.
 | Caller | May |
 |---|---|
 | Operator token | Everything here |
-| `work-propose` token | Propose, read, and replace its own proposals |
+| `work-propose` token | Propose, read, and replace a proposal it made, naming the same `agent` (or none) as the first time |
 | Any other token | Nothing |
 
 Make a planner's token with `cbl token mint-service --sub service:my-planner --scope work-propose`.
