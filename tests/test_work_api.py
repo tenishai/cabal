@@ -100,7 +100,9 @@ async def test_a_persons_decisions(app: FastAPI, client: AsyncClient) -> None:
     assert [i["state"] for i in dropped.json()["plan"]["issues"]] == ["dropped", "blocked"]
     freed = await client.post(f"/work/issues/{second}/unblock", json={"note": "alone is fine"}, headers=auth)
     assert (freed.json()["plan"]["issues"][1]["state"], freed.json()["plan"]["issues"][1]["waiting_on"]) == ("open", [])
-    held = await client.post(f"/work/issues/{second}/block", json={"reason": "wait", "on": "kyle"}, headers=auth)
+    held = await client.post(f"/work/issues/{second}/block", json={"reason": "wait", "on": "kyle", "agent": "primus"}, headers=auth)
+    events = (await client.get(f"/work/plans/{plan['id']}/events", headers=auth)).json()["events"]
+    assert events[-1]["actor"].startswith("primus (for operator")
     assert held.json()["plan"]["issues"][1]["blocked_on"] == "kyle"
     assert (await client.post(f"/work/plans/{plan['id']}/resume", json={}, headers=auth)).status_code == 409
     gone = await client.post(f"/work/plans/{plan['id']}/abandon", json={"reason": "no"}, headers=auth)
