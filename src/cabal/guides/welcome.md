@@ -56,6 +56,7 @@ There are two kinds, and they live in different places.
 | Send work to whichever member of a group is free | `[groups]` in identity.toml names the members in order; `cbl dispatch --detach group:<name> "text"` starts it on the first member with nothing running, and it waits as `scheduled` while all are busy |
 | Answer a task that stopped with questions | `cbl task <id> --answer "text"` (state `input-required`) puts it back in the queue; a group task goes to the next idle member, any other to the agent that asked |
 | Have a pull request reviewed, and merged once a reviewer posts an approval | `cbl review start <owner/repo> <pr> --sha <sha>`, or label the PR `ready-for-review` in a repo under `[review.repos]`; `cbl review list`, `show`, `cancel` follow it, and `retry` queues a failed run again. Needs `[review] enabled = true`; `merge = true` on a repo adds the merge gate |
+| Split a goal into issues, approve them once, and have agents work through them | `cbl work propose plan.json`, `cbl work show <plan> --full`, then the operator runs `cbl work approve <plan>` in a terminal; see "Plans" below |
 | Talk to a persona | `cbl chat <agent>`, or the terminal UI `cabal` (boots its own in-process app) |
 | See who is registered | `cbl status`, which also shows live Claude Code sessions that run the presence hook |
 | Watch events as they happen | `cbl tail` |
@@ -167,6 +168,29 @@ runs approved by a posted APPROVED review merged, pinned to the reviewed commit,
 update, if the PR's diff is unchanged (`docs/review-base-update.md`). Its keys, and the
 checks made on a label, are in `identity.toml.example`. `[[review.on]]` rules turn a run's
 end into a dispatch (a fix round, say) and `cbl review stop` holds them (`docs/review-rules.md`).
+
+By default a run ends at the first pre-pass seat that reports something wrong. `prepass_findings = "collect"`
+under `[review]` runs every seat, so one round shows everything they found. A finding about behaviour still
+blocks the run, even when the reviewer approves (`docs/review-rounds.md`).
+
+### Plans
+
+A plan is a goal split into issues, kept in cabal's database, so it outlives the task or run that made it.
+Reach for one when the work needs several pull requests, or when the operator wants to read the breakdown
+before anything starts. For a single task, `cbl dispatch` is enough.
+
+- **An agent with a `work-propose` token may propose, and only the operator approves.** `cbl work propose`
+  stores a plan and starts nothing. Show the operator the full text and stop there: never run `cbl work approve`
+  for them.
+- **Sending a task claims its issue.** Give `cbl dispatch --detach` the option
+  `--metadata '{"cabal_work_issue": "<issue>"}'`, with an operator token. Two tasks can't hold the same issue.
+- **An issue is done** when its pull request merges, or when its check is reported to have passed. After three
+  failed tries it is blocked until someone acts.
+- **`cbl work show <plan>` says who acts next** on each issue, and why. `cbl work unblock` and `cbl work drop`
+  settle a blocked issue, `cbl work resume` restarts a paused plan, and `cbl work history` shows who did what.
+
+cabal keeps the plan and the rules; it doesn't pick the next issue itself. ergon's `ergon run --plan` does that.
+The plan file's format and every rule are in `docs/work-plans.md`.
 
 ### Singleton vs primus
 

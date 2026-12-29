@@ -6,6 +6,11 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
+### Fixed
+
+- `cbl guide welcome` covers plans (`cbl work`) and `prepass_findings = "collect"`. Both came in 0.10.0, and its
+  guide left them out.
+
 ## [0.10.0] — 2026-12-29
 
 ### Upgrading
