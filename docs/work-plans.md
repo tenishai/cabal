@@ -107,7 +107,7 @@ output tokens, as far as the meter saw. Tasks they started in turn aren't includ
 | Caller | May |
 |---|---|
 | Operator token | Everything here |
-| `work-propose` token | Propose, read, and replace its own proposals |
+| `work-propose` token | Propose, read, and replace a proposal it made, naming the same `agent` (or none) as the first time |
 | Any other token | Nothing |
 
 Make a planner's token with `cbl token mint-service --sub service:my-planner --scope work-propose`.
