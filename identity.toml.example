@@ -464,3 +464,10 @@ max_tokens = 16384
 #                                # (docs/review-merge-checks.md)
 # [review.repos."tenishai/cabal"]
 # seats = ["prudence"]           # this repo's seats; unset: seats_default
+
+# Plans that outlive one run (issue 581, docs/work-plans.md). cabal looks this often for
+# merged pull requests, and runs notify_command, with JSON on stdin, once for each thing
+# that waits for a person.
+# [work]
+# poll_seconds = 60
+# notify_command = ["/usr/local/bin/tell-me"]

@@ -50,8 +50,6 @@ def _print_plan(plan: dict[str, Any], *, full: bool) -> None:
         _say(f"\n  {i['position']}. {i['title']}  [{state}]  {i['id']}")
         if i["needs"]:
             _say(f"    needs: {', '.join(number.get(n, n) for n in i['needs'])}")
-        if i["task_id"]:
-            _say(f"    task {i['task_id']} ({i['owner']})")
         if i["pr"]:
             _say(f"    pull request {i['repo']}#{i['pr']}")
         if i["failed_tries"]:
@@ -60,8 +58,9 @@ def _print_plan(plan: dict[str, Any], *, full: bool) -> None:
                 _say(f"      - {why.splitlines()[0][:200]}")
         if i["tokens"]:
             _say(f"    spent: {i['tokens']:,} tokens")
-        if i["blocked_on"]:
-            _say(f"    ! waiting for {i['blocked_on']}: {i['blocked_reason']}")
+        if i["next"]:
+            mark = "! " if i["next"]["who"] == "operator" else ""
+            _say(f"    {mark}next: {i['next']['who']}, {i['next']['why']}")
         if not full:
             continue
         _say(f"    brief:\n{_indent(i['brief'])}")

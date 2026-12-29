@@ -32,6 +32,7 @@ KNOWN_TOP_LEVEL = {
     "cabal",
     "groups",
     "meter",
+    "work",
     "notify",
     "review",
     "personas",
@@ -888,6 +889,22 @@ class NotifyConfig(_Open):
         return value
 
 
+class WorkConfig(_Open):
+    """Plans that outlive one run (cabal issue 581): `[work]`.
+
+    Every `poll_seconds` cabal looks for issues whose pull request was merged,
+    claims whose task ended unseen, and things that wait for a person. GitHub is
+    read with `[review] github_api` and `github_token_env`.
+
+    `notify_command` is an argv, run with one JSON object on stdin for each thing
+    that newly waits for a person. It is run once for each, or again at the next
+    look if it doesn't exit 0; a stop just after it ran can also run it twice.
+    """
+
+    poll_seconds: float = Field(default=60.0, gt=0)
+    notify_command: list[str] = Field(default_factory=list)
+
+
 class IdentityConfig(_Open):
     cabal: CabalConfig = Field(default_factory=CabalConfig)
     personas: dict[str, PersonaConfig] = Field(default_factory=dict)
@@ -904,6 +921,7 @@ class IdentityConfig(_Open):
     groups: dict[str, list[str]] = Field(default_factory=dict)
     meter: MeterConfig = Field(default_factory=MeterConfig)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
+    work: WorkConfig = Field(default_factory=WorkConfig)
 
 
 def load_identity(path: str | Path) -> IdentityConfig:
