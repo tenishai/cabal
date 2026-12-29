@@ -10,6 +10,12 @@ Pull requests and issues are in tenishai/cabal.
 
 - **Tables for a plan that outlives one run** (issue 581, first part): `work_plans`, `work_issues`,
   `work_issue_links` and `work_events`, with the rules for proposing, approving, claiming, releasing and
+  closing in `core/work.py`.
+- **`cbl work` and `/work`: propose, approve and follow a plan** (issue 581): an operator can do everything; a token
+  with the new `work-propose` scope can propose and read. No task claims an issue yet. See `docs/work-plans.md`.
+- **Database migration: the schema moves from `a5c09e7d3f12` to `e2b7c4d9a631`.** cabal applies it when it starts, so back up
+  the database first. It adds those four tables and the triggers that keep `work_events` append-only (issue 581); no
+  existing value changes.
   closing in `core/work.py`. Nothing reads or writes them yet; the API comes next. The upgrade only adds tables.
 - **`[review] prepass_findings = "collect"` runs every seat even when a pre-pass seat finds something wrong**
   (issue 577), so an author gets every finding in one run. The run ends `changes` if a finding is about

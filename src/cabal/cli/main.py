@@ -25,6 +25,7 @@ import typer
 
 from cabal import __version__
 from cabal.cli import client as api
+from cabal.cli.work import work_app
 
 app = typer.Typer(
     name="cbl",
@@ -1292,6 +1293,7 @@ def review_resume_cmd(
 
 
 app.add_typer(review_app, name="review")
+app.add_typer(work_app, name="work")
 
 
 conv_app = typer.Typer(help="Browse past Task conversations.")

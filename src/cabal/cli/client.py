@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -699,6 +700,31 @@ def review_retry(*, token: str, repo: str, pr: int) -> dict[str, Any]:
     """POST /reviews/retry (cabal issue 505): queue the PR's newest run again
     if it failed."""
     return _admin_json("POST", "/reviews/retry", token=token, json={"repo": repo, "pr": pr})
+
+
+def work_propose(*, token: str, plan: dict[str, Any]) -> dict[str, Any]:
+    """POST /work/plans (cabal issue 581): store a plan as proposed."""
+    return _admin_json("POST", "/work/plans", token=token, json=plan)
+
+
+def work_plans(*, token: str, state: str | None = None, limit: int = 50) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit}
+    if state:
+        params["state"] = state
+    return _admin_json("GET", "/work/plans", token=token, params=params)
+
+
+def work_plan(*, token: str, plan_id: str) -> dict[str, Any]:
+    return _admin_json("GET", f"/work/plans/{quote(plan_id, safe='')}", token=token)
+
+
+def work_history(*, token: str, plan_id: str) -> dict[str, Any]:
+    return _admin_json("GET", f"/work/plans/{quote(plan_id, safe='')}/events", token=token)
+
+
+def work_act(*, token: str, kind: str, id: str, action: str, body: dict[str, Any]) -> dict[str, Any]:
+    """POST one action on a plan (`kind` plans) or an issue (`kind` issues)."""
+    return _admin_json("POST", f"/work/{kind}/{quote(id, safe='')}/{action}", token=token, json=body)
 
 
 def get_task(*, token: str, target: str, task_id: str) -> dict[str, Any]:
