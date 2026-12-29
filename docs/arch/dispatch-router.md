@@ -1,7 +1,7 @@
 ---
 card: arch-card:cabal-dispatch-router
-updated: 2026-12-24
-anchor: src/cabal/core/broker/router.py sha=f8faad4cd71044bf482923660dffd34caa645fd2
+updated: 2026-12-29
+anchor: src/cabal/core/broker/router.py sha=cd143f9309834e6369aecce24d00646acfb12757
 ---
 # dispatch-router — the one place every Task hop goes through
 
@@ -13,6 +13,7 @@ INVARIANTS (docstring §6.12; the numbering is the codebase's):
 - (4) `cabal_trace_id` kept if present, fresh `cabal_span_id` per hop, in task.metadata.
 - (1) AgentCard signature verification is NOT enforced: nothing calls `AgentCardVerifier` (core/a2a/card.py). The JWT is the trust (#226). STATUS.md is a historical record; its banner and invariants table both say the verifier has no caller on the dispatch path.
 - The running list is the in-process registry, never the `conversations` rows: a row stays `working` if the success bookkeeping raises. The drain's busy-caller check uses the verified JWT sub and `running`, never task metadata such as `cabal_parent_task` (inbound strips `cabal_*` since PR 402, except an operator's `cabal_parent_task` since issue 533, and the rule must not depend on that). The task is listed from `_admit` until its result is written and SESSION_END has fired, so an empty list means nothing is left to lose. A refused dispatch writes no row: `_admit` runs before `on_dispatch_start`.
+- `Bookkeeper.on_dispatch_start` and `on_dispatch_scheduled` raise `IssueNotClaimed` (issue 581) when the task's staged `cabal_work_issue` can't be claimed; it isn't a DispatchError, nothing is written, and the start takes the task out of the AbortGraph again. A 705 continuation takes the claim over (`work.hand_over`) in the transaction that writes its row, in `on_dispatch_scheduled` and in `waits.book`. The claim ends in `subscriptions.settle`, not at the task's end, so a continued task or one with a running child keeps it (core/work_tasks.py).
 - ConcurrencyKeyHeld (issue 535) maps to 409 on /a2a/tasks, ERROR_CONCURRENCY_KEY_HELD (-32005) on JSON-RPC send and stream, UnsupportedOperation on v1, and every caller catches it BEFORE DispatchError. A v1 detached door and the Scheduler catch it to queue the task again rather than refuse it. Key holding is read from `conversations`, never `running`: an `input-required` task is off the running list and still holds its key.
 - DrainingError maps to "retry later": 503 + Retry-After on /a2a/tasks, ERROR_DRAINING (-32004) on JSON-RPC, UnsupportedOperation on v1. Like GuardrailBlocked, every caller catches it BEFORE DispatchError.
 - GuardrailBlocked must map to 403 / ERROR_FORBIDDEN, never 502 / ERROR_INTERNAL. WHY: clients retry server faults, which feeds the loop the guardrail exists to break. Every caller (routes/tasks.py, a2a_jsonrpc `_message_send`, a2a_v1) catches it BEFORE DispatchError; a new caller must too.

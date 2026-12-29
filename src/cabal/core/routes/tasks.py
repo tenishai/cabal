@@ -39,7 +39,7 @@ from cabal.core.a2a.inbound import TreeRefused
 from cabal.core.a2a.types import Task
 from cabal.core.a2a.version import requested_version
 from cabal.core.auth.jwt import extract_bearer
-from cabal.core.broker.bookkeeping import Staged
+from cabal.core.broker.bookkeeping import IssueNotClaimed, Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
@@ -146,7 +146,7 @@ async def submit_task(
     bookkeeper = None if tree.empty else request.app.state.bookkeeper
     if bookkeeper is not None:
         bookkeeper.stage(
-            req.task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget)
+            req.task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget, work_issue=tree.work_issue)
         )
     try:
         return await router_.dispatch(
@@ -177,6 +177,8 @@ async def submit_task(
     # Issue 535: another task holds the operator's concurrency key. This door
     # only blocks, so it can't wait for the key: 409, as for a busy serial agent.
     except ConcurrencyKeyHeld as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IssueNotClaimed as exc:  # issue 581: the plan's rules, not a fault
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DispatchError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

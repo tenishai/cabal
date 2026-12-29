@@ -86,6 +86,7 @@ import structlog
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from cabal.core import work
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.auth.jwt import AGENT_SUB_PREFIX
 from cabal.core.broker.bookkeeping import concurrency_key_of
@@ -233,6 +234,7 @@ async def book(
             )
         )
         await session.flush()  # the rows first: the wait's foreign keys need them
+        await work.hand_over(session, task.id, continuation.id)  # cabal issue 581
         session.add(
             TaskWait(
                 id=wait_id,

@@ -152,6 +152,9 @@ class Conversation(Base):
     # with a given key is `submitted`, `working` or `input-required` at a time.
     # A detached dispatch whose key is held waits as a `scheduled` row.
     concurrency_key: Mapped[str | None] = mapped_column(String)
+    # cabal issue 581 — the plan issue (`work_issues`) this task was sent to do.
+    # It stays after the claim ends, for the issue's spend and history.
+    work_issue_id: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )
@@ -187,6 +190,12 @@ class Conversation(Base):
             "state",
             sqlite_where=text("concurrency_key IS NOT NULL"),
             postgresql_where=text("concurrency_key IS NOT NULL"),
+        ),
+        Index(
+            "idx_conversations_work_issue",
+            "work_issue_id",
+            sqlite_where=text("work_issue_id IS NOT NULL"),
+            postgresql_where=text("work_issue_id IS NOT NULL"),
         ),
     )
 

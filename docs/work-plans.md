@@ -72,8 +72,35 @@ cbl work abandon <plan> --why "changed our minds"
 cbl work resume <plan>                                  # after a pause
 ```
 
-After three failed tries an issue is blocked. A task that was stopped, or never reached a working agent,
-isn't a failed try. Three of the second kind in a row pause the plan.
+## Start an issue
+
+Send a task with the issue's id in its metadata, using an operator token:
+
+```sh
+cbl dispatch wright-1 "Do the issue." --detach --metadata '{"cabal_work_issue": "<issue>"}'
+```
+
+Sending the task is what claims the issue. Both are saved in one step, so if two callers try at once, one
+gets it and the other is told which task holds it, and nothing is sent. A scheduled task holds its issue from
+the moment it is scheduled. A task that stops to wait and is continued later keeps its issue.
+
+The task gives the issue up when it settles, meaning it has ended and so has every task under it:
+
+| The task | The issue becomes | Counts as |
+|---|---|---|
+| completed | `in_review` | |
+| failed, or was rejected | `open`, or `blocked` on the third | a failed try |
+| was canceled, or cut off by a cabal restart | `open` | nothing |
+| was never sent, or no model answered it | `open` | an outage |
+
+Three outages in a row, across the whole plan, pause it: something is broken that another try won't fix.
+A completed or failed task sets that count back to zero. "No model answered" is known only for agents behind
+cabal's meter (`[meter.agents]`); for any other agent it counts as a failed try.
+
+A task that is waiting for an answer (`input-required`) keeps its issue.
+
+`cbl work show` lists why each counted try failed, and what the issue's own tasks have spent in input and
+output tokens, as far as the meter saw. Tasks they started in turn aren't included.
 
 ## Who may do what
 

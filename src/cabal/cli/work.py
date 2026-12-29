@@ -56,6 +56,10 @@ def _print_plan(plan: dict[str, Any], *, full: bool) -> None:
             _say(f"    pull request {i['repo']}#{i['pr']}")
         if i["failed_tries"]:
             _say(f"    failed tries: {i['failed_tries']}")
+            for why in i["failures"]:
+                _say(f"      - {why.splitlines()[0][:200]}")
+        if i["tokens"]:
+            _say(f"    spent: {i['tokens']:,} tokens")
         if i["blocked_on"]:
             _say(f"    ! waiting for {i['blocked_on']}: {i['blocked_reason']}")
         if not full:

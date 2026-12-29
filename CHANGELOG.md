@@ -12,7 +12,10 @@ Pull requests and issues are in tenishai/cabal.
   `work_issue_links` and `work_events`, with the rules for proposing, approving, claiming, releasing and
   closing in `core/work.py`. The upgrade only adds tables.
 - **`cbl work` and `/work`: propose, approve and follow a plan** (issue 581): an operator can do everything; a token
-  with the new `work-propose` scope can propose and read. No task claims an issue yet. See `docs/work-plans.md`.
+  with the new `work-propose` scope can propose and read. See `docs/work-plans.md`.
+- **Sending a task can claim a plan's issue** (issue 581): an operator sets `cabal_work_issue` in the dispatch's
+  metadata. The claim and the task are saved together, so two dispatches can't both get the issue, and a refused claim
+  sends nothing. The issue is let go when the task settles. The upgrade adds one column to `conversations`.
 - **`[review] prepass_findings = "collect"` runs every seat even when a pre-pass seat finds something wrong**
   (issue 577), so an author gets every finding in one run. The run ends `changes` if a finding is about
   behaviour, whatever the reviewer ruled; wording findings are named in its reason and don't block. A seat

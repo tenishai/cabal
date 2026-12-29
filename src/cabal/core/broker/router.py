@@ -35,7 +35,7 @@ from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.abort import KIND_DISPATCH, AbortCoordinator, TaskAborted
 from cabal.core.auth.jwt import JWTError, verify
 from cabal.core.auth.revocations import RevocationList, refusal
-from cabal.core.broker.bookkeeping import Bookkeeper, concurrency_key_of
+from cabal.core.broker.bookkeeping import Bookkeeper, IssueNotClaimed, concurrency_key_of
 from cabal.core.broker.waiting import handle_waiting
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.bulletin.store import AgentRow
@@ -521,7 +521,11 @@ class DispatchRouter:
                 self._abort.register(
                     task.id, parent_id=task.metadata.get("cabal_parent_task"), kind=KIND_DISPATCH
                 )
-                await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
+                try:
+                    await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
+                except IssueNotClaimed:
+                    self._abort.complete(task.id)  # there is no task to abort
+                    raise
 
             is_session_root = "cabal_session_started" not in task.metadata
             if is_session_root:
