@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from cabal.core.hooks.registry import HookName, HookRegistry
@@ -168,3 +170,40 @@ async def test_api_base_and_key_are_passed_through(hook_registry) -> None:
     await client.acompletion(model="x", messages=[])
     assert seen["api_base"] == "http://litellm:4000"
     assert seen["api_key"] == "sk-test"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_half_open_call_releases_probe(hook_registry) -> None:
+    now = [0.0]
+    mode = ["fail"]
+    started = asyncio.Event()
+
+    async def fake(**kwargs):
+        if mode[0] == "fail":
+            raise APIConnectionError("down")
+        if mode[0] == "hang":
+            started.set()
+            await asyncio.Event().wait()
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    client = LiteLLMClient(
+        acompletion_fn=fake,
+        hook_registry=hook_registry,
+        breaker=CircuitBreaker(
+            failure_threshold=1, reset_seconds=1.0, clock=lambda: now[0]
+        ),
+    )
+    with pytest.raises(LLMUnavailableError):
+        await client.acompletion(model="x", messages=[])
+    now[0] = 2.0
+    mode[0] = "hang"
+    cancelled_probe = asyncio.create_task(client.acompletion(model="x", messages=[]))
+    await started.wait()
+    cancelled_probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_probe
+
+    mode[0] = "success"
+    await client.acompletion(model="x", messages=[])
+
+    assert client.breaker.state == CircuitState.CLOSED

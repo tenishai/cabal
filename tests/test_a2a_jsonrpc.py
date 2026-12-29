@@ -184,3 +184,68 @@ async def test_tasks_get_unknown_id(app: FastAPI, client: AsyncClient) -> None:
     body = r.json()
     assert body["error"]["code"] == ERROR_AGENT_NOT_FOUND
     assert "never-existed" in body["error"]["message"]
+
+
+# ---- issue 519: tasks/get follows the v1 read rule ---------------------------
+
+
+async def _peer_and_echo_task(app: FastAPI) -> None:
+    """A federated peer, and a task alice sent to echo."""
+    from cabal.core.bulletin import store as bulletin_store
+    from cabal.core.models import Persona
+    from tests.test_a2a_v1_tasks import _in_flight_row
+
+    async with app.state.sessionmaker() as s:
+        s.add(Persona(name="peer", config_json={}))
+        await s.flush()
+        await bulletin_store.register_federated(
+            s, name="peer", persona_name="peer", endpoint="https://peer.example",
+            federation_audience="peer@remote", agent_card_json={"name": "peer"},
+            agent_card_kid="kid-peer",
+        )
+        await s.commit()
+    await _in_flight_row(app, "t-echo", "echo", "agent:alice")
+
+
+async def _get(client: AsyncClient, token: str, agent: str, task_id: str) -> dict:
+    r = await client.post(
+        f"/agents/{agent}",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": {"id": task_id}},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    return r.json()
+
+
+@pytest.mark.asyncio
+async def test_a_token_forwarded_to_a_federated_peer_cannot_read_a_task_on_another_agent(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    """The dispatch token cabal mints for alice's hop to `peer` carries alice's
+    sub and peer's audience, and goes to the peer. It must not read alice's
+    task on echo, by either agent's path."""
+    from tests.test_schedule import _token
+
+    await _peer_and_echo_task(app)
+    forwarded = await _token(app, "agent:alice", aud="peer@remote")
+
+    on_echo = await _get(client, forwarded, "echo", "t-echo")
+    assert on_echo.get("result") is None and on_echo["error"]["code"] == ERROR_UNAUTHORIZED, on_echo
+    assert "cannot read tasks on 'echo'" in on_echo["error"]["message"]
+
+    on_peer = await _get(client, forwarded, "peer", "t-echo")
+    assert on_peer.get("result") is None and on_peer["error"]["code"] == ERROR_AGENT_NOT_FOUND, on_peer
+
+
+@pytest.mark.asyncio
+async def test_the_callers_own_token_for_the_agent_still_reads_its_task(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    from tests.test_schedule import _token
+
+    await _peer_and_echo_task(app)
+    own = await _token(app, "agent:alice", aud="echo")
+    body = await _get(client, own, "echo", "t-echo")
+    assert body.get("error") is None and body["result"]["id"] == "t-echo", body
+    someone_else = await _token(app, "agent:bob", aud="echo")
+    refused = await _get(client, someone_else, "echo", "t-echo")
+    assert refused["error"]["code"] == ERROR_AGENT_NOT_FOUND

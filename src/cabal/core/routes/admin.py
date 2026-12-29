@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import desc, select
@@ -677,9 +677,18 @@ async def list_scheduled_tasks(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Tasks waiting for their not-before time, soonest first (issue 406)."""
+    """Tasks waiting for their not-before time, soonest first (issue 406).
+    `agents_down` names the agents a task waits on because they don't answer
+    the Scheduler's probe, with when each was first found down (issue 531)."""
     _require_operator_claims(request, extract_bearer(authorization))
     rows = await scheduled_rows(request.app.state.sessionmaker)
+    scheduler = getattr(request.app.state, "scheduler", None)
+
+    def down(r: Any) -> list[dict[str, str]]:
+        # cabal issue 531: the agents it waits on because they don't answer.
+        pairs = scheduler.agents_down(r) if scheduler is not None else []
+        return [{"agent": a, "down_since": since.isoformat()} for a, since in pairs]
+
     return {
         "tasks": [
             {
@@ -694,6 +703,9 @@ async def list_scheduled_tasks(
                 "created_at": r.created_at.isoformat() if r.created_at else None,
                 # cabal issue 423: a group task, which starts on the first idle member.
                 "target_group": r.target_group,
+                # cabal issue 535: starts only while no other task holds this key.
+                "concurrency_key": r.concurrency_key,
+                "agents_down": down(r),
             }
             for r in rows
         ]
@@ -759,6 +771,54 @@ async def task_graph(
     _require_operator_claims(request, extract_bearer(authorization))
     coordinator = request.app.state.dispatch_router.abort_coordinator
     return {"task_id": task_id, "tree": coordinator.dump(task_id)}
+
+
+@router.get("/tasks/{task_id}/tree")
+async def task_tree(
+    request: Request,
+    task_id: str,
+    all_tasks: bool = Query(default=False, alias="all"),
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Issue 533: a task tree as cabal persisted it. `task_id` may be any task
+    in the tree; the answer is about its root (`conversations.parent_task_id`
+    walked up, as the meter walks it): the root's `root_budget`, the metered
+    spend charged to it (`meter_spend` rows with that `root_id`), and its open
+    descendants (working, input-required, submitted, scheduled), walked to the
+    same depth as `open_children`. With `?all=true` (ergon issue 109) the
+    answer adds `descendants`: every task under the root in any state, with
+    its `updated_at`. 404 for a task cabal has no row for."""
+    from cabal.core.meter import persisted_root, root_spend
+    from cabal.core.subscriptions import all_descendants, open_descendants
+
+    _require_operator_claims(request, extract_bearer(authorization))
+    async with open_session(request.app.state.sessionmaker) as session:
+        row = await session.get(Conversation, task_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"no task {task_id!r}")
+        found = await persisted_root(session, task_id)
+        root_id = found.root_id if found is not None else task_id
+        root = await session.get(Conversation, root_id)
+        spend = await root_spend(session, root_id)
+        open_rows = await open_descendants(session, root_id)
+        every = await all_descendants(session, root_id) if all_tasks else None
+
+    def entry(r: Conversation) -> dict[str, Any]:
+        return {"task_id": r.task_id, "agent": r.target_agent, "state": r.state, "parent_task_id": r.parent_task_id}
+
+    body: dict[str, Any] = {
+        "task_id": task_id,
+        "root_id": root_id,
+        "root_state": root.state if root is not None else None,
+        "root_budget": root.root_budget if root is not None else None,
+        "spend": spend,
+        "open": [entry(r) for r in open_rows],
+    }
+    if every is not None:
+        body["descendants"] = [
+            {**entry(r), "updated_at": r.updated_at.isoformat() if r.updated_at else None} for r in every
+        ]
+    return body
 
 
 def _snippet(result_json: Any, max_chars: int = 120) -> str | None:
@@ -943,7 +1003,7 @@ async def get_secrets(
     if not persona_norm or not handler_norm:
         raise HTTPException(400, detail="persona and handler must be non-empty")
 
-    # 1) Backend-stored (Fernet-encrypted SQLite by default).
+    # 1) Backend-stored (Fernet-encrypted in cabal's database by default).
     db_creds = await request.app.state.secrets_backend.get(
         persona=persona_norm, handler=handler_norm
     )

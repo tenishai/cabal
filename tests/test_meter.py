@@ -129,9 +129,13 @@ class Upstream:
         self.requests: list[httpx.Request] = []
         self.usage = {"input_tokens": 8, "output_tokens": 4, "cache_read_input_tokens": 100}
         self.stream = False
+        #: When set, the response to send instead (issue 474).
+        self.reply: httpx.Response | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if self.reply is not None:
+            return self.reply
         if self.stream:
             return httpx.Response(
                 200, headers={"content-type": "text/event-stream"}, content=ANTHROPIC_STREAM
@@ -140,9 +144,12 @@ class Upstream:
 
 
 def _identity(
-    path: Path, *, task_budget: int | None = None, root_budget: int | None = None
+    path: Path, *, task_budget: int | None = None, root_budget: int | None = None,
+    unmeasured_charge: int | None = None,
 ) -> None:
     lines = ["[meter]", "enabled = true"]
+    if unmeasured_charge is not None:
+        lines.append(f"unmeasured_charge = {unmeasured_charge}")
     if task_budget is not None:
         lines.append(f"task_budget = {task_budget}")
     if root_budget is not None:
@@ -402,3 +409,263 @@ async def test_meter_app_filters_the_access_log(metered) -> None:
     from cabal.core.meter import MeterKeyFilter
 
     assert any(isinstance(f, MeterKeyFilter) for f in logging.getLogger("uvicorn.access").filters)
+
+
+# ---- a persisted root budget (issue 533) ------------------------------------------
+
+
+async def _conv(app: FastAPI, task_id: str, state: str = "working", **kw) -> None:
+    from cabal.core.bulletin import store as bulletin_store
+    from cabal.core.models import Conversation
+
+    async with app.state.sessionmaker() as s:
+        echo = await bulletin_store.get_active(s, "echo")
+        assert echo is not None
+        s.add(Conversation(task_id=task_id, target_agent="echo", target_generation=echo.generation,
+                           state=state, **kw))
+        await s.commit()
+
+
+async def test_a_persisted_root_budget_holds_after_the_root_ended(metered) -> None:
+    """Measure-only (no task_budget): the root's row carries the budget, the root task has
+    ended and is not running, and its leg's calls are refused once the summed spend reaches it."""
+    app, c, upstream = metered
+    await _conv(app, "root-1", state="completed", root_budget=20)
+    await _conv(app, "wake-2", state="completed", parent_task_id="root-1")
+    await _conv(app, "leg-1", parent_task_id="wake-2")
+    _run(app, "leg-1", "wright1")
+    for _ in range(2):  # 12 each: 0 then 12 spent, both under 20
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    r = await _call(c)
+    assert r.status_code == 400
+    assert "root task 'root-1' has spent its token budget (24 of 20" in r.json()["error"]["message"]
+    assert len(upstream.requests) == 2
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.task_id, row.root_id, row.calls, row.refused_calls) == ("leg-1", "root-1", 2, 1)
+
+
+async def test_a_persisted_root_budget_survives_a_restart(metered, tmp_path: Path) -> None:
+    app, c, upstream = metered
+    await _conv(app, "root-1", state="completed", root_budget=20)
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    await _conv(app, "leg-2", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    for _ in range(2):
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+
+    # A new process on the same database: the budget and the spend come from the rows.
+    db_url = os.environ["CABAL_DB_URL"].replace("sqlite://", "sqlite+aiosqlite://", 1)
+    restarted = create_app(agent="all", config_path="identity.toml", db_url=db_url)
+    async with restarted.router.lifespan_context(restarted):
+        meter = restarted.state.meter
+        await meter.client.aclose()
+        meter.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        _run(restarted, "leg-2", "wright2")
+        async with AsyncClient(transport=ASGITransport(app=restarted), base_url="http://test") as c2:
+            r = await _call(c2, KEY2)
+        assert r.status_code == 400
+        assert "root task 'root-1'" in r.json()["error"]["message"]
+        assert len(upstream.requests) == 2
+        await _settled(restarted)
+
+
+async def test_a_root_without_a_budget_is_charged_but_never_refused(metered) -> None:
+    app, c, _ = metered
+    await _conv(app, "root-1", state="completed")
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    for _ in range(3):
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.root_id, row.calls) == ("root-1", 3)
+
+
+async def test_a_task_with_no_row_keeps_the_running_list_root(metered) -> None:
+    """The fallback: no conversations rows, so the root is found up the running list."""
+    app, c, _ = metered
+    _run(app, "root-1", "primus")
+    _run(app, "leg-1", "wright1", caller="agent:primus")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert row.root_id == "root-1"
+
+
+# ---- a refused task ends budget-exhausted (issue 444) -------------------------------
+
+
+def _ended(task_id: str, state: str = "completed"):
+    from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
+
+    return Task(
+        id=task_id,
+        status=TaskStatus(state=state, message=Message(role="agent", parts=[TextPart(text="API Error: 400")])),
+        metadata={},
+    )
+
+
+async def _conv_row(app: FastAPI, task_id: str):
+    from cabal.core.models import Conversation
+
+    async with app.state.sessionmaker() as s:
+        return await s.get(Conversation, task_id)
+
+
+@pytest.mark.parametrize("metered", [{"task_budget": 10}], indirect=True)
+async def test_a_task_whose_call_was_refused_ends_budget_exhausted(metered) -> None:
+    from cabal.core.a2a.codes import CODE_BUDGET_EXHAUSTED
+
+    app, c, _ = metered
+    await _conv(app, "t-1")
+    entry = _run(app, "t-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    assert (await _call(c)).status_code == 400
+    response = _ended("t-1", "completed")  # what the agent reported
+    await app.state.bookkeeper.on_dispatch_success(_ended("t-1", "working"), response)
+    assert response.status.state == "failed"
+    assert response.metadata["cabal_reason_code"] == CODE_BUDGET_EXHAUSTED
+    row = await _conv_row(app, "t-1")
+    assert row.state == "failed"
+    assert row.result_json["metadata"]["cabal_reason_code"] == CODE_BUDGET_EXHAUSTED
+    assert "token budget" in row.result_json["metadata"]["cabal_reason_message"]
+    app.state.dispatch_router.running.remove("t-1", entry)
+    assert app.state.meter.end_reason("t-1") is None  # forgotten once the task ends
+
+
+async def test_a_root_budget_refusal_also_ends_budget_exhausted(metered) -> None:
+    """A refused call from issue 533's root budget, the meter otherwise measure-only, and
+    the agent's run raising instead of answering."""
+    from cabal.core.a2a.codes import CODE_BUDGET_EXHAUSTED
+
+    app, c, _ = metered
+    await _conv(app, "root-1", state="completed", root_budget=5)
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    assert (await _call(c)).status_code == 400
+    await app.state.bookkeeper.on_dispatch_failure(_ended("leg-1", "working"), RuntimeError("agent exited"))
+    row = await _conv_row(app, "leg-1")
+    assert row.state == "failed"
+    assert row.result_json["metadata"]["cabal_reason_code"] == CODE_BUDGET_EXHAUSTED
+
+
+async def test_a_task_never_refused_keeps_its_state(metered) -> None:
+    app, c, _ = metered
+    await _conv(app, "t-1")
+    _run(app, "t-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    response = _ended("t-1", "completed")
+    await app.state.bookkeeper.on_dispatch_success(_ended("t-1", "working"), response)
+    row = await _conv_row(app, "t-1")
+    assert row.state == "completed" and "cabal_reason_code" not in row.result_json.get("metadata", {})
+
+
+# ---- calls whose usage can't be read (issue 474) ------------------------------------
+
+
+def _no_usage() -> httpx.Response:
+    return httpx.Response(200, json={"type": "message", "content": []})
+
+
+@pytest.mark.parametrize("metered", [{"task_budget": 5000}], indirect=True)
+async def test_an_unmeasured_call_is_counted_and_charged_against_the_task_budget(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    _run(app, "t-1", "wright1")
+    for _ in range(2):  # 0 then 4096 spent: both under 5000
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    assert app.state.meter.budget.remaining("t-1") == 5000 - 2 * 4096
+    assert (await _call(c)).status_code == 400
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.calls, row.unmeasured_calls, row.refused_calls, row.input_tokens) == (2, 2, 1, 0)
+
+
+@pytest.mark.parametrize("metered", [{"task_budget": 5000, "unmeasured_charge": 100}], indirect=True)
+async def test_the_unmeasured_charge_is_configurable(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    _run(app, "t-1", "wright1")
+    assert (await _call(c)).status_code == 200
+    await _settled(app)
+    assert app.state.meter.budget.remaining("t-1") == 4900
+
+
+async def test_measure_only_counts_an_unmeasured_call_and_never_refuses(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    _run(app, "t-1", "wright1")
+    for _ in range(3):
+        assert (await _call(c)).status_code == 200
+        await _settled(app)
+    (row,) = await _rows(app)
+    assert (row.calls, row.unmeasured_calls) == (3, 3)
+
+
+async def test_an_unmeasured_call_counts_against_a_persisted_root_budget_across_a_restart(metered) -> None:
+    app, c, upstream = metered
+    upstream.reply = _no_usage()
+    await _conv(app, "root-1", state="completed", root_budget=5000)
+    await _conv(app, "leg-1", parent_task_id="root-1")
+    await _conv(app, "leg-2", parent_task_id="root-1")
+    _run(app, "leg-1", "wright1")
+    assert (await _call(c)).status_code == 200  # 4096 charged
+    await _settled(app)
+    assert (await _call(c)).status_code == 200  # 4096 < 5000 when admitted
+    await _settled(app)
+    assert (await _call(c)).status_code == 400
+
+    db_url = os.environ["CABAL_DB_URL"].replace("sqlite://", "sqlite+aiosqlite://", 1)
+    restarted = create_app(agent="all", config_path="identity.toml", db_url=db_url)
+    async with restarted.router.lifespan_context(restarted):
+        meter = restarted.state.meter
+        await meter.client.aclose()
+        meter.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        _run(restarted, "leg-2", "wright2")
+        async with AsyncClient(transport=ASGITransport(app=restarted), base_url="http://test") as c2:
+            r = await _call(c2, KEY2)
+        assert r.status_code == 400  # 2 unmeasured calls x 4096 read back from the rows
+        await _settled(restarted)
+
+
+@pytest.mark.parametrize(
+    "reply, path",
+    [
+        (httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error"}}), "v1/messages"),
+        (
+            httpx.Response(200, headers={"content-type": "text/event-stream"},
+                           content=_sse({"type": "error", "error": {"type": "overloaded_error"}})),
+            "v1/messages",
+        ),
+        (httpx.Response(200, json={"input_tokens": 1234}), "v1/messages/count_tokens"),
+    ],
+    ids=["non-2xx", "error-event", "count_tokens"],
+)
+@pytest.mark.parametrize("metered", [{"task_budget": 5000}], indirect=True)
+async def test_a_failed_call_or_count_tokens_is_not_unmeasured(metered, reply, path) -> None:
+    app, c, upstream = metered
+    upstream.reply = reply
+    _run(app, "t-1", "wright1")
+    await c.post(f"/meter/{KEY}/{path}", json={"model": "m", "messages": []})
+    await _settled(app)
+    (row,) = await _rows(app)
+    assert row.unmeasured_calls == 0
+    assert app.state.meter.budget.remaining("t-1") == 5000
+
+
+def test_claude_code_responses_always_yield_usage() -> None:
+    """The Anthropic Messages shapes Claude Code gets, streamed and not: both are measured."""
+    streamed = UsageReader("text/event-stream")
+    streamed.feed(ANTHROPIC_STREAM)
+    assert streamed.finish() is not None
+    body = UsageReader("application/json")
+    body.feed(json.dumps({"type": "message", "usage": {"input_tokens": 3, "output_tokens": 2}}).encode())
+    assert body.finish() is not None

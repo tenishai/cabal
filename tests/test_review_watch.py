@@ -98,7 +98,7 @@ async def test_a_labelled_pr_gets_a_run_at_its_head_and_loses_the_label(app: Fas
     assert [(r["pr"], r["sha"], r["trigger"], r["requested_by"]) for r in runs] == [
         (139, SHA, "label", "label:dimartin")
     ]
-    assert runs[0]["seats"] == ["temperance", "prudence"]
+    assert runs[0]["seats"] == ["constance", "temperance", "prudence"]
     assert gh.removed == [(REPO, 139, LABEL)]  # not the unlabelled one, not the draft
 
 
@@ -129,7 +129,7 @@ async def test_per_repo_seats_and_an_unwatched_repo(app: FastAPI) -> None:
     )
     assert await engine.watch() == 2
     seats = {(r["repo"], r["pr"]): r["seats"] for r in await _runs(app)}
-    assert seats == {(REPO, 139): ["temperance", "prudence"], ("tenishai/cabal", 5): ["prudence"]}
+    assert seats == {(REPO, 139): ["constance", "temperance", "prudence"], ("tenishai/cabal", 5): ["prudence"]}
     assert "tenishai/kobo" not in gh.listed
 
 
@@ -426,3 +426,18 @@ async def test_the_rest_client_calls_a_pr_without_a_head_repo_a_fork() -> None:
         assert [p.fork for p in await gh.open_pulls("o/r")] == [True]
     finally:
         await gh.aclose()
+
+
+# ---- the round cap (issue 555) ----------------------------------------------------
+
+
+async def test_a_label_past_the_round_cap_is_refused_with_a_comment(app: FastAPI) -> None:
+    async with open_session(app.state.sessionmaker) as session:
+        run, _ = await store.create_run(session, repo=REPO, pr=139, sha=SHA2, seats=["prudence"])
+        run.state = "changes"
+    gh = WatchGitHub({REPO: [_pull(139)]})
+    assert await _engine(app, gh, repos={REPO: ReviewRepoConfig(max_rounds=1)}).watch() == 0
+    assert [r["sha"] for r in await _runs(app)] == [SHA2]
+    assert gh.removed == [(REPO, 139, LABEL)]
+    [(_, pr, body)] = gh.comments
+    assert pr == 139 and "past the cap of 1" in body and "--final" in body

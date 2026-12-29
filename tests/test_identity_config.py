@@ -120,6 +120,31 @@ def test_unknown_section_warns(tmp_path: Path) -> None:
     )
 
 
+def test_prepare_without_cleanup_command_warns(tmp_path: Path) -> None:
+    # Issue 476: every step's checkout would be kept, with nothing said.
+    cfg_path = tmp_path / "identity.toml"
+    cfg_path.write_text('[review]\nprepare_command = ["prep", "{seat}"]\n')
+    with structlog.testing.capture_logs() as logs:
+        load_identity(cfg_path)
+    assert [e for e in logs if e.get("event") == "identity.review_cleanup_unset"]
+
+
+@pytest.mark.parametrize(
+    "review",
+    [
+        '[review]\nprepare_command = ["prep"]\ncleanup_command = ["rm", "-rf", "{workspace}"]\n',
+        "[review]\nenabled = false\n",
+        "",
+    ],
+)
+def test_cleanup_command_set_or_no_prepare_does_not_warn(tmp_path: Path, review: str) -> None:
+    cfg_path = tmp_path / "identity.toml"
+    cfg_path.write_text(review)
+    with structlog.testing.capture_logs() as logs:
+        load_identity(cfg_path)
+    assert not [e for e in logs if e.get("event") == "identity.review_cleanup_unset"]
+
+
 def test_missing_file_raises(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_identity(tmp_path / "nope.toml")

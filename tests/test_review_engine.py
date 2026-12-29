@@ -11,15 +11,18 @@ from typing import Any
 
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import update
 
 from cabal.config.identity import ReviewConfig
 from cabal.core import reviews as store
 from cabal.core.db import open_session
-from cabal.core.models import Conversation
+from cabal.core.models import Conversation, ReviewRun, ReviewStep
 from cabal.core.review_engine import (
     Review,
     ReviewEngine,
+    _Snapshot,
     parse_prepass,
+    parse_reply_review,
     prior_rounds,
     review_at,
 )
@@ -40,9 +43,48 @@ def test_parse_prepass_reads_the_verdict_counts() -> None:
     assert parse_prepass("## Verdict\n1 WRONG, 0 risky") == {"wrong": 1, "risky": 0}
 
 
+def test_parse_prepass_reads_counts_written_as_a_sentence() -> None:
+    # Temperance on the scratch bento, 2026-12-21 (issue 554).
+    text = "## Verdict\nI checked 14 assertions. 14 are confirmed, 0 are wrong, 0 are risky and 0 are mechanical."
+    assert parse_prepass(text) == {"wrong": 0, "risky": 0}
+    assert parse_prepass("## Verdict\n1 is wrong, 2 are risky") == {"wrong": 1, "risky": 2}
+    assert parse_prepass("## Verdict\n14 are confirmed") is None
+
+
 @pytest.mark.parametrize("text", ["", "no verdict here, 0 wrong", "## Verdict\nall good", "## Verdict\n## X\n0 wrong"])
 def test_a_missing_verdict_or_count_is_none_never_zero(text: str) -> None:
     assert parse_prepass(text) is None
+
+
+@pytest.mark.parametrize(
+    "text, ruling",
+    [
+        ("findings\n## Verdict: LGTM\nship it", "LGTM"),
+        ("**Verdict: LGTM**: unposted", "LGTM"),
+        ("**Verdict: Needs Minor Changes**: one Important finding", "Needs Minor Changes"),
+        ("**Verdict:** Needs Major Changes", "Needs Major Changes"),
+        ("### Verdict\n\n**LGTM** - the tests cover it\n## Notes\n**Needs Major Changes** in an old round", "LGTM"),
+        ("## verdict: needs minor changes", "Needs Minor Changes"),
+        # The ruling repeated in two forms is still one ruling.
+        ("**Verdict: LGTM**\n\n## Verdict: LGTM", "LGTM"),
+    ],
+)
+def test_parse_reply_review_reads_the_ruling(text: str, ruling: str) -> None:
+    assert parse_reply_review(text) == ruling
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "looks good to me",
+        "## Verdict\nI'd merge it",  # no ruling in the vocabulary
+        "LGTM",  # a bare word is not a verdict
+        "**Verdict: LGTM**\n## Verdict: Needs Major Changes",  # two rulings: unreadable
+        "Prudence would say **Verdict: LGTM** here",  # not at the start of a line
+    ],
+)
+def test_a_missing_or_conflicting_ruling_is_none_never_lgtm(text: str) -> None:
+    assert parse_reply_review(text) is None
 
 
 def _r(state: str, sha: str, rid: int, at: str, login: str = "prudence-tenishai") -> Review:
@@ -166,6 +208,31 @@ async def test_a_clean_prepass_approves_a_one_seat_run(app: FastAPI) -> None:
     assert (row.result_json or {}).get("metadata", {}).get("daedalus_workspace") == "ws-1"
 
 
+async def test_a_failed_cleanup_is_recorded_on_the_step(app: FastAPI) -> None:
+    # Issue 476: a cleanup that fails leaves the checkout behind; the step says so.
+    failing = [sys.executable, "-c", "import sys; sys.stderr.write('rm: busy'); sys.exit(2)", "{workspace}"]
+    engine, _ = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("x\n## Verdict\n0 wrong", workspace="/tmp/ws-476"),
+        cleanup_command=failing,
+    )
+    run_id = await _queue(app)
+    body = await _drive(app, engine, run_id)
+    assert body["state"] == "approved", body
+    step = body["steps"][0]
+    assert step["state"] == "passed" and step["outcome"]["wrong"] == 0
+    assert step["outcome"]["cleanup"] == {"ok": False, "rc": 2, "error": "rm: busy", "workspace": "/tmp/ws-476"}
+
+
+async def test_a_clean_cleanup_records_nothing(app: FastAPI) -> None:
+    engine, _ = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("x\n## Verdict\n0 wrong"),
+        cleanup_command=["true", "{workspace}"],
+    )
+    body = await _drive(app, engine, await _queue(app))
+    assert body["state"] == "approved", body
+    assert "cleanup" not in body["steps"][0]["outcome"]
+
+
 async def test_a_wrong_item_stops_the_run_and_skips_the_rest(app: FastAPI) -> None:
     engine, _ = _engine(app, FakeGitHub(), prepare_command=_prepare("x\n## Verdict\n2 wrong, 0 risky"))
     run_id = await _queue(app, ["echo", "prudence"])
@@ -245,16 +312,19 @@ async def test_the_next_seat_gets_the_prepass_reply(app: FastAPI) -> None:
     gh = FakeGitHub(reviews=[_r("APPROVED", SHA, 9, "2026-11-13T15:00:00Z")])
     seen: dict[str, str] = {}
 
+    dirs: dict[str, list[str]] = {}
+
     async def prep(argv: list[str], **kw: Any) -> tuple[int, str, str]:
-        seat, prepass = argv[1], argv[2]
+        seat, prepass, pdir = argv[1], argv[2], argv[3]
         seen[seat] = Path(prepass).read_text() if prepass else ""  # noqa: ASYNC240
+        dirs[seat] = sorted(p.name for p in Path(pdir).iterdir()) if pdir else []  # noqa: ASYNC240
         brief = "x\n## Verdict\n5 verified, 1 risky, 0 wrong" if seat == "echo" else "review"
         return 0, json.dumps({"workspace": f"/w/{seat}", "brief": brief}), ""
 
     engine = ReviewEngine(
         app_state=app.state,
         config=ReviewConfig(
-            enabled=True, prepare_command=["prep", "{seat}", "{prepass}"],
+            enabled=True, prepare_command=["prep", "{seat}", "{prepass}", "{prepass_dir}"],
             seat_kinds={"echo": "prepass", "ghostly": "github_review"},
             review_logins={"ghostly": "prudence-tenishai"},
         ),
@@ -267,6 +337,167 @@ async def test_the_next_seat_gets_the_prepass_reply(app: FastAPI) -> None:
     await engine.tick()  # ghostly prepared
     assert seen["echo"] == ""
     assert "## Verdict" in seen["ghostly"] and "5 verified, 1 risky, 0 wrong" in seen["ghostly"]
+    assert dirs == {"echo": [], "ghostly": ["0-echo.md"]}
+
+
+async def test_a_review_seat_gets_every_prepass_report_in_seat_order(app: FastAPI) -> None:
+    """Issue 563: {prepass_dir} holds each pre-pass reply under its seat's name,
+    whatever the order; {prepass} still holds the last one."""
+    got: dict[str, Any] = {}
+
+    async def prep(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        pdir = Path(argv[2])
+        got["files"] = {p.name: p.read_text() for p in sorted(pdir.iterdir())}  # noqa: ASYNC240
+        got["prepass"] = Path(argv[1]).read_text()  # noqa: ASYNC240
+        got["dir"] = pdir
+        return 0, json.dumps({"workspace": "/w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(enabled=True, prepare_command=["prep", "{prepass}", "{prepass_dir}"]),
+        github=FakeGitHub(), commands=prep,
+    )
+    snap = _Snapshot(run_id="r", repo=REPO, pr=139, sha=SHA, last_idx=-1, step=None)
+    await engine._prepare(snap, "prudence", "", [("temperance", "T report"), ("constance", "C report")])
+    assert got["files"] == {"0-temperance.md": "T report", "1-constance.md": "C report"}
+    assert got["prepass"] == "C report"
+    assert not got["dir"].exists()  # removed when the command exits
+
+
+async def test_a_reply_review_seat_passes_on_lgtm_without_reading_github(app: FastAPI) -> None:
+    gh = FakeGitHub()  # no reviews on the PR: the outcome comes from her reply
+    engine, _ = _engine(
+        app, gh, prepare_command=_prepare("findings\n**Verdict: LGTM**: unposted"),
+        seat_kinds={"echo": "reply_review"},
+    )
+    body = await _drive(app, engine, await _queue(app))
+    assert body["state"] == "approved", body
+    outcome = body["steps"][0]["outcome"]
+    assert outcome["reply_verdict"] == "LGTM" and "verdict" not in outcome
+
+
+async def test_a_reply_review_needing_changes_ends_the_run_as_changes(app: FastAPI) -> None:
+    engine, _ = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("findings\n**Verdict: Needs Minor Changes**: one Important"),
+        seat_kinds={"echo": "reply_review"},
+    )
+    body = await _drive(app, engine, await _queue(app))
+    assert body["state"] == "changes"
+    outcome = body["steps"][0]["outcome"]
+    assert outcome["reply_verdict"] == "Needs Minor Changes" and "verdict" not in outcome
+
+
+async def test_a_reply_review_without_a_ruling_is_retried_once_then_fails(app: FastAPI) -> None:
+    engine, calls = _engine(
+        app, FakeGitHub(), prepare_command=_prepare("I looked, it's fine"),
+        seat_kinds={"echo": "reply_review"},
+    )
+    body = await _drive(app, engine, await _queue(app), ticks=10)
+    assert body["state"] == "failed" and body["reason"] == "echo: no verdict"
+    assert len(calls) == 2
+
+
+async def test_a_reply_review_seat_is_told_its_unposted_ruling_from_an_earlier_head(app: FastAPI) -> None:
+    # Issue 516: with posting off, round notes come from earlier runs' reply_verdict,
+    # not GitHub. A head where she gave no ruling isn't a round.
+    third = "f" * 40
+    async with open_session(app.state.sessionmaker) as session:
+        for sha, outcome, when in (
+            (OTHER, {"reply_verdict": "Needs Minor Changes", "attempts": 1}, datetime(2026, 11, 30, 10, tzinfo=UTC)),
+            (third, {"attempts": 2}, datetime(2026, 11, 30, 11, tzinfo=UTC)),
+        ):
+            run, _ = await store.create_run(session, repo=REPO, pr=139, sha=sha, seats=["echo"])
+            await session.execute(
+                update(ReviewStep).where(ReviewStep.run_id == run.id)
+                .values(state="passed", outcome=outcome, finished_at=when)
+            )
+            # Ended, as a real earlier round is, so the engine doesn't claim it.
+            await session.execute(update(ReviewRun).where(ReviewRun.id == run.id).values(state="changes"))
+        await session.commit()
+    seen: list[str] = []
+
+    async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        notes = argv[-1]
+        seen.append(Path(notes).read_text() if notes else "")  # noqa: ASYNC240
+        return 0, json.dumps({"workspace": "w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(
+            enabled=True, prepare_command=["prep", "{notes}"],
+            seat_kinds={"echo": "reply_review"}, review_logins={"echo": "prudence-tenishai"},
+        ),
+        github=FakeGitHub(reviews=[_r("APPROVED", third, 5, "2026-11-30T12:00:00Z")]), commands=capture,
+    )
+    run_id = await _queue(app)
+    await engine.tick()
+    assert "round 2" in seen[0] and "Needs Minor Changes at 14347dc00000" in seen[0]
+    body = await _run(app, run_id)
+    assert body["round"] == 2 and body["prev_verdict"] == {"state": "Needs Minor Changes", "sha": OTHER}
+
+
+async def test_a_final_run_tells_the_reviewer_so(app: FastAPI) -> None:
+    seen: list[str] = []
+
+    async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        notes = argv[-1]
+        seen.append(Path(notes).read_text() if notes else "")  # noqa: ASYNC240
+        return 0, json.dumps({"workspace": "w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(enabled=True, prepare_command=["prep", "{notes}"], seat_kinds={"echo": "reply_review"}),
+        github=FakeGitHub(), commands=capture,
+    )
+    async with open_session(app.state.sessionmaker) as session:
+        await store.create_run(session, repo=REPO, pr=139, sha=SHA, seats=["echo"], trigger="final")
+    await engine.tick()
+    assert "final run past the round cap" in seen[0] and "below Critical" in seen[0]
+    assert "final round" not in seen[0]
+
+
+async def test_a_first_reply_review_gets_no_round_notes(app: FastAPI) -> None:
+    seen: list[str] = []
+
+    async def capture(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        seen.append(argv[-1])
+        return 0, json.dumps({"workspace": "w", "brief": "b"}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(enabled=True, prepare_command=["prep", "{notes}"], seat_kinds={"echo": "reply_review"}),
+        github=FakeGitHub(), commands=capture,
+    )
+    run_id = await _queue(app)
+    await engine.tick()
+    assert seen == [""]
+    assert (await _run(app, run_id))["round"] == 1
+
+
+async def test_a_reply_review_seat_gets_the_prepass_reply(app: FastAPI) -> None:
+    """Prudence is briefed with Temperance's report whether or not she posts."""
+    seen: dict[str, str] = {}
+
+    async def prep(argv: list[str], **kw: Any) -> tuple[int, str, str]:
+        seat, prepass = argv[1], argv[2]
+        seen[seat] = Path(prepass).read_text() if prepass else ""  # noqa: ASYNC240
+        brief = "x\n## Verdict\n5 verified, 1 risky, 0 wrong" if seat == "echo" else "## Verdict: LGTM"
+        return 0, json.dumps({"workspace": f"/w/{seat}", "brief": brief}), ""
+
+    engine = ReviewEngine(
+        app_state=app.state,
+        config=ReviewConfig(
+            enabled=True, prepare_command=["prep", "{seat}", "{prepass}"],
+            seat_kinds={"echo": "prepass", "ghostly": "reply_review"},
+        ),
+        github=FakeGitHub(), commands=prep,
+    )
+    run_id = await _queue(app, ["echo", "ghostly"])
+    await engine.tick()
+    await _until_task_ends(app, (await _run(app, run_id))["steps"][0]["task_id"])
+    await engine.tick()  # echo collected and passed
+    await engine.tick()  # ghostly prepared
+    assert "5 verified, 1 risky, 0 wrong" in seen["ghostly"]
 
 
 async def test_no_review_at_the_sha_is_a_failure_not_a_pass(app: FastAPI) -> None:

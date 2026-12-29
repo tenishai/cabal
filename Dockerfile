@@ -10,10 +10,10 @@
 #     build arg: those are printed in the build log and kept in the build
 #     stage's metadata and cache (cabal#250).
 # techne itself is fetched from that index ALONE, then installed as a file, so
-# only its dependencies come from PyPI. The name `techne` on PyPI belongs to
-# someone else (0.0.2 as of 2026-10-01); with the index as an *extra* index,
-# pip would take whichever index offers the highest version, and a later
-# release there would land in this image.
+# only its dependencies come from PyPI. PyPI has it too, as `tenish-techne`
+# (the bare name `techne` there is someone else's); with the index as an
+# *extra* index, pip would take whichever index offers the highest version,
+# and a later release on PyPI would land in this image.
 # From the index, techne is pinned to one wheel by version AND sha256
 # (TECHNE_VERSION, TECHNE_WHEEL_SHA256). Anything with write access to the
 # index can publish a file under a version number, so the version alone names
@@ -62,10 +62,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-# See CABAL-DECISIONS D-008/D-012 for why techne is a build input. When it
-# lands on PyPI, drop the techne stage and the install branch below and add a
-# `tenish-techne>=` pin at the current TECHNE_VERSION to pyproject.toml's
-# dependencies.
+# See CABAL-DECISIONS D-008/D-012 for why techne is a build input. It is
+# on PyPI now, but stays an optional extra in pyproject.toml, and the image
+# still takes a sibling checkout or the one wheel pinned below.
 COPY --from=techne / /build/techne
 COPY --from=liminal / /build/liminal
 ARG EXTRA_INDEX_URL=""
@@ -82,8 +81,8 @@ ARG TECHNE_WHEEL_SHA256=1e9371c5fa89351da16a3e703cf0178a79eb250dc87fd732b05c2d4b
 ARG TECHNE_ANY_VERSION=""
 # liminal from the index too, when the image must carry the [mcp] extra
 # (identity.toml sets `[liminal] url`, cabal#126): --build-arg WITH_MCP=1.
-# Fetched from the index ALONE and pinned, for the same name-squatting
-# reason as techne; its own dependencies are public names and come from
+# Fetched from the index ALONE and pinned, for the same reason as
+# techne; its own dependencies are public names and come from
 # PyPI. A sibling checkout (--build-context liminal=…) still wins.
 ARG WITH_MCP=""
 # liminal v0.12.0 (tag at 83d83e9). The wheel builds reproducibly from the tag

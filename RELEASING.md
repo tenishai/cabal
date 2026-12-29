@@ -1,9 +1,11 @@
 # Releasing cabal
 
 A cabal release is a version bump in a pull request, a tag on the merge commit, the image
-on ghcr, a GitHub release carrying the wheel, and the wheel on the tenish package index. The
-tag starts `.github/workflows/release.yml`, which builds and publishes the image and creates
-the GitHub release; the wheel is still done by hand. This file records what 0.4.0 and
+on ghcr, a GitHub release carrying the wheel, and the wheel on the tenish package index and
+on pypi.org. The tag starts `.github/workflows/release.yml`, which builds and publishes the
+image, creates the GitHub release, and publishes the sdist and wheel to pypi.org as
+`tenish-cabal` by Trusted Publishing (its `pypi` job). The wheel on the GitHub release and on
+the tenish index is still done by hand. This file records what 0.4.0 and
 0.5.0rc1 actually did, plus the image workflow added after 0.5.0.
 
 Release order across the suite: techne first, then liminal, then cabal. cabal's `mcp`,
@@ -28,6 +30,15 @@ uv pip compile --index tenish=https://pypi.tenish.ai/simple release.in
 It must resolve with no conflict. Then install the
 result where it is going and run it. The index asks for a token during the limited release.
 
+Then list the work waiting on this release: every issue, PR or brief held "until a cabal
+release carrying X" (search open issues and PRs in tenishai/ergon and tenishai/agents for
+the previous version, and ask the primus for held briefs). For each one, show it can be
+built on the candidate the way its downstream calls it, not only that the version set
+installs. cabal 0.6.0 shipped push subscriptions in the server while `cbl dispatch` had no
+option to send one, and ergon only reaches cabal through `cbl`; ergon issue 57, which was
+waiting on that release, couldn't be built, and 0.6.1 followed the same day. Put the list,
+with what you ran for each, in the release PR body.
+
 ## The release PR
 
 One pull request, titled `release: cabal X.Y.Z`, as #388 (0.4.0) and #415 (0.5.0rc1) were. It
@@ -37,7 +48,9 @@ carries:
   metadata, so this is the only place the number lives). The rc is written `0.5.0rc1`.
 - `CHANGELOG.md`: rename `## [Unreleased]` to `## [X.Y.Z] — YYYY-MM-DD` and put a fresh empty
   `## [Unreleased]` above it. Add an `### Upgrading` section: migrations (they apply at
-  startup), config changes, and what an operator must run.
+  startup), config changes, and what an operator must run. When the release adds a
+  migration, an Upgrading entry must name the new Alembic head; the release check below
+  fails without one.
 - `requirements-sources.txt`: the techne and liminal tags a non-dev install picks up. The
   0.4.0 PR moved them (techne v0.18.2 to v0.19.0, liminal v0.5.0 to v0.7.1) and said so in
   Upgrading. The Dockerfile pins liminal and techne wheels by version and sha256
@@ -54,13 +67,49 @@ carries:
 Check `git log --oneline v<previous>..HEAD` against `[Unreleased]`
 and add whatever is missing.
 
+### The migration check
+
+`scripts/check_release_migrations.py` (issue #259) compares the Alembic head at the
+previous release tag with the head now. If the head moved, the section being released must
+have an entry under `### Upgrading` that names the new head's revision id. Otherwise the
+script exits 1. It reads the two heads by different means: the current head comes from
+Alembic's own `ScriptDirectory` on the working tree, and the tag's head comes from parsing
+the revision files out of `git show <tag>:src/cabal/migrations/versions/...` without
+running them. That way, one parser bug can't give the same wrong answer twice. A revision
+file either side can't read, or a released migration that has since gone missing, exits 2.
+That is never a pass.
+
+```
+python scripts/check_release_migrations.py --unreleased --emit   # a draft Upgrading line
+python scripts/check_release_migrations.py --unreleased          # before the rename
+python scripts/check_release_migrations.py                       # after it: the topmost dated section
+```
+
+The previous tag is the nearest `v*` tag reachable from HEAD, skipping one on HEAD itself;
+`--since vX.Y.Z` names another. The draft names every revision added since the tag; edit
+its wording, but keep the head's id in it. A release with no migration says
+`- **No database migrations.**`, as before, and the check passes it without reading the
+CHANGELOG.
+
+In CI, `.github/workflows/release-pr.yml` runs the check on a PR whose title starts
+`release: cabal ` (with the trailing space), against the topmost dated section. That is the section the PR is releasing,
+since it has already renamed `[Unreleased]`. On every other PR to main, the same job only
+writes the draft line to its summary. The job is not one of the checks the ruleset
+requires, so read it before you merge a release PR. A red `release-migrations` has one of
+two causes, and the log says which. Exit 1 (`FAIL:`) means the head moved and the section
+has no Upgrading entry naming it. Exit 2 (`error:`) means the check couldn't run: it
+couldn't read a head or the tag, or couldn't find the section in the CHANGELOG. That
+needs fixing either way. The draft step can exit 2 too, on any PR, when it can't read a
+head or the tag.
+
 Run the full suite before you open the PR. The PR needs the `ci` and `dco` checks, one
 review, and a squash merge. `pyproject.toml` is code, so Prudence reviews it through the
 code-owner rule, and the Fates review a release PR as they do any other (#415 took a round of
 review fixes).
 Prudence is the project's AI code reviewer, the code owner for everything but docs. The Fates
-are its review pipeline: Temperance checks the assertions a change adds, then Prudence
-reviews correctness and approves or asks for changes.
+are its review pipeline: Constance checks that a claim agrees everywhere it appears, Temperance
+checks the assertions a change adds, then Prudence reviews correctness and approves or asks for
+changes.
 
 ## Tag the merge commit
 
@@ -89,6 +138,14 @@ image reports the version and has no fixable high or critical vulnerability (apa
 to `ghcr.io/tenishai/cabal` under `vX.Y.Z` and the short sha, for amd64 and arm64, with an
 SBOM and provenance. It then creates the GitHub release from the CHANGELOG section if none
 exists, attaches the image SBOM and its checksum, and writes the image digest into the text.
+Last, its `pypi-build` job builds the sdist and wheel at the tag and checks them with
+`twine check --strict`, with no upload token, and its `pypi` job uploads those files to
+pypi.org as `tenish-cabal` by Trusted Publishing, in the `pypi` environment, with no token
+stored in the repository. The publishing job runs nothing of its own: the build fetches
+unpinned packages from PyPI, so it is kept away from the upload token. That needs a
+trusted publisher on pypi.org for `tenish-cabal` (owner `tenishai`, repository `cabal`,
+workflow `release.yml`, environment `pypi`), set up once by a PyPI owner of the project;
+without it the upload fails and the image and GitHub release stand. A re-run skips files PyPI already has.
 A failed run is re-run from the tag with `gh workflow run release.yml --ref vX.Y.Z`. If
 the image for that tag is already on ghcr, the re-run does not build or push it again (a
 rebuild would get a new digest under the same tag). It checks the published image, scans it
@@ -98,8 +155,8 @@ GitHub release with its digest. The existence check fails the run on any answer 
 
 Before the tag, dry-run the workflow from main: `gh workflow run release.yml --ref main`. It
 runs `test.yml` and the arm64 job, builds the image, checks the version inside it, scans it, makes the SBOM, and
-runs the existence check against `v<version>` with the release's token, and publishes
-nothing. The scan depends on that day's vulnerability feed, so do this the same
+runs the existence check against `v<version>` with the release's token, builds and checks
+the sdist and wheel (the `pypi-build` job), and publishes nothing. The scan depends on that day's vulnerability feed, so do this the same
 day as the tag; a failure found on the tag means a new version, since a tag is never moved.
 A scan failure has two answers: move the package to a fixed version, or, when the vulnerable
 code can't be reached in the image, add an entry to `.grype.yaml` that names the advisory, the
@@ -157,6 +214,7 @@ review, in its own PR:
 
 ## Not yet
 
-The wheel is built and published by hand. The image carries liminal at the tag the
+The wheel on the GitHub release and on the tenish index is built and published by hand;
+only pypi.org gets it from the workflow. The image carries liminal at the tag the
 Dockerfile's `LIMINAL_VERSION` names, checked out from tenishai/liminal like techne, so a
 liminal release that cabal should ship needs a `LIMINAL_VERSION` bump here before the tag.

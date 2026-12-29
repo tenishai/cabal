@@ -1,4 +1,4 @@
-"""SecretsBackend Protocol and the default Fernet+SQLite implementation.
+"""SecretsBackend Protocol and the default Fernet implementation on cabal's database.
 
 The Protocol abstracts secrets storage so cabal can support multiple backends
 without changing call sites. Default impl (SqliteFernetBackend) is the existing
@@ -82,7 +82,9 @@ class SecretsBackend(Protocol):
 
 @dataclass(slots=True)
 class SqliteFernetBackend:
-    """Default SecretsBackend: stores in cabal's SQLite DB, encrypted with Fernet.
+    """Default SecretsBackend: stores in cabal's database (SQLite, or Postgres per
+    issue 523), encrypted with Fernet. The name is kept from when SQLite was the
+    only backend.
 
     This is the only backend with first-party support today; it wraps the
     existing module-level functions in `cabal.core.secrets` so behavior is

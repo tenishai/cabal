@@ -89,6 +89,9 @@ Dispatch logic added to a handler is in the wrong layer.
 
 ## Docs
 
+Keep the README short (under 700 words): it is the PyPI page, so its links are absolute and it has no
+Mermaid. New detail goes in `docs/reference.md` or its own page, and the README links to it.
+
 `docs/architecture.md` is the current description. `docs/proposals/` are design notes, not
 documentation of current behaviour — several are stale or superseded (#205), and several
 cite the original Cabal design document, which is not in this repo (#202). Do not treat a proposal as a spec

@@ -1,4 +1,4 @@
-"""DelegationBudgetStore Protocol + default SQLite implementation.
+"""DelegationBudgetStore Protocol + the default implementation on cabal's own database.
 
 cabal#174. `DelegationBudgetGuardrail` bounds how many delegations one
 conversation may make, and held that count in process memory only -- so the
@@ -8,7 +8,7 @@ the task came back, the counter did not, and the storm was rebuilt against a
 fresh budget.
 
 Same Protocol-over-impl shape as `CheckpointStore` and `SecretsBackend`, and
-for the same reason: a Postgres or Redis backend plugs in without the guard
+for the same reason: another backend (Redis, say) plugs in without the guard
 changing, and `NoOpDelegationBudgetStore` keeps a standalone install (and the
 test suite) from needing a database to get a bounded guard.
 
@@ -19,8 +19,8 @@ WHY THE HOT PATH NEVER CALLS THIS DIRECTLY
 calls it concurrently across legs sharing one guard instance, and an
 await-free `async def` runs atomically to completion on a cooperative event
 loop -- that atomicity is the only thing protecting the counter from a data
-race. `cabal.core.db` is `sqlite+aiosqlite`, so every method here is an
-`await` and none of them may be awaited from `check()`.
+race. `cabal.core.db` is async (aiosqlite, or asyncpg on Postgres), so every
+method here is an `await` and none of them may be awaited from `check()`.
 
 So the guard uses this store at two points that are NOT the hot path:
 
@@ -68,10 +68,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
 
 from sqlalchemy import delete, func, select
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cabal.core.db import open_session
+from cabal.core.db import dialect_name, open_session, upsert_insert
 
 __all__ = [
     "DelegationBudgetStore",
@@ -157,7 +156,9 @@ class NoOpDelegationBudgetStore:
 
 
 class SqliteDelegationBudgetStore:
-    """Default store -- the same SQLite database as the rest of cabal core."""
+    """Default store -- the same database as the rest of cabal core: SQLite, or
+    Postgres when `CABAL_DB_URL` names it (issue 523). The name is kept from
+    when SQLite was the only backend, so imports and config don't change."""
 
     __slots__ = ("sessionmaker",)
 
@@ -170,18 +171,20 @@ class SqliteDelegationBudgetStore:
         from cabal.core.models import DelegationBudget
 
         async with open_session(self.sessionmaker) as session:
-            stmt = sqlite_insert(DelegationBudget).values(
+            stmt = upsert_insert(session, DelegationBudget).values(
                 session_key=session_key,
                 count=count,
                 updated_at=datetime.now(UTC),
             )
             # `max(stored, incoming)` -- SQLite's two-argument max is the scalar
-            # one, not the aggregate. This is where the monotonic property in
-            # the Protocol docstring is actually enforced.
+            # one, not the aggregate; Postgres spells the scalar one `greatest`
+            # (its `max` is only the aggregate). This is where the monotonic
+            # property in the Protocol docstring is actually enforced.
+            larger = func.greatest if dialect_name(session) == "postgresql" else func.max
             stmt = stmt.on_conflict_do_update(
                 index_elements=[DelegationBudget.session_key],
                 set_={
-                    "count": func.max(DelegationBudget.count, stmt.excluded.count),
+                    "count": larger(DelegationBudget.count, stmt.excluded.count),
                     "updated_at": stmt.excluded.updated_at,
                 },
             )

@@ -25,6 +25,7 @@ import typer
 
 from cabal import __version__
 from cabal.cli import client as api
+from cabal.cli.work import work_app
 
 app = typer.Typer(
     name="cbl",
@@ -266,6 +267,32 @@ def parse_when(value: str, now: datetime | None = None) -> str:
     return when.isoformat()
 
 
+def _notify_url(value: str) -> str:
+    """`--notify` target (`<agent>` or `command:<name>`) to its push url, or a
+    BadParameter before any request is made."""
+    kind, sep, name = value.partition(":")
+    if not sep:
+        kind, name = "agent", value
+    elif kind != "command":
+        raise typer.BadParameter(
+            f"{value!r}: use <agent> or command:<name>", param_hint="--notify"
+        )
+    if not name or "/" in name or any(ch.isspace() for ch in name) or ":" in name:
+        raise typer.BadParameter(
+            f"{value!r}: the name must be non-empty, with no '/', ':' or whitespace",
+            param_hint="--notify",
+        )
+    url = f"cabal:{kind}/{name}"
+    from cabal.core.a2a.v1 import push_target  # the server's own check, so the limits can't drift
+
+    if push_target(url) is None:
+        raise typer.BadParameter(
+            f"{value!r}: the server refuses this name (too long; the limit is in push_target)",
+            param_hint="--notify",
+        )
+    return url
+
+
 @app.command("dispatch")
 def dispatch(
     target: str = typer.Argument(
@@ -315,9 +342,23 @@ def dispatch(
             "It waits as `scheduled`; `cbl task <id> --cancel` cancels it before it starts."
         ),
     ),
+    notify: str | None = typer.Option(
+        None,
+        "--notify",
+        help=(
+            "Tell this subscriber when the task settles (needs --detach): an agent "
+            "name, or command:<name> for a [notify.commands] entry. One subscriber "
+            "per dispatch."
+        ),
+    ),
 ) -> None:
     """Send a one-shot A2A Task and print the response."""
     extra = _metadata_option(metadata)
+    notify_url: str | None = None
+    if notify is not None:
+        if not detach:
+            raise typer.BadParameter("needs --detach", param_hint="--notify")
+        notify_url = _notify_url(notify)
     if not_before is not None:
         if not detach:
             raise typer.BadParameter("needs --detach", param_hint="--not-before")
@@ -343,7 +384,12 @@ def dispatch(
             extra = {"metadata": {**extra.get("metadata", {}), "cabal_group": group}}
         if detach:
             task = api.dispatch_detached(
-                token=token, target=target, message_text=message, context_id=context, **extra
+                token=token,
+                target=target,
+                message_text=message,
+                context_id=context,
+                **extra,
+                **({"notify_url": notify_url} if notify_url else {}),
             )
             if raw:
                 typer.echo(json.dumps(task, indent=2))
@@ -353,6 +399,8 @@ def dispatch(
                 suffix = f", starts at {when}" if when else ""
                 if group is not None:
                     suffix += f", for the next idle member of {group}"
+                if notify is not None:
+                    suffix += f", notifies {notify}"
                 typer.echo(f"{task['id']} [{_state_name(task)}{suffix}]")
             return
         response = api.dispatch(
@@ -944,14 +992,65 @@ def tasks_cmd(
         True, "--running/--no-running", help="List the tasks running now (the default)."
     ),
     scheduled: bool = typer.Option(
-        False, "--scheduled", help="List the tasks waiting for their start time instead."
+        False, "--scheduled",
+        help=(
+            "List the tasks waiting to start (a start time, a busy agent or group, "
+            "a held concurrency key, an agent that is down) instead."
+        ),
+    ),
+    tree: str | None = typer.Option(
+        None, "--tree", metavar="TASK_ID",
+        help="Show the tree TASK_ID is in: its root's budget, spend so far and open tasks.",
+    ),
+    all_tasks: bool = typer.Option(
+        False, "--all", help="With --tree, also list the tree's settled tasks (every descendant of the root).",
     ),
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
     """The tasks running now, oldest first, and whether cabal is draining
     (cabal issue 405). Exits 0 either way: read the list, not the exit code.
-    `--scheduled` lists the tasks waiting to start (issue 406). Past tasks
-    are `cbl conversations list`."""
+    `--scheduled` lists the tasks waiting to start (issue 406). `--tree`
+    shows a task tree (issue 533); `--tree --all` adds its settled tasks
+    (ergon issue 109). Past tasks are `cbl conversations list`."""
+    if tree is not None:
+        body = _call_admin(api.task_tree, token=_operator_token(), task_id=tree, all_tasks=all_tasks)
+        if as_json:
+            typer.echo(json.dumps(body, indent=2))
+            return
+        spend = body.get("spend", {})
+        budget = body.get("root_budget")
+        charged = spend.get("input_tokens", 0) + spend.get("output_tokens", 0)
+        typer.echo(f"root {body['root_id']} ({body.get('root_state') or '?'})")
+        typer.echo(
+            f"spent {charged} input + output tokens"
+            + (f" of {budget}" if budget is not None else " (no root budget)")
+            + f" in {spend.get('calls', 0)} calls; cache write {spend.get('cache_write_tokens', 0)},"
+            f" cache read {spend.get('cache_read_tokens', 0)}"
+        )
+        if all_tasks:
+            rows = body.get("descendants", [])
+            if not rows:
+                typer.echo("(no tasks under the root)")
+                return
+            header = f"{'TASK':<36} {'AGENT':<22} {'STATE':<15} {'UPDATED':<20} PARENT"
+            typer.echo(header)
+            typer.echo("-" * len(header))
+            for r in rows:
+                typer.echo(
+                    f"{r['task_id']:<36.36} {r['agent']:<22.22} {r['state']:<15.15} "
+                    f"{(r.get('updated_at') or '')[:19]:<20} {r.get('parent_task_id') or '-'}"
+                )
+            return
+        rows = body.get("open", [])
+        if not rows:
+            typer.echo("(no open tasks under the root)")
+            return
+        header = f"{'TASK':<36} {'AGENT':<22} STATE"
+        typer.echo(header)
+        typer.echo("-" * len(header))
+        for r in rows:
+            typer.echo(f"{r['task_id']:<36.36} {r['agent']:<22.22} {r['state']}")
+        return
     if scheduled:
         body = _call_admin(api.scheduled_tasks, token=_operator_token())
         if as_json:
@@ -961,7 +1060,7 @@ def tasks_cmd(
         if not rows:
             typer.echo("(no tasks scheduled)")
             return
-        header = f"{'TASK':<36} {'AGENT':<22} {'STARTS':<26} CALLER"
+        header = f"{'TASK':<36} {'AGENT':<22} {'STARTS':<26} {'KEY':<24} CALLER"
         typer.echo(header)
         typer.echo("-" * len(header))
         for r in rows:
@@ -969,8 +1068,11 @@ def tasks_cmd(
                 f"{r['task_id']:<36.36} "
                 f"{('group:' + r['target_group']) if r.get('target_group') else r['target_agent']:<22.22} "
                 f"{(r.get('not_before') or '?'):<26.26} "
+                f"{(r.get('concurrency_key') or '-'):<24.24} "
                 f"{r.get('caller_agent') or '-'}"
             )
+            for d in r.get("agents_down") or []:  # issue 531
+                typer.echo(f"  waiting on {d['agent']}: down since {d['down_since']}")
         return
     if not running:
         typer.echo("only --running is supported; for past tasks use `cbl conversations list`", err=True)
@@ -1027,10 +1129,28 @@ def _print_run(run: dict[str, Any]) -> None:
         f"{run['id']}  {run['repo']}#{run['pr']} at {run['sha'][:12]}  round {run['round']}  "
         f"{run['state']}" + (f" ({run['reason']})" if run.get("reason") else "")
     )
+    if run.get("left_out"):
+        typer.echo(f"  ! leaves out {', '.join(run['left_out'])}, a seat this repo runs by default")
     for step in run.get("steps", []):
         extra = f"  task {step['task_id']}" if step.get("task_id") else ""
         outcome = f"  {json.dumps(step['outcome'])}" if step.get("outcome") else ""
         typer.echo(f"  {step['idx']}. {step['seat']:<14} {step['state']}{extra}{outcome}")
+        for flag in _seat_flags(step.get("outcome") or {}):
+            typer.echo(f"     ! {flag}")
+
+
+def _seat_flags(outcome: dict[str, Any]) -> list[str]:
+    """The review engine's marks of a wedged seat (issue 503), one line each."""
+    flags = [
+        f"task {t} is overdue: still running long past step_timeout_s"
+        for t in outcome.get("overdue") or []
+    ]
+    flags += [
+        f"task {a.get('task_id')} did not stop when aborted ({a.get('reason')})"
+        for a in outcome.get("aborts") or []
+        if a.get("took") is False
+    ]
+    return flags
 
 
 @review_app.command("start")
@@ -1039,21 +1159,40 @@ def review_start_cmd(
     pr: int = typer.Argument(..., help="Pull request number."),
     sha: str = typer.Option(..., "--sha", help="The full 40-character head commit to review."),
     seats: str = typer.Option(
-        "", "--seats", help="Comma-separated seats in order. Default: temperance,prudence."
+        "", "--seats", help="Comma-separated seats in order. Default: the repo's seats, else the set's [review] seats_default."
+    ),
+    final: bool = typer.Option(
+        False, "--final", help="Review past the round cap, with every seat; any head past the cap may use it (issues 555, 566)."
     ),
     as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
 ) -> None:
     """Queue a review of REPO#PR at --sha. The same head queued twice returns
-    the first run; a head is reviewed once."""
+    the first run; a head has one run, and only a failed one is queued again
+    (`cbl review retry`). Past the round cap it is refused without --final."""
     seat_list = [s.strip() for s in seats.split(",") if s.strip()] or None
     body = _call_admin(
-        api.review_start, token=_operator_token(), repo=repo, pr=pr, sha=sha, seats=seat_list
+        api.review_start, token=_operator_token(), repo=repo, pr=pr, sha=sha, seats=seat_list, final=final
     )
     if as_json:
         typer.echo(json.dumps(body, indent=2))
         return
     if not body.get("created"):
         typer.echo("already queued for this head:")
+    _print_run(body["run"])
+
+
+@review_app.command("retry")
+def review_retry_cmd(
+    repo: str = typer.Argument(..., help="owner/name"),
+    pr: int = typer.Argument(..., help="Pull request number."),
+    as_json: bool = typer.Option(False, "--json", help="Print the raw JSON body."),
+) -> None:
+    """Queue the newest run of REPO#PR again, at its next round, if it failed.
+    A run with a verdict, or one still open, is refused."""
+    body = _call_admin(api.review_retry, token=_operator_token(), repo=repo, pr=pr)
+    if as_json:
+        typer.echo(json.dumps(body, indent=2))
+        return
     _print_run(body["run"])
 
 
@@ -1100,7 +1239,61 @@ def review_cancel_cmd(
     _print_run(body["run"])
 
 
+def _identity_file(config: str) -> Path:
+    """The identity.toml a command reads, or exit 2 saying there is none, as on a new install."""
+    from cabal.config.home import resolve_identity_path
+
+    path = resolve_identity_path(config)
+    if not path.is_file():
+        typer.echo(f"no identity.toml at {path}; name another with --config", err=True)
+        raise typer.Exit(code=2)
+    return path
+
+
+def _stop_target(config: str, repo: str) -> Path:
+    """The stop-flag file for `repo` (or every repo, when empty), from identity.toml."""
+    from cabal.config.identity import load_identity, resolve_data_dir
+    from cabal.core import review_rules as rules
+
+    path = _identity_file(config)
+    identity = load_identity(path)
+    cfg = identity.review
+    stop_file, stop_dir = rules.stop_paths(cfg.stop_file, cfg.stop_dir, resolve_data_dir(identity, path))
+    return rules.repo_flag(stop_dir, repo) if repo else rules.global_flag(stop_file)
+
+
+_CONFIG_OPT = typer.Option("", "--config", help="Path to identity.toml (as for `daemon up`).")
+
+
+@review_app.command("stop")
+def review_stop_cmd(
+    why: str = typer.Option(..., "--why", help="Recorded in the flag."),
+    repo: str = typer.Option("", "--repo", help="owner/name; empty stops every repo."),
+    config: str = _CONFIG_OPT,
+) -> None:
+    """Hold every `[[review.on]]` rule (issue 456): a manual stop that only a
+    person clears (`cbl review resume`). Runs themselves keep going."""
+    from cabal.core import review_rules as rules
+
+    flag = rules.set_stop(_stop_target(config, repo), by="manual", why=why)
+    typer.echo(f"stopped: {flag.path}")
+
+
+@review_app.command("resume")
+def review_resume_cmd(
+    repo: str = typer.Option("", "--repo", help="owner/name; empty clears the global stop."),
+    config: str = _CONFIG_OPT,
+) -> None:
+    """Clear a stop set with `cbl review stop`. Rules held by it fire at the next
+    tick, however long the stop lasted."""
+    from cabal.core import review_rules as rules
+
+    path = _stop_target(config, repo)
+    typer.echo(f"cleared: {path}" if rules.clear_stop(path, by="manual") else f"no stop at {path}")
+
+
 app.add_typer(review_app, name="review")
+app.add_typer(work_app, name="work")
 
 
 conv_app = typer.Typer(help="Browse past Task conversations.")
@@ -1257,8 +1450,27 @@ def primus_rotate(
         typer.echo(f"  note: {body['note']}")
 
 
-persona_app = typer.Typer(help="Persona lifecycle — graduate and absorb sovereign peers.")
+persona_app = typer.Typer(help="Personas: what one can reach, and graduate or absorb sovereign peers.")
 app.add_typer(persona_app, name="persona")
+
+
+@persona_app.command("reach")
+def persona_reach(
+    name: str = typer.Argument(..., help="The persona whose reach to print."),
+    config: str = typer.Option("", help="Path to identity.toml. Default: as `cbl daemon up` finds it."),
+) -> None:
+    """Print what a persona can reach by delegating: every persona its edges lead to, and
+    their handlers (cabal#155). A subordinate runs under its own policy, not its caller's."""
+    from cabal.config.identity import load_identity
+    from cabal.config.reach import reach, render
+
+    identity = load_identity(_identity_file(config))
+    try:
+        typer.echo(render(reach(identity, name)), nl=False)
+    except KeyError:
+        known = ", ".join(sorted(identity.personas)) or "none"
+        typer.echo(f"no persona {name!r} in identity.toml (declared: {known})", err=True)
+        raise typer.Exit(code=2) from None
 
 
 @persona_app.command("graduate")

@@ -31,6 +31,7 @@ from tests.test_review_merge import (
     SHA,
     MergeGitHub,
     _cancel,
+    _earlier,
     _engine,
     _error,
     _merging,
@@ -177,6 +178,30 @@ async def test_an_update_with_green_ci_and_the_same_diff_merges_the_new_head(app
     assert gh.on_base_reads == []  # the second parent is the recorded base tip: no reachability read
     assert "touches src/app.py" in record["refused"]
     assert len(gh.comments) == 1 and gh.comments[0].startswith("cabal merged this PR")
+
+
+@pytest.mark.parametrize("history, merged", [
+    ([{"constance": "passed"}, {"constance": "stopped"}], False),
+    ([{"constance": "stopped"}, {"constance": "passed"}], True),
+])
+async def test_the_concordance_check_counts_rounds_on_the_update_path(
+    app: FastAPI, history: list[dict[str, str]], merged: bool
+) -> None:
+    # Issue 562: here the check reads the update's merge commit, not the run's sha;
+    # the approved run still counts once, as round 3.
+    for i, steps in enumerate(history):
+        await _earlier(app, f"{i + 1:040x}", steps, hours_ago=10 - i)
+    gh = UpdateGitHub()
+    engine = _engine(app, gh, _on(concordance_seat="constance"))
+    run_id = await _merging(app)
+    await engine.tick()  # refused at SHA: the branch is updated
+    await engine.tick()  # NEW: the merge checks run against it
+    body = await _run(app, run_id)
+    assert gh.updates == [SHA]
+    assert body["state"] == ("merged" if merged else "unmerged"), body
+    if not merged:
+        assert "round 3 and no passing constance step since round 2" in body["reason"]
+        assert gh.merges == []
 
 
 async def test_a_conflict_stops_with_a_comment(app: FastAPI) -> None:

@@ -52,9 +52,10 @@ There are two kinds, and they live in different places.
 | Send one task to a persona | `cbl dispatch <agent> "text"` |
 | Send a long task without holding the request open | `cbl dispatch --detach <agent> "text"`, then `cbl task <id> --wait` |
 | Send work that starts later | `cbl dispatch --detach --not-before 17:00 <agent> "text"` (HH:MM is this machine's time zone, or give an ISO 8601 time); `cbl tasks --scheduled` lists what's waiting, `cbl task <id> --cancel` cancels one |
+| Be told when a detached task settles | `cbl dispatch --detach --notify <agent> "text"` hands the result to that agent, or `--notify command:<name>` runs a command the operator names under `[notify.commands]` in identity.toml; one subscriber per dispatch, and it needs `--detach` |
 | Send work to whichever member of a group is free | `[groups]` in identity.toml names the members in order; `cbl dispatch --detach group:<name> "text"` starts it on the first member with nothing running, and it waits as `scheduled` while all are busy |
 | Answer a task that stopped with questions | `cbl task <id> --answer "text"` (state `input-required`) puts it back in the queue; a group task goes to the next idle member, any other to the agent that asked |
-| Have a pull request reviewed, and merged when approved | `cbl review start <owner/repo> <pr> --sha <sha>`, or label the PR `ready-for-review` in a repo under `[review.repos]`; `cbl review list`, `show`, `cancel` follow it. Needs `[review] enabled = true`; `merge = true` on a repo adds the merge gate |
+| Have a pull request reviewed, and merged once a reviewer posts an approval | `cbl review start <owner/repo> <pr> --sha <sha>`, or label the PR `ready-for-review` in a repo under `[review.repos]`; `cbl review list`, `show`, `cancel` follow it, and `retry` queues a failed run again. Needs `[review] enabled = true`; `merge = true` on a repo adds the merge gate |
 | Talk to a persona | `cbl chat <agent>`, or the terminal UI `cabal` (boots its own in-process app) |
 | See who is registered | `cbl status`, which also shows live Claude Code sessions that run the presence hook |
 | Watch events as they happen | `cbl tail` |
@@ -64,6 +65,7 @@ There are two kinds, and they live in different places.
 | Mint a token for a service or another agent | `cbl token mint-service ...` |
 | Pick up `identity.toml` edits without a restart | `cbl reload identity` |
 | Hand a persona to a remote peer, or take it back | `cbl persona graduate`, `cbl persona absorb` |
+| See every persona and handler one persona can reach by delegating | `cbl persona reach <name>` |
 | Recover from a lost master key | `cbl reset-auth` |
 | Delete an archivist entry for good | `cbl archivist purge <resource_name>` (dry run), then `--apply` |
 | Serve agents outside cabal | A2A v1.0 at `POST /agents/{name}/a2a`; signed cards once `public_url` is set |
@@ -107,6 +109,11 @@ and `max_tokens_override`, plus these, each with a reason to set it:
   opposite of `mcp.allowed_handlers`, where omitting means every handler. Once delegation
   edges are on, set it on every persona that dispatches to another persona, or that dispatch
   is refused. A primus's fan-out to its own subordinates isn't gated by edges.
+  The persona that takes the work runs under its own `mcp.allowed_handlers`, not the
+  caller's, so a persona can reach its own handlers plus those of every persona its edges
+  lead to, and on through theirs. With edges off, a persona with a dispatch route to the
+  others can reach every handler any persona holds.
+  `cbl persona reach <name>` prints that set (issue 155).
 - `leg_token_budget_override` and `fanout_token_budget_override` (primus personas): the
   tokens each worker, the reviewer included, may spend, and the ceiling for the whole
   fan-out. Unset, a worker gets 200,000 and the fan-out one default budget plus one
@@ -135,19 +142,31 @@ URL is `<cabal>/meter/<key>`: cabal forwards each call to the upstream unchanged
 stores or swaps a credential), reads the token usage and charges input plus output tokens to
 the task the agent is running. With no `task_budget` it only measures; `task_budget` and
 `root_budget` refuse calls with a 400 once the task has spent its budget. Spend is in the `meter_spend` table.
+The config's `root_budget` is per root and kept in memory while the root task runs. For a
+budget that covers a whole run, an operator dispatch can carry `cabal_root_budget` (a
+positive int) on the root and `cabal_parent_task` on each later dispatch: the budget is kept
+on the root's row and holds after the root task ends and across a restart, with or without
+`task_budget`. `GET /admin/tasks/<id>/tree` (`cbl tasks --tree <id>`) shows a root's budget,
+spend so far and open tasks; `?all=true` (`--all`) adds every task in the tree, settled ones
+too. A successful call whose response carries no usage is counted
+in `unmeasured_calls` and, where a budget applies, charged `[meter] unmeasured_charge`
+tokens (default 4096) rather than nothing. A task that had a call refused ends `failed` with
+reason code 702 (budget exhausted).
 Reach for it when a federated agent's token spend should count against the task that
 started it.
 
 ### Review runs and the merge gate
 
-`[review] enabled = true` turns on an engine that takes each queued review run (one per pull
-request head) through its seats in order, reading each seat's outcome itself. A watch loop
-queues a run for every open PR carrying `[review] label` in a repo listed under
-`[review.repos."owner/name"]`. A repo with `merge = true` also has approved runs merged, pinned
-to the reviewed commit, once CI is green. With `update_branch = true`, a branch the base
-has overtaken is updated first and merged at that update, if the PR's diff is unchanged
-(`docs/review-base-update.md`). Its keys, and the checks made on a label, are in
-`identity.toml.example`.
+`[review] enabled = true` turns on an engine that takes each queued review run through its
+seats in order, reading each seat's outcome itself. A pull request head has one run, and only
+a failed one is queued again. A watch loop reads every open PR carrying `[review] label` in a
+repo listed under `[review.repos."owner/name"]`: a new head gets a run, a failed head is
+queued again, and a head whose run has ended gets none. A repo with `merge = true` also has
+runs approved by a posted APPROVED review merged, pinned to the reviewed commit, once CI is green. With
+`update_branch = true`, a branch the base has overtaken is updated first and merged at that
+update, if the PR's diff is unchanged (`docs/review-base-update.md`). Its keys, and the
+checks made on a label, are in `identity.toml.example`. `[[review.on]]` rules turn a run's
+end into a dispatch (a fix round, say) and `cbl review stop` holds them (`docs/review-rules.md`).
 
 ### Singleton vs primus
 
@@ -236,30 +255,39 @@ does not turn on. Start from `identity.toml.example` in the repo.
 
 ## How to install
 
-Packages are distributed as `tenish-<name>` from git URLs or a package index.
+cabal needs Python 3.12 or newer and is on PyPI as `tenish-cabal`. The package is enough to run it; no
+clone, account or API key is needed for these steps.
 
-Installing from the git URLs below needs read access to the tenishai repositories. While a
-repository is private, that means a GitHub account in the tenishai organization with git set
-up to use it (an SSH key, or a token through a credential helper); without it, the install
-fails at the git clone step.
+1. Install it in a virtual environment: `pip install tenish-cabal`. Add extras as the table above says, for
+   example `pip install "tenish-cabal[full,tui]"`.
+2. Make a master key, once:
+   `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+   Ask your human where to keep it. It encrypts the signing keys and secrets, and a different key stops the
+   daemon at startup, so don't make a new one each time. Without one the daemon doesn't start.
+3. In the shell that will run the daemon, export it as `CABAL_MASTER_KEY`, and the operator's name as
+   `CABAL_OPERATOR_ID` (or set `[cabal] operator_id`). Without a name, `cbl login` fails.
+4. Run `cbl daemon up` in the background. `curl -fs http://127.0.0.1:7400/healthz` answers once it is up.
+5. Within 5 minutes, take the 6-character code from the `cabal.bootstrap_code` line of its log and run
+   `cbl login --code <CODE>`. A restart gives a new code.
+6. Check it: `cbl dispatch echo "hello cabal"` prints `[completed] echo: hello cabal`.
 
-- Everything wired, from git: `pip install -r requirements-sources.txt ".[full]"` in a
-  clone. `requirements-sources.txt` pins the techne and liminal tags.
+A persona needs more: an `identity.toml` with its block, and a model provider's key in the daemon's
+environment. If 7400 is taken, use `cbl daemon up --port <n>` and export
+`CABAL_URL=http://127.0.0.1:<n>` for the other `cbl` commands.
+
+Other ways to install:
+
 - Development: clone cabal, techne and liminal side by side, then
   `pip install -e ".[dev]" -e ../techne -e ../liminal`.
-- Docker: `make up` as above, or the production `docker-compose.yml` (see the README; it
+- Docker: `make up` as above, or the production `docker-compose.yml` (see `docs/reference.md`; it
   needs three values in `.env` and an `identity.toml` first).
-
-Then set `CABAL_MASTER_KEY` and `CABAL_OPERATOR_ID` (or `[cabal] operator_id`) and run
-`cbl daemon up`. Keep the master key: it encrypts the signing keys and secrets, and a
-different key stops the daemon at startup.
 
 ## Where to go next
 
 - `cbl guide` lists the guides this package carries.
-- README sections: "Quickstart (development)", "Quickstart (Docker Compose)",
-  "Configuration (identity.toml)", "Recovering a lost master key", "Removing an archivist
-  entry", "Seeing the fleet".
+- `docs/reference.md` in the repo (https://github.com/tenishai/cabal/blob/main/docs/reference.md):
+  "Quickstart (development)", "Quickstart (Docker Compose)", "Configuration (identity.toml)",
+  "Recovering a lost master key", "Removing an archivist entry", "Seeing the fleet".
 - In the repo: `identity.toml.example` (every setting, commented), `docs/architecture.md`
   (the current design), `docs/outside-agents.md` (admitting an agent cabal doesn't own),
   `ARCHITECTURE.md` and `docs/arch/` (seam cards, for people changing the code).

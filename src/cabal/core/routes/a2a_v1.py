@@ -14,12 +14,15 @@ with `WWW-Authenticate: Bearer`). Then:
   (spec 3.3.2).
 - `ListTasks` returns the caller's own tasks on this persona (every task on
   it, for the operator), newest status first, a page at a time (#268).
-- `CancelTask` cancels a task running in this process through the
+- `CancelTask` cancels a task this process dispatched through the
   `AbortCoordinator`, waits up to `CANCEL_WAIT_SECONDS` for its dispatch to
-  record the end, and returns the task as it then stands. A finished task, one
-  dispatched outside this process, and one with nothing running behind it get
-  TaskNotCancelableError (-32002); a task the caller may not see gets
-  TaskNotFoundError (#268).
+  record the end, and returns the task as it then stands. For a task sent to
+  a remote agent, the router tells the agent to stop (issue 508); the task
+  ends canceled only once the agent confirms it, and otherwise stays as the
+  agent reports it (an agent with no cancel route, such as a cabal peer or
+  daedalus before 0.11.0, never confirms). A finished task and
+  one with nothing running behind it get TaskNotCancelableError (-32002); a
+  task the caller may not see gets TaskNotFoundError (#268).
 - `SendMessage` may carry `configuration.taskPushNotificationConfig`: the
   caller is told when the task settles (issue 482, `core/subscriptions.py`).
   The url names a cabal agent (`cabal:agent/<name>`) or a command the operator
@@ -59,11 +62,11 @@ import structlog
 from fastapi import APIRouter, Header, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import Float, and_, cast, func, or_, select, update
 
 from cabal.config.identity import CabalConfig, resolve_public_url
 from cabal.core import subscriptions
-from cabal.core.a2a.inbound import inbound_metadata
+from cabal.core.a2a.inbound import TreeRefused
 from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.a2a.v1 import (
     STATE_FROM_V1,
@@ -104,26 +107,37 @@ from cabal.core.a2a.v1_errors import (
 )
 from cabal.core.a2a.version import is_v1, requested_version
 from cabal.core.auth.keys import load_active_signing_key
-from cabal.core.broker.bookkeeping import Staged
+from cabal.core.broker.bookkeeping import IssueNotClaimed, Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
+    ConcurrencyKeyHeld,
     ConfigurationError,
     DispatchError,
     DrainingError,
     GuardrailBlocked,
 )
 from cabal.core.bulletin import store as bulletin_store
-from cabal.core.db import open_session
+from cabal.core.db import open_session, sessionmaker_dialect
 from cabal.core.models import Conversation, Event, TaskSubscription
 from cabal.core.routes._dispatch_auth import (
     DispatchRefusal,
     dispatch_token,
+    inbound_tree,
     is_operator_token,
     task_reader,
     verify_caller,
 )
-from cabal.core.scheduler import announce_end, cancel_scheduled, group_members, parse_not_before
+from cabal.core.scheduler import (
+    announce_end,
+    cancel_scheduled,
+    group_members,
+    key_holder,
+    parse_not_before,
+    serial_agents,
+    serial_busy,
+    task_visible,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -138,8 +152,9 @@ _TERMINAL_STATES = frozenset({"completed", "failed", "canceled", "rejected"})
 _PAUSED_STATES = frozenset({"input-required", "auth-required"})
 # How long CancelTask waits for the canceled dispatch to record its end.
 # Cancellation is cooperative, so a running persona stops at its next safe
-# boundary; past this, CancelTask returns the task as it stands.
-CANCEL_WAIT_SECONDS = 5.0
+# boundary; past this, CancelTask returns the task as it stands. Above the
+# router's CANCEL_REMOTE_TIMEOUT_S, so a remote agent's answer is waited for.
+CANCEL_WAIT_SECONDS = 8.0
 _CANCEL_POLL_SECONDS = 0.05
 _DEFAULT_PAGE_SIZE = 50
 
@@ -356,7 +371,7 @@ async def _send_message(
     cfg = req.configuration
     push: subscriptions.Requested | None = None
     if cfg is not None and cfg.task_push_notification_config is not None:
-        asked = _push_requested(request, cfg.task_push_notification_config, request_id)
+        asked = await _push_requested(request, cfg.task_push_notification_config, request_id)
         if isinstance(asked, JSONResponse):
             return asked
         push = asked
@@ -422,6 +437,28 @@ async def _send_message(
     asked_for = not_before  # the caller's own start time, if any
     if group is not None and not_before is None:
         not_before = datetime.now(UTC)
+    # Issue 507: a serial agent runs one task at a time. A detached task sent
+    # here goes through the Scheduler and starts only once the agent is idle; a
+    # blocking one is refused while it's busy, as on POST /a2a/tasks (a blocking
+    # `cbl dispatch`). The legacy JSON-RPC route, streaming, resume_local, the
+    # review engine and the Notifier don't consult serial_agents.
+    queued_serial = False
+    if group is None and agent_name in serial_agents(request.app.state):
+        if cfg is not None and cfg.return_immediately:
+            if not_before is None:
+                not_before = datetime.now(UTC)
+                queued_serial = True
+        elif (busy := serial_busy(request.app.state, agent_name)) is not None:
+            return _error(
+                request_id,
+                a2a_error(
+                    UNSUPPORTED_OPERATION,
+                    message=(
+                        f"{agent_name} runs one task at a time and is running {busy}; "
+                        "send with returnImmediately to queue behind it"
+                    ),
+                ),
+            )
     # The caller's own claims: what a scheduled task (issue 406) and a 705
     # "waiting" reply's continuation run under. Never the token itself.
     verified = verify_caller(request, raw_token)
@@ -434,9 +471,37 @@ async def _send_message(
         for k in ("sub", "cabal_persona", "cabal_scope", "cabal_operator", "aud", "iat", "exp")
         if k in verified
     }
+    # #401: the cabal_ prefix is cabal's. Issue 533: an operator may put the
+    # task under any recorded task and give a root a budget.
+    try:
+        metadata, tree = await inbound_tree(request, raw_token, req.metadata)
+    except TreeRefused as exc:
+        return _params_error(request_id, str(exc))
+    # Issue 535: an operator's concurrency key. While another task holds it, a
+    # detached task waits as a scheduled row due now (the Scheduler starts it
+    # once the key is free) and a blocking one is refused. A task already going
+    # to the Scheduler (a start time, a group, a serial agent) waits there. A
+    # due scheduled row with the key counts as holding it here: it is ahead in
+    # the queue (an answered task whose agent is busy, say).
+    queued_key = False
+    if tree.concurrency_key is not None and not_before is None:
+        holder = await key_holder(request.app.state.sessionmaker, tree.concurrency_key, queued=True)
+        if holder is not None:
+            if cfg is not None and cfg.return_immediately:
+                not_before = datetime.now(UTC)
+                queued_key = True
+            else:
+                return _error(
+                    request_id,
+                    a2a_error(
+                        UNSUPPORTED_OPERATION,
+                        message=str(ConcurrencyKeyHeld(tree.concurrency_key, holder)),
+                    ),
+                )
     # The task the caller is running now, if it is an agent dispatching from
-    # inside one (issue 482): this task is its child.
-    parent = subscriptions.parent_for(
+    # inside one (issue 482): this task is its child. An operator's declared
+    # parent (issue 533) is taken as it is.
+    parent = tree.parent or subscriptions.parent_for(
         request.app.state.dispatch_router.running,
         verified.get("sub"),
         (req.metadata or {}).get("cabal_parent_task"),
@@ -466,7 +531,7 @@ async def _send_message(
             "contextId": context_id,
             "status": TaskStatus(state="submitted", message=message),
             "history": history,
-            "metadata": inbound_metadata(req.metadata),
+            "metadata": metadata,
         }
     )
     if asked_for is None:
@@ -500,9 +565,13 @@ async def _send_message(
     # The child link and the subscription are written with the task's row, in
     # its transaction (issue 482): a dispatch refused before the row is
     # written stores neither, and the run's end always finds them.
-    bookkeeper = request.app.state.bookkeeper if parent is not None or push is not None else None
+    staged = parent is not None or push is not None or not tree.empty
+    bookkeeper = request.app.state.bookkeeper if staged else None
     if bookkeeper is not None:
-        bookkeeper.stage(task.id, Staged(parent_task_id=parent, push=push, claims=verified))
+        bookkeeper.stage(
+            task.id,
+            Staged(parent_task_id=parent, push=push, claims=verified, root_budget=tree.root_budget, work_issue=tree.work_issue),
+        )
     try:
         try:
             if not_before is not None:
@@ -510,16 +579,33 @@ async def _send_message(
                     target_agent=agent_name, task=task, caller_jwt=token,
                     not_before=not_before, claims=schedule_claims, target_group=group,
                 )
+                scheduler = getattr(request.app.state, "scheduler", None)
+                if (queued_serial or queued_key) and scheduler is not None:  # due now: don't wait for the next poll
+                    scheduler.wake()
             elif detach:
                 # The start phase runs here, so auth is checked and the task's
                 # row exists before the reply; the run phase goes to the
                 # registry and the client polls GetTask (#277).
-                started, run = await request.app.state.dispatch_router.start_detached(
-                    target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
-                    caller_claims=schedule_claims,
-                )
-                detached.spawn(started.id, run)
-                response = started
+                try:
+                    started, run = await request.app.state.dispatch_router.start_detached(
+                        target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
+                        caller_claims=schedule_claims,
+                    )
+                except ConcurrencyKeyHeld:
+                    # Issue 535: another start took the key after the check
+                    # above. Nothing was written; the task waits for the key.
+                    detached.release()
+                    reserve = False
+                    response = await request.app.state.dispatch_router.schedule(
+                        target_agent=agent_name, task=task, caller_jwt=token,
+                        not_before=datetime.now(UTC), claims=schedule_claims,
+                    )
+                    scheduler = getattr(request.app.state, "scheduler", None)
+                    if scheduler is not None:
+                        scheduler.wake()
+                else:
+                    detached.spawn(started.id, run)
+                    response = started
             else:
                 response = await request.app.state.dispatch_router.dispatch(
                     target_agent=agent_name, target_generation=None, task=task, caller_jwt=token,
@@ -540,6 +626,8 @@ async def _send_message(
         raise forbidden(str(exc)) from exc
     except DrainingError as exc:  # before DispatchError too (issue 405)
         return _error(request_id, a2a_error(UNSUPPORTED_OPERATION, message=str(exc)))
+    except (ConcurrencyKeyHeld, IssueNotClaimed) as exc:  # before DispatchError too (issues 535, 581)
+        return _error(request_id, a2a_error(UNSUPPORTED_OPERATION, message=str(exc)))
     except DispatchError as exc:
         return _error(request_id, jsonrpc_error(INTERNAL_ERROR, str(exc)))
 
@@ -551,17 +639,22 @@ async def _send_message(
     return _result(request_id, SendMessageResponseV1(task=v1_task).to_wire())
 
 
-def _push_requested(
+async def _push_requested(
     request: Request, cfg: TaskPushNotificationConfigV1, request_id: Any
 ) -> subscriptions.Requested | JSONResponse:
-    """The push config as a delivery target, or the error that refuses it."""
+    """The push config as a delivery target, or the error that refuses it.
+    An agent target must be registered (`subscriptions.requested_checked`)."""
     if getattr(request.app.state, "notifier", None) is None:
         return _error(
             request_id,
             a2a_error(PUSH_NOTIFICATION_NOT_SUPPORTED, message="this cabal is not sending push notifications"),
         )
     try:
-        return subscriptions.requested(cfg, commands=request.app.state.notifier.commands)
+        return await subscriptions.requested_checked(
+            cfg,
+            commands=request.app.state.notifier.commands,
+            sessionmaker=request.app.state.sessionmaker,
+        )
     except subscriptions.Unsupported as exc:
         return _error(request_id, a2a_error(PUSH_NOTIFICATION_NOT_SUPPORTED, message=str(exc)))
     except subscriptions.Invalid as exc:
@@ -587,16 +680,13 @@ def _visible(
     """Whether the caller may see `row`: a task on this persona that the
     caller sent, or any task on it for the operator. A group task (cabal
     issue 423) is on every member's persona, since which member runs it is
-    settled only when it starts."""
-    if row is None:
-        return False
-    if row.target_agent != agent_name and not (
-        row.target_group is not None
-        and agent_name in (group_members(app_state, row.target_group) or [])
-    ):
-        return False
+    settled only when it starts. The rule is `scheduler.task_visible`, which a
+    wait on tasks (cabal issue 483) applies too."""
     is_operator, sub = _owner_filter(claims)
-    return is_operator or (sub is not None and sub == row.caller_agent)
+    return task_visible(
+        row, agent_name, operator=is_operator, sub=sub,
+        members=lambda group: group_members(app_state, group),
+    )
 
 
 async def _load_row(request: Request, task_id: str) -> Conversation | None:
@@ -646,7 +736,7 @@ async def _replay(
                     Conversation.caller_agent == sub,
                     Conversation.result_json["contextId"].as_string() == context_id,
                 )
-                .order_by(_STATUS_TIME.desc(), Conversation.task_id.desc())
+                .order_by(_status_time(request).desc(), Conversation.task_id.desc())
                 .limit(1)
             )
         ).scalar_one_or_none()
@@ -808,6 +898,11 @@ async def _answer_task(
         "dispatch.group_answered" if group is not None else "dispatch.answered",
         task_id=row.task_id, group=group, asked_by=asker, round=rounds,
     )
+    # Issue 535: the answered task released its key by leaving input-required,
+    # and goes first among the rows waiting on it. Tick now, not at the next poll.
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if row.concurrency_key is not None and scheduler is not None:
+        scheduler.wake()
     refreshed = await _load_row(request, row.task_id)
     assert refreshed is not None
     return _result(request_id, {"task": _row_to_v1(refreshed)})
@@ -849,7 +944,25 @@ def _utc_naive(ts: datetime) -> datetime:
 # Compared as text, the two forms of one instant are unequal. Ordering, the
 # cursor and the timestamp filter therefore all compare julianday(updated_at),
 # which reads both forms as the same number.
+#
+# Postgres (issue 523) stores a real timestamptz, so the same key there is the
+# epoch in seconds as a double. The page token carries whichever number its
+# backend produced; a token is only ever read back by the cabal that issued it.
 _STATUS_TIME = func.julianday(Conversation.updated_at)
+_STATUS_TIME_PG = cast(func.extract("epoch", Conversation.updated_at), Float)
+
+
+def _status_time(request: Request) -> Any:
+    """The sort and cursor key for `updated_at` on this cabal's backend."""
+    return _STATUS_TIME_PG if sessionmaker_dialect(request.app.state.sessionmaker) == "postgresql" else _STATUS_TIME
+
+
+def _status_time_at(request: Request, when: datetime) -> Any:
+    """`when` as a value comparable with `_status_time(request)`."""
+    naive = _utc_naive(when)
+    if sessionmaker_dialect(request.app.state.sessionmaker) == "postgresql":
+        return naive.replace(tzinfo=UTC).timestamp()
+    return func.julianday(naive.isoformat(sep=" "))
 
 
 def _encode_page_token(julian: float, task_id: str) -> str:
@@ -858,7 +971,7 @@ def _encode_page_token(julian: float, task_id: str) -> str:
 
 
 def _decode_page_token(token: str) -> tuple[float, str] | None:
-    """The (julianday(updated_at), task_id) cursor, or None for a token that
+    """The (status time, task_id) cursor, or None for a token that
     does not decode to one. A token is not signed, so a caller can write its
     own cursor; it only moves where the page starts, inside the caller's own
     scope."""
@@ -893,6 +1006,7 @@ async def _list_tasks(
         return _refuse(claims, request_id)
     is_operator, sub = _owner_filter(claims)
     page_size = req.page_size or _DEFAULT_PAGE_SIZE
+    status_time = _status_time(request)
 
     # The tasks on this persona, as `_visible` reads them: its own, and a group
     # task of any group it is in, whichever member runs it (cabal issue 314: an
@@ -914,8 +1028,7 @@ async def _list_tasks(
     if req.status is not None and req.status != "TASK_STATE_UNSPECIFIED":
         where.append(Conversation.state == STATE_FROM_V1[req.status])
     if req.status_timestamp_after is not None:
-        after = _utc_naive(req.status_timestamp_after).isoformat(sep=" ")
-        where.append(_STATUS_TIME >= func.julianday(after))
+        where.append(status_time >= _status_time_at(request, req.status_timestamp_after))
     if req.context_id:
         # The contextId is in the stored Task; a task still in flight has no
         # stored Task yet, so it cannot match (and carries no contextId on the
@@ -927,8 +1040,8 @@ async def _list_tasks(
         julian, task_id = cursor
         page_where.append(
             or_(
-                _STATUS_TIME < julian,
-                and_(_STATUS_TIME == julian, Conversation.task_id < task_id),
+                status_time < julian,
+                and_(status_time == julian, Conversation.task_id < task_id),
             )
         )
     async with open_session(request.app.state.sessionmaker) as session:
@@ -937,9 +1050,9 @@ async def _list_tasks(
         ).scalar_one()
         found = (
             await session.execute(
-                select(Conversation, _STATUS_TIME)
+                select(Conversation, status_time)
                 .where(*page_where)
-                .order_by(_STATUS_TIME.desc(), Conversation.task_id.desc())
+                .order_by(status_time.desc(), Conversation.task_id.desc())
                 .limit(page_size + 1)
             )
         ).all()
@@ -1000,17 +1113,6 @@ async def _cancel_paused(request: Request, row: Conversation) -> dict[str, Any]:
     return _row_to_v1(refreshed)
 
 
-async def _runs_here(request: Request, row: Conversation) -> bool:
-    """Whether the task's dispatch runs in this process, where the
-    AbortCoordinator can reach it: a local handler, not a federated peer."""
-    router = request.app.state.dispatch_router
-    if not router.has_local(row.target_agent):
-        return False
-    async with open_session(request.app.state.sessionmaker) as session:
-        target = await bulletin_store.get_active(session, row.target_agent)
-    return target is None or target.kind != "federated"
-
-
 async def _cancel_task(
     request: Request, agent_name: str, raw_token: str, request_id: Any, params: Any
 ) -> JSONResponse:
@@ -1053,14 +1155,6 @@ async def _cancel_task(
             return _error(
                 request_id, a2a_error(TASK_NOT_CANCELABLE, message=f"the task is already {row.state}")
             )
-    if not await _runs_here(request, row):
-        # TaskNotCancelableError stretches "not in a cancelable state" to
-        # "not cancelable from here"; #261's baseline is to record it as a
-        # deliberate deviation.
-        return _error(
-            request_id,
-            a2a_error(TASK_NOT_CANCELABLE, message="the task runs outside this process; cancel it there"),
-        )
     coordinator = request.app.state.dispatch_router.abort_coordinator
     signalled = coordinator.abort(row.task_id, reason="canceled by the caller (CancelTask)")
     if signalled == 0 and not coordinator.is_aborted(row.task_id):
@@ -1134,7 +1228,7 @@ async def _create_push_config(
                     message=f"the task is {fresh.state} and has settled; there is nothing left to notify",
                 ),
             )
-    asked = _push_requested(request, cfg, request_id)
+    asked = await _push_requested(request, cfg, request_id)
     if isinstance(asked, JSONResponse):
         return asked
     async with open_session(request.app.state.sessionmaker) as session:

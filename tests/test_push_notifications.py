@@ -286,6 +286,7 @@ async def test_push_notif_the_subscription_is_written_in_the_rows_transaction(
     [
         ("https://hooks.example/x", "echo", -32003),  # an outside webhook: not cabal's to call
         ("cabal:command/not-named", "echo", -32602),  # only a command the operator named
+        ("cabal:agent/ghost", "echo", -32602),  # only an agent that is registered (issue 483)
         ("cabal:agent/", "echo", -32003),
     ],
 )
@@ -368,6 +369,8 @@ async def test_push_notif_create_subscribes_to_a_task_that_has_not_settled(
     assert webhook["error"]["code"] == -32003
     no_task = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"url": "cabal:command/wake"})).json()
     assert no_task["error"]["code"] == -32602
+    ghost = (await _rpc(pclient, token, "CreateTaskPushNotificationConfig", {"taskId": task_id, "url": "cabal:agent/ghost"})).json()
+    assert ghost["error"]["code"] == -32602 and "no agent 'ghost' is registered" in ghost["error"]["message"]
     assert [s.config_id for s in await _subs(papp, task_id)] == ["c1"]
 
     gated.release.set()
@@ -773,3 +776,51 @@ async def test_push_notif_idle_returns_when_a_job_is_done_but_not_yet_discarded(
     notifier._pending.add(finished)  # type: ignore[arg-type]
     await notifier.idle()
     assert notifier._pending == set()
+
+
+@pytest.mark.asyncio
+async def test_push_notif_a_notice_joins_the_tree_of_the_task_it_reports_on(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier
+) -> None:
+    """Issue 533: the notice task is recorded under the reported task's parent, so a
+    run's wakes stay in the run's tree."""
+    async with open_session(papp.state.sessionmaker) as session:
+        stored = await load_active_signing_key(session, master_key=papp.state.master_key)
+    assert stored is not None
+    operator = mint(signing_key=stored, sub="operator:test-operator", aud="cabal-core",
+                    scope=["operator"], ttl_seconds=3600)
+    root = await _send(pclient, operator, None, text="root")
+    params = _send_params("cabal:agent/tck", text="worker", contextId="ctx-run")
+    params["metadata"] = {"cabal_parent_task": root}
+    body = (await _rpc(pclient, operator, "SendMessage", params)).json()
+    assert "result" in body, body
+    worker = body["result"]["task"]["id"]
+    worker_row = await _row(papp, worker)
+    assert worker_row is not None and worker_row.parent_task_id == root
+
+    async def told() -> bool:
+        return len(await _events(papp, "push_notice_delivered")) == 1
+
+    await _until(told, "the notice was delivered")
+    await _quiet(papp, notifier)
+    [event] = await _events(papp, "push_notice_delivered")
+    notice = await _row(papp, event.payload_json["notice_task"])  # type: ignore[index]
+    assert notice is not None and notice.target_agent == "tck"
+    assert notice.parent_task_id == root
+
+
+@pytest.mark.asyncio
+async def test_push_notif_a_notice_for_a_task_with_no_parent_has_none(
+    papp: FastAPI, pclient: AsyncClient, notifier: Notifier
+) -> None:
+    token = await _token(papp)
+    await _send(pclient, token, "cabal:agent/tck", contextId="ctx-top")
+
+    async def told() -> bool:
+        return len(await _events(papp, "push_notice_delivered")) == 1
+
+    await _until(told, "the notice was delivered")
+    await _quiet(papp, notifier)
+    [event] = await _events(papp, "push_notice_delivered")
+    notice = await _row(papp, event.payload_json["notice_task"])  # type: ignore[index]
+    assert notice is not None and notice.parent_task_id is None

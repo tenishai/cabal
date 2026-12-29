@@ -18,6 +18,13 @@ Caller-token semantics:
       begins once the room syncs its first set. The gate is SCOPE, not
       the shape of the sub: any caller string is looked up in the table.
 
+Task metadata: every `cabal_*` key a caller may not declare is dropped
+(`a2a/inbound.py`, #401). An operator-scope token may also send
+`cabal_parent_task` and `cabal_root_budget` (issue 533), which go on the
+task's row; a parent cabal has no row for is refused with 400. And
+`cabal_concurrency_key` (issue 535): while another task holds the key, this
+blocking door answers 409 (`router.ConcurrencyKeyHeld`).
+
 Phase 1 surface — the A2A JSON-RPC envelope lands in Phase 2 with
 streaming + tasks/get + resubscribe.
 """
@@ -28,19 +35,22 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from cabal.core.a2a.inbound import inbound_metadata
+from cabal.core.a2a.inbound import TreeRefused
 from cabal.core.a2a.types import Task
 from cabal.core.a2a.version import requested_version
 from cabal.core.auth.jwt import extract_bearer
+from cabal.core.broker.bookkeeping import IssueNotClaimed, Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
+    ConcurrencyKeyHeld,
     DispatchError,
     DrainingError,
     GuardrailBlocked,
     TaskAlreadyRunning,
 )
-from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token
+from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token, inbound_tree
+from cabal.core.scheduler import serial_busy
 
 router = APIRouter(prefix="/a2a", tags=["a2a"])
 
@@ -116,10 +126,28 @@ async def submit_task(
                 ),
             )
 
-    req.task.metadata = inbound_metadata(req.task.metadata)  # #401: the cabal_ prefix is cabal's
     dispatch_token = await _resolve_dispatch_token(request, raw_token, target)
     if isinstance(dispatch_token, JSONResponse):
         return dispatch_token
+    # #401: the cabal_ prefix is cabal's. Issue 533: an operator may place the
+    # task in a tree and give a root a budget.
+    try:
+        req.task.metadata, tree = await inbound_tree(request, raw_token, req.task.metadata)
+    except TreeRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # Issue 507: a blocking `cbl dispatch` comes here, so this door refuses a
+    # busy serial agent as the A2A v1 one does. Checked after the token, so an
+    # unauthenticated caller can't tell whether an agent is busy.
+    if (busy := serial_busy(request.app.state, target)) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{target} runs one task at a time and is running {busy}; dispatch with --detach to queue behind it",
+        )
+    bookkeeper = None if tree.empty else request.app.state.bookkeeper
+    if bookkeeper is not None:
+        bookkeeper.stage(
+            req.task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget, work_issue=tree.work_issue)
+        )
     try:
         return await router_.dispatch(
             target_agent=target,
@@ -146,5 +174,14 @@ async def submit_task(
     # A client's own task id that is still running: 409, not a server fault.
     except TaskAlreadyRunning as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # Issue 535: another task holds the operator's concurrency key. This door
+    # only blocks, so it can't wait for the key: 409, as for a busy serial agent.
+    except ConcurrencyKeyHeld as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IssueNotClaimed as exc:  # issue 581: the plan's rules, not a fault
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except DispatchError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        if bookkeeper is not None:
+            bookkeeper.unstage(req.task.id)

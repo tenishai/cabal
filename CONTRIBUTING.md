@@ -21,7 +21,7 @@ ruff check src tests
 
 Then: branch, commit with `git commit -s` (see [Developer Certificate of
 Origin](#developer-certificate-of-origin)), open a PR. Keep the suite green: CI
-runs ruff and the unit suite on Python 3.12 and 3.13 for every push to main and every pull request against main.
+runs ruff and the unit suite on Python 3.12, 3.13 and 3.14 for every push to main and every pull request against main.
 
 Everyone taking part in this project is expected to follow the
 [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems privately, as
@@ -34,7 +34,9 @@ A few things worth knowing before you spend effort:
   to know it tests what you think.
 - **`mypy src`** is configured in `pyproject.toml` and has no CI job; run it on
   the files you touch.
-- **Releasing** is by hand; [RELEASING.md](RELEASING.md) has the steps.
+- **Releasing** starts with a tag pushed by hand, which publishes the image, the GitHub
+  release and the package on pypi.org; [RELEASING.md](RELEASING.md) has the steps and what
+  is still done by hand.
 - **AGENTS.md** is the context file for AI coding agents, and `CLAUDE.md` is a
   one-line bridge to it. A rule an agent must follow belongs there, not only here.
   It also lists the repo's traps (for example, where the dispatch-token policy
@@ -47,10 +49,21 @@ A few things worth knowing before you spend effort:
   `tests/_vendor/liminal/__init__.py`; `tests/test_vendored_liminal_protocol.py` fails
   against an installed liminal otherwise.
 - **Docker.** `make up` builds the dev stack from sibling checkouts of techne and
-  liminal and needs `docker buildx`; see the README.
+  liminal and needs `docker buildx`; see
+  [docs/reference.md](docs/reference.md#quickstart-docker-compose).
 
 Issues are the place for design discussion. A PR that changes behaviour is easier to
 review when it says what it measured, not only what it intends.
+
+## How this was built
+
+tenishai is a small team of engineers who build with AI coding agents. Most of
+this code was written in pairing sessions with Claude models in Claude Code: a
+person set the design, directed the work and reviewed what landed, and the
+agent wrote much of the code and docs. Many commits name the agent in a
+`Co-Authored-By:` trailer, either a Claude model or the name of the
+agent one of us pairs with. A commit without a trailer may still
+have had AI help.
 
 ## On macOS, put the GNU tools first
 

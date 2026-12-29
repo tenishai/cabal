@@ -109,6 +109,7 @@ from cabal.core.routes import (
     reviews,
     tasks,
     well_known,
+    work,
 )
 
 log = structlog.get_logger(__name__)
@@ -357,6 +358,17 @@ def build_router_input_guardrails(
                 caller_edges=_caller_edges(identity),
             )
         )
+    elif identity is not None and len(identity.personas) > 1:
+        # cabal#155: a subordinate runs under its own tool policy, so with no edges a persona
+        # with a dispatch route to the others (SECURITY.md) reaches their handlers too.
+        # `cbl persona reach` shows it.
+        log.warning(
+            "guardrails.delegation_edges_off",
+            personas=len(identity.personas),
+            detail="no edge limits delegation, so a persona with a dispatch route to the others "
+            "reaches every persona's handlers; set [guardrails] delegation_edges = true and "
+            "may_delegate_to",
+        )
     return guardrails
 
 
@@ -405,10 +417,10 @@ def _caller_edges(identity: IdentityConfig | None) -> dict[str, frozenset[str]]:
 
 
 #: The operator-facing text for a key that cannot decrypt the database.
-#: A MODULE CONSTANT because the README quotes it: round 2 of #92's review
-#: found the code hedged ("either ... or ...") while the README still asserted
+#: A MODULE CONSTANT because docs/reference.md quotes it: round 2 of #92's review
+#: found the code hedged ("either ... or ...") while the docs still asserted
 #: a single cause, which is the exact case the hedge exists for. Named here so
-#: test_readme_quotes_the_current_mismatch_message can hold the two together.
+#: test_reference_quotes_the_current_mismatch_message can hold the two together.
 MASTER_KEY_MISMATCH_MSG = (
     "Could not decrypt this database's signing key: either the master key is "
     "not the one that wrote it, or the stored row is damaged. Restore the "
@@ -553,7 +565,8 @@ def create_app(
         _app.state.engine = engine
         _app.state.sessionmaker = sessionmaker
 
-        # SecretsBackend Protocol — default Fernet+SQLite; future backends
+        # SecretsBackend Protocol — default Fernet on cabal's database (SQLite, or
+        # Postgres per issue 523); future backends
         # (OS keychain, OpenBao, AWS/GCP SM) plug in via the same Protocol.
         from cabal.core.secrets_backend import SqliteFernetBackend
 
@@ -561,8 +574,8 @@ def create_app(
             sessionmaker=sessionmaker, master_key=master_key
         )
 
-        # CheckpointStore Protocol — default SQLite. Same shape: future
-        # backends (Postgres, Redis, in-memory) plug in by satisfying the
+        # CheckpointStore Protocol — default on cabal's database. Same shape:
+        # future backends (Redis, in-memory) plug in by satisfying the
         # Protocol. Wired into individual personas in persona_factory
         # only when the persona opts in via identity.toml.
         from cabal.core.checkpoint import SqliteCheckpointStore
@@ -706,6 +719,7 @@ def create_app(
         # Subject-wide token revocations (2026-09-24): loaded once the
         # migrations have run, shared by every verification site.
         from cabal.core.auth.revocations import RevocationList
+        from cabal.core.scheduler import group_members as _group_members
 
         revocations = await RevocationList.load(sessionmaker)
         _app.state.revocations = revocations
@@ -725,7 +739,14 @@ def create_app(
             max_wait_continuations=(
                 identity.cabal if identity is not None else CabalConfig()
             ).max_wait_continuations,
+            # cabal issue 483: a wait on tasks sees a group task as GetTask
+            # does, from `[groups]` as it stands (an identity reload counts).
+            group_members=lambda group: _group_members(_app.state, group),
         )
+        # Issue 508: a cancel sent to a remote agent goes with a fresh token.
+        from cabal.core.routes._dispatch_auth import cancel_token
+
+        dispatch_router.cancel_token = lambda ctx: cancel_token(_app.state, ctx)
         dispatch_router.register_local(EchoAgent())
         if _tck_persona_enabled():
             dispatch_router.register_local(TckAgent())
@@ -845,9 +866,25 @@ def create_app(
         # Scheduled dispatches (issue 406): rows in `scheduled`, started when due.
         from cabal.core.scheduler import Scheduler
 
-        scheduler = Scheduler(app_state=_app.state, interval_seconds=cabal_cfg.schedule_poll_seconds)
+        scheduler = Scheduler(
+            app_state=_app.state,
+            interval_seconds=cabal_cfg.schedule_poll_seconds,
+            agent_wait_seconds=cabal_cfg.schedule_agent_wait_seconds,
+            probe_timeout_seconds=cabal_cfg.schedule_probe_timeout_seconds,
+        )
         _app.state.scheduler = scheduler
         await scheduler.start()
+        # A serial agent's next task starts when its running one ends (issue 507).
+        from cabal.core.scheduler import serial_agents
+
+        dispatch_router.running.on_remove.append(
+            lambda t: scheduler.wake() if t.target_agent in serial_agents(_app.state) else None
+        )
+        # A task that ends may free its concurrency key (issue 535). Its end is
+        # announced through the Bookkeeper's on_end on every path: success,
+        # failure, a cancel of a running or an input-required task, a
+        # scheduled start that fails. The Scheduler ticks only if a keyed row waits.
+        bookkeeper.on_end.append(scheduler.key_released)
 
         # Push notifications (issue 482): every end-state write announces the
         # task through the Bookkeeper's on_end, and a task leaving the running
@@ -866,14 +903,28 @@ def create_app(
         await notifier.sweep()
         await notifier.start()
 
+        # Plan issues (issue 581): end the claims whose task settled while no one
+        # was looking, now and then every `[work] poll_seconds`. After fail_interrupted.
+        from cabal.config.identity import ReviewConfig, WorkConfig
+        from cabal.core.review_engine import GitHubREST, ReviewEngine
+        from cabal.core.work_tasks import Keeper
+
+        metered = set(identity.meter.agents) if identity is not None and identity.meter.enabled else set()
+        work_cfg = identity.work if identity is not None else WorkConfig()
+        gh_cfg = identity.review if identity is not None else ReviewConfig()
+        work_github = GitHubREST(gh_cfg.github_api, os.environ.get(gh_cfg.github_token_env))
+        _app.state.work_keeper = Keeper(
+            sessionmaker, metered=metered.__contains__, github=work_github,
+            notify=work_cfg.notify_command, every_s=work_cfg.poll_seconds,
+        )
+        await _app.state.work_keeper.start()
+
         # The review engine (issue 399): only when [review] enabled is set.
         review_cfg = identity.review if identity is not None else None
         _app.state.review_config = review_cfg
         _app.state.review_engine = None
         review_github = None
         if review_cfg is not None and review_cfg.enabled:
-            from cabal.core.review_engine import GitHubREST, ReviewEngine
-
             review_github = GitHubREST(review_cfg.github_api, os.environ.get(review_cfg.github_token_env))
             _app.state.review_engine = ReviewEngine(
                 app_state=_app.state, config=review_cfg, github=review_github
@@ -889,6 +940,8 @@ def create_app(
             # The key is in the URL path; keep it out of the access log.
             install_access_log_filter()
             _app.state.meter = Meter(meter_cfg, dispatch_router.running, sessionmaker)
+            # Issue 444: a task whose calls the meter refused ends as budget-exhausted.
+            bookkeeper.end_reason.append(_app.state.meter.end_reason)
             log.info(
                 "meter.enabled",
                 agents=sorted(meter_cfg.agents),
@@ -910,6 +963,8 @@ def create_app(
             yield
         finally:
             await scheduler.stop()  # before the drain, so nothing new starts under it
+            await _app.state.work_keeper.stop()
+            await work_github.aclose()
             if _app.state.review_engine is not None:
                 await _app.state.review_engine.stop()
             if review_github is not None:
@@ -948,6 +1003,7 @@ def create_app(
     app.include_router(tasks.router)
     app.include_router(admin.router)
     app.include_router(reviews.router)
+    app.include_router(work.router)
     app.include_router(directory.router)
     app.include_router(meter.router)
     app.include_router(a2a_jsonrpc.router)

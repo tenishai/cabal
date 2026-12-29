@@ -26,7 +26,8 @@ Design decisions
   exactly the failure an audit log must not have.  ``sync`` awaits the write
   to completion before the dispatch proceeds.  The cost is inline latency;
   concurrent writers to the shared SQLite file are serialised by WAL +
-  ``busy_timeout`` (proven by ``test_concurrent_writes_all_land``).
+  ``busy_timeout`` (proven by ``test_concurrent_writes_all_land``); on
+  Postgres (issue 523) the server handles concurrent inserts itself.
 
 * **entry_id / parent_id tree shape** (#50): every row carries an
   ``entry_id`` (12-char hex, stable per row) and a ``parent_id`` (the
@@ -169,7 +170,7 @@ class ActivityLogger:
     """Wire the TOOL_USE, LITELLM_POST, and SESSION_END hooks to durable event rows.
 
     Pass ``sessionmaker`` — the same one wired to the rest of the app —
-    so writes land in the same SQLite file as all other events.
+    so writes land in the same database as all other events.
 
     ``_last_entry_ids`` is a per-task map of the most-recently-written
     ``entry_id``, used to chain ``parent_id`` across hook firings within the

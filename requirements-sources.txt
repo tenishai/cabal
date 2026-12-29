@@ -1,9 +1,8 @@
-# Source pins for non-PyPI dependencies.
+# Git tags of techne and liminal that go with this checkout.
 #
-# cabal's optional extras (`mcp`, `memory`, `full`) depend on liminal and techne,
-# neither of which is published to a public index. This file supplies the concrete
-# git sources so cabal installs on a clean machine (agents, other hosts, containers)
-# without sibling checkouts.
+# cabal's optional extras (`mcp`, `memory`, `full`) depend on liminal and techne. Both are on
+# PyPI, so `pip install "tenish-cabal[full]"` needs none of this. This file is for an install
+# from a clone, on a machine without sibling checkouts, at exactly these tags.
 #
 #   Non-dev install, everything wired:
 #       pip install -r requirements-sources.txt ".[full]"

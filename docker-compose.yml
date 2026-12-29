@@ -27,8 +27,7 @@ services:
       # named contexts (Compose v2.16+ / Docker 23+). The path is resolved
       # from this compose file's directory, so `../techne` works as long as
       # the operator cloned cabal + techne as siblings.
-      # See CABAL-DECISIONS.md D-008 / D-012. Drop additional_contexts when
-      # techne is published to PyPI (then pyproject.toml owns the dep).
+      # See CABAL-DECISIONS.md D-008 / D-012.
       additional_contexts:
         techne: ../techne
         liminal: ../liminal
@@ -80,11 +79,11 @@ services:
 
   # LiteLLM proxy — routes Cabal's LLM calls to provider APIs.
   litellm:
-    # Pinned by digest (issues #383, #481): v1.106.12, the same version as the
-    # Python pin in pyproject.toml. Published 2026-11-20 by LiteLLM's post-incident
+    # Pinned by digest (issues #383, #481): v1.108.33, the same version as the
+    # Python pin in pyproject.toml. Published 2026-12-18 by LiteLLM's post-incident
     # release workflow; verify with keyless cosign (RELEASING.md). A bump is a
     # reviewed change to this line.
-    image: ghcr.io/berriai/litellm:v1.106.12@sha256:416f6246a4be4f8fc782f0e64c5b1aaebe9a12501a23e33465c88298c0b1f131
+    image: ghcr.io/berriai/litellm:v1.108.33@sha256:3cb4df70b7ef8029c6b8cbf7421b11b96e4eee9636bb8e49bdf47f4737eef35c
     container_name: cabal-litellm
     restart: unless-stopped
     environment:

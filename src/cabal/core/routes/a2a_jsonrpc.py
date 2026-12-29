@@ -22,14 +22,16 @@ from fastapi import APIRouter, Header, HTTPException, Path, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
-from cabal.core.a2a.inbound import inbound_metadata
+from cabal.core.a2a.inbound import Tree, TreeRefused
 from cabal.core.a2a.jsonrpc import (
     ERROR_AGENT_NOT_FOUND,
+    ERROR_CONCURRENCY_KEY_HELD,
     ERROR_DRAINING,
     ERROR_FORBIDDEN,
     ERROR_INTERNAL,
     ERROR_INVALID_PARAMS,
     ERROR_INVALID_REQUEST,
+    ERROR_ISSUE_NOT_CLAIMED,
     ERROR_METHOD_NOT_FOUND,
     ERROR_UNAUTHORIZED,
     JSONRPCRequest,
@@ -42,11 +44,11 @@ from cabal.core.a2a.jsonrpc import (
 from cabal.core.a2a.types import Task, TaskStatus
 from cabal.core.a2a.v1_errors import VERSION_NOT_SUPPORTED, a2a_error
 from cabal.core.a2a.version import requested_version
-from cabal.core.auth.jwt import JWTError, verify
-from cabal.core.auth.revocations import refusal
+from cabal.core.broker.bookkeeping import IssueNotClaimed, Staged
 from cabal.core.broker.router import (
     AgentNotFoundError,
     CallerJWTError,
+    ConcurrencyKeyHeld,
     ConfigurationError,
     DispatchError,
     DrainingError,
@@ -55,7 +57,12 @@ from cabal.core.broker.router import (
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.db import open_session
 from cabal.core.models import Conversation
-from cabal.core.routes._dispatch_auth import DispatchRefusal, dispatch_token, is_operator_token
+from cabal.core.routes._dispatch_auth import (
+    DispatchRefusal,
+    dispatch_token,
+    inbound_tree,
+    task_reader,
+)
 
 router = APIRouter(prefix="/agents", tags=["a2a"])
 
@@ -163,7 +170,7 @@ async def per_agent_jsonrpc(
     if rpc_req.method == "message/send":
         return await _message_send(request, agent_name, raw_token, rpc_req)
     if rpc_req.method == "tasks/get":
-        return await _tasks_get(request, raw_token, rpc_req)
+        return await _tasks_get(request, agent_name, raw_token, rpc_req)
     if rpc_req.method == "message/stream":
         # SSE streaming response — handled by a separate endpoint that
         # returns text/event-stream rather than JSON.
@@ -255,6 +262,13 @@ async def per_agent_stream(
 
     from cabal.core.a2a.types import Task, TaskStatus
 
+    # #401 and issue 533, as on every door (`_dispatch_auth.inbound_tree`).
+    try:
+        metadata, tree = await inbound_tree(request, raw_token, params.metadata)
+    except TreeRefused as exc:
+        return StreamingResponse(
+            _sse_error_only(ERROR_INVALID_PARAMS, str(exc)), media_type="text/event-stream"
+        )
     task_id = str(uuid.uuid4())
     # cabal#59 — propagate caller-supplied contextId so the DoomLoopGuardrail
     # can group re-delegations by a stable session key across A2A hops.
@@ -263,7 +277,7 @@ async def per_agent_stream(
             "id": task_id,
             "contextId": params.context_id,
             "status": TaskStatus(state="submitted", message=params.message),
-            "metadata": inbound_metadata(params.metadata),
+            "metadata": metadata,
         }
     )
 
@@ -274,6 +288,8 @@ async def per_agent_stream(
             agent_name,
             dispatch_token,
             rpc_req.id,
+            bookkeeper=None if tree.empty else request.app.state.bookkeeper,
+            tree=tree,
         ),
         media_type="text/event-stream",
     )
@@ -285,14 +301,21 @@ async def _stream_task_events(
     agent_name: str,
     dispatch_token: str,
     request_id: Any,
+    *,
+    bookkeeper: Any = None,
+    tree: Tree | None = None,
 ) -> AsyncIterator[bytes]:
     """SSE frame generator for message/stream.
 
     Delegates to router.dispatch_streaming() so all §6.12 invariants
     (JWT re-verification, bookkeeping, hooks) are enforced by the same
-    path as non-streaming dispatch.
+    path as non-streaming dispatch. An operator's tree placement (issue
+    533) is staged here, inside the generator, so a client that hangs up
+    before the stream starts leaves nothing staged.
     """
     full_text = ""
+    if bookkeeper is not None and tree is not None:
+        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget, work_issue=tree.work_issue))
     try:
         async for delta in router_.dispatch_streaming(
             target_agent=agent_name,
@@ -320,6 +343,12 @@ async def _stream_task_events(
         return
     except DrainingError as exc:  # before DispatchError, its base (issue 405)
         yield _sse_event("error", {"jsonrpc": "2.0", "id": request_id, "error": {"code": ERROR_DRAINING, "message": str(exc), "partial_text": full_text}})
+        return
+    except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
+        yield _sse_event("error", {"jsonrpc": "2.0", "id": request_id, "error": {"code": ERROR_CONCURRENCY_KEY_HELD, "message": str(exc), "partial_text": full_text}})
+        return
+    except IssueNotClaimed as exc:  # issue 581
+        yield _sse_event("error", {"jsonrpc": "2.0", "id": request_id, "error": {"code": ERROR_ISSUE_NOT_CLAIMED, "message": str(exc), "partial_text": full_text}})
         return
     except DispatchError as exc:
         yield _sse_event(
@@ -349,6 +378,9 @@ async def _stream_task_events(
             },
         )
         return
+    finally:
+        if bookkeeper is not None:
+            bookkeeper.unstage(task.id)
 
     # The router has already written bookkeeping + fired hooks; emit the
     # final SSE frame so the client gets a well-formed completion event.
@@ -411,6 +443,11 @@ async def _message_send(
         err.id = rpc_req.id
         return err
 
+    # #401 and issue 533, as on every door (`_dispatch_auth.inbound_tree`).
+    try:
+        metadata, tree = await inbound_tree(request, raw_token, params.metadata)
+    except TreeRefused as exc:
+        return make_error_response(id=rpc_req.id, code=ERROR_INVALID_PARAMS, message=str(exc))
     # cabal#59 — propagate caller-supplied contextId so the DoomLoopGuardrail
     # can group re-delegations by a stable session key across A2A hops.
     task = Task(
@@ -418,10 +455,13 @@ async def _message_send(
             "id": str(uuid.uuid4()),
             "contextId": params.context_id,
             "status": TaskStatus(state="submitted", message=params.message),
-            "metadata": inbound_metadata(params.metadata),
+            "metadata": metadata,
         }
     )
 
+    bookkeeper = None if tree.empty else request.app.state.bookkeeper
+    if bookkeeper is not None:
+        bookkeeper.stage(task.id, Staged(parent_task_id=tree.parent, root_budget=tree.root_budget, work_issue=tree.work_issue))
     try:
         response = await request.app.state.dispatch_router.dispatch(
             target_agent=agent_name,
@@ -443,8 +483,15 @@ async def _message_send(
         return make_error_response(id=rpc_req.id, code=ERROR_FORBIDDEN, message=str(exc))
     except DrainingError as exc:  # before DispatchError, its base (issue 405)
         return make_error_response(id=rpc_req.id, code=ERROR_DRAINING, message=str(exc))
+    except ConcurrencyKeyHeld as exc:  # before DispatchError too (issue 535)
+        return make_error_response(id=rpc_req.id, code=ERROR_CONCURRENCY_KEY_HELD, message=str(exc))
+    except IssueNotClaimed as exc:  # issue 581
+        return make_error_response(id=rpc_req.id, code=ERROR_ISSUE_NOT_CLAIMED, message=str(exc))
     except DispatchError as exc:
         return make_error_response(id=rpc_req.id, code=ERROR_INTERNAL, message=str(exc))
+    finally:
+        if bookkeeper is not None:
+            bookkeeper.unstage(task.id)
 
     return make_success_response(
         id=rpc_req.id, result=response.model_dump(by_alias=True, exclude_none=True)
@@ -452,7 +499,7 @@ async def _message_send(
 
 
 async def _tasks_get(
-    request: Request, raw_token: str, rpc_req: JSONRPCRequest
+    request: Request, agent_name: str, raw_token: str, rpc_req: JSONRPCRequest
 ) -> JSONRPCResponse:
     if rpc_req.params is None:
         return make_error_response(
@@ -465,22 +512,19 @@ async def _tasks_get(
             id=rpc_req.id, code=ERROR_INVALID_PARAMS, message=f"invalid params: {exc}"
         )
 
-    try:
-        claims = verify(
-            raw_token,
-            key_set=request.app.state.jwks_provider(),
-            expected_audience=None,
-        )
-    except JWTError as exc:
-        return make_error_response(
-            id=rpc_req.id, code=ERROR_UNAUTHORIZED, message=str(exc)
-        )
-    if (why := refusal(getattr(request.app.state, "revocations", None), claims)) is not None:
-        return make_error_response(id=rpc_req.id, code=ERROR_UNAUTHORIZED, message=why)
+    # Issue 519: the same rule as the A2A v1 GetTask. The token must be one
+    # that may read tasks on this path (task_reader, issue 296), and the task
+    # must be on this persona and the caller's, or the caller the operator
+    # (_visible). Anything else answers as a missing id, so the answer never
+    # says a task exists. Imported here, not at the top: `_visible` is a2a_v1's
+    # private helper until issue #496 gives it a shared home. There is no
+    # import cycle, so hoisting it is safe.
+    from cabal.core.routes.a2a_v1 import _visible
 
-    caller_sub = claims.get("sub")
-    # Operator scope counts only on a cabal-core token (cabal#453 review).
-    is_operator = is_operator_token(claims)
+    claims = await task_reader(request, raw_token, agent_name)
+    if isinstance(claims, DispatchRefusal):
+        code = ERROR_INTERNAL if claims.kind == "internal" else ERROR_UNAUTHORIZED
+        return make_error_response(id=rpc_req.id, code=code, message=claims.message)
 
     sessionmaker = request.app.state.sessionmaker
     async with open_session(sessionmaker) as session:
@@ -488,14 +532,9 @@ async def _tasks_get(
             select(Conversation).where(Conversation.task_id == params.id)
         )
         row = result.scalar_one_or_none()
-    if row is None:
+    if row is None or not _visible(row, agent_name, claims, request.app.state):
         return make_error_response(
             id=rpc_req.id, code=ERROR_AGENT_NOT_FOUND, message=f"task {params.id!r} not found"
-        )
-    # Owner scoping: caller must be the task owner or have operator scope.
-    if not is_operator and caller_sub != row.caller_agent:
-        return make_error_response(
-            id=rpc_req.id, code=ERROR_UNAUTHORIZED, message="access denied"
         )
     if row.result_json is None:
         # Task is still in flight; return what we know

@@ -12,9 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 
 def install_sqlite_pragmas(engine: AsyncEngine) -> None:
-    """Register a connect listener that sets pragmas on each new connection."""
+    """Register a connect listener that sets pragmas on each new connection.
+    A no-op on any other backend (issue 523), so callers need not check."""
 
     sync_engine: Engine = engine.sync_engine
+    if sync_engine.dialect.name != "sqlite":
+        return
 
     @event.listens_for(sync_engine, "connect")
     def _set_pragmas(dbapi_connection, _connection_record) -> None:

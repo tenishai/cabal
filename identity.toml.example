@@ -20,6 +20,17 @@ data_dir = "data"
 # (more are refused), and each gets this many seconds to stop on shutdown.
 # detached_task_limit = 16
 # detached_drain_seconds = 10
+# Agents that run one task at a time, e.g. a coder with one fixed worktree. A detached
+# A2A v1 SendMessage (what `cbl dispatch --detach` sends) to one waits as `scheduled`
+# until it has nothing running. A blocking one, and a blocking `cbl dispatch`, are refused
+# while it's busy. The legacy JSON-RPC route, streaming and the review engine don't
+# check. Other agents run side by side.
+# serial_agents = ["wright-secundus", "wright-tertius"]
+# Before a scheduled task starts, cabal sends its remote agent one GET (with this
+# timeout). A task whose agent doesn't connect waits, and fails once it is this many
+# seconds past its start time (0: waits with no limit).
+# schedule_probe_timeout_seconds = 2.0
+# schedule_agent_wait_seconds = 604800
 # Where the operator bootstrap code minted at each start goes: "log" (the daemon
 # log, which `make bootstrap` and the k8s steps read), "file" ($CABAL_HOME/bootstrap_code,
 # owner-only, with only its path logged) or "off" (no code). Logs get copied and
@@ -142,6 +153,12 @@ safety_tier = "moderate"
 #
 # Names are personas. A role = "primus" persona is reached under the agent name
 # "<persona>-primus"; cabal resolves that, so write the persona name.
+#
+# REACH FOLLOWS THE EDGES (cabal#155). The persona you delegate to works under its own
+# allowed_handlers, not yours, so a persona can reach its own handlers plus those of every
+# persona its edges lead to, and on through theirs. With delegation_edges off, a persona with
+# a dispatch route to the others (SECURITY.md) can reach every handler any persona holds.
+# `cbl persona reach <name>` prints that set.
 #
 # may_delegate_to = ["librarian", "architect"]
 
@@ -363,6 +380,8 @@ max_tokens = 16384
 # enabled = true
 # task_budget = 2000000   # per task; unset = measure only. Over it: a 400.
 # root_budget = 8000000   # all metered tasks under one root; needs task_budget
+# unmeasured_charge = 4096  # tokens charged for a 2xx call with no readable usage,
+#                           # where a budget applies (issue 474); counted either way
 # [meter.agents.wright-secundus]
 # key_sha256 = "<sha256 of the key in the agent's base URL>"
 # upstream = "https://api.anthropic.com"
@@ -374,24 +393,57 @@ max_tokens = 16384
 # enabled = true
 # max_running = 3
 # step_timeout_s = 5400
-# seats_default = ["temperance", "prudence"]
-# seat_kinds = { temperance = "prepass", prudence = "github_review" }
+# seats_default = ["constance", "temperance", "prudence"]   # the default (issue 563)
+# prepass_findings = "collect"   # run every seat even when a pre-pass seat finds something wrong; the default,
+#                                # "stop", ends the run there (issue 577, docs/review-rounds.md)
+# seat_kinds = { constance = "prepass", temperance = "prepass", prudence = "github_review" }
+# # A Prudence that writes her review and posts nothing: "reply_review" reads her
+# # ruling from her reply. Its LGTM is never merged on.
 # review_logins = { prudence = "prudence-tenishai" }
+# # GitHub won't let a login approve a PR it opened, so on those PRs Prudence comments
+# # instead. A COMMENTED review there with one ruling ("**Verdict: LGTM**") is her outcome,
+# # and it is never merged on. Give her a login of her own to get real approvals.
 # # Prints {"workspace": ..., "brief": ..., "metadata": {...}} as its last stdout line.
+# # {prepass} is the last reporting pre-pass seat's reply; {prepass_dir} is a directory with
+# # every reporting pre-pass seat's reply, `<n>-<seat>.md` in seat order (issue 563). To use it
+# # with fates-dispatch.sh from tenishai/agents v0.1.5 or later, add "--prepass-dir", "{prepass_dir}".
 # prepare_command = ["/path/to/agents/scripts/fates-dispatch.sh", "--prepare-only", "--notes", "{notes}",
 #                    "--prepass", "{prepass}", "{seat}", "{repo}", "{pr}", "{sha}"]
 # cleanup_command = ["rm", "-rf", "{workspace}"]
 # notify_command = ["/path/to/notify-review.sh"]   # gets the run as JSON on stdin
+#                                # It also runs for a label_ignored notice (a label on a head whose
+#                                # run is final), with `event` and `note` added: check `event`.
 # github_token_env = "CABAL_GITHUB_TOKEN"          # read PRs, reviews and CI; remove labels; merge
 #                                # The token's account needs write on every watched repo: with
 #                                # read it can't see roles (every labeller reads as none) or remove labels.
-# label = "ready-for-review"     # a PR carrying it in a watched repo is reviewed at its head
-#                                # unless GitHub says it conflicts with its base: then the label comes off.
+# label = "ready-for-review"     # on a PR in a watched repo: a new head gets a run, a failed head is
+#                                # queued again, and a head whose run is final gets none. A PR that
+#                                # GitHub says conflicts with its base gets none either; the label comes off.
 # label_min_role = "write"      # least role whose label counts (triage can label on GitHub)
 # watch_poll_seconds = 300
 # ci_timeout_s = 3600            # the merge gate's wait for green CI, from approval
+# # Rules (issue 456, docs/review-rules.md): when a run ends, the first matching row dispatches
+# # its template (placeholders {repo} {pr} {pr_url} {sha} {round} {state} {run_id}) to a group or
+# # persona. No match: only notify_command. A rule never merges. `key = "pr"` sets the concurrency
+# # key to <repo>#<pr>. An unknown key in a row is a config error.
+# [[review.on]]
+# event = "run.ended"            # the only event in v1
+# when  = { state = "changes", round_lt = 3 }   # state, round, round_lt, repo; all optional
+# do    = { dispatch = "group:wright", template = "briefs/fixup.md", key = "pr" }
+# # rules_window_s = 3600        # the tick re-fires a rule for runs ended this recently
+# # rules_max_attempts = 3       # then notify_command gets event "rule_failed"
+# # stop_file = "review-stop"    # while it exists no rule dispatches (`cbl review stop` / `resume`)
+# # stop_dir = "review-stop.d"   # <owner>__<name> files: the same, for one repo
+# # Rounds (issue 555, docs/review-rounds.md). Off unless set.
+# [review.rounds]
+# max = 3                        # past it a new head is refused unless `cbl review start --final`
+# prose_paths = ["docs/**", "**/*.md", "tests/**"]   # a fix only here, after a pre-pass stop,
+#                                # skips the pre-pass seats, except a repo's concordance_seat
+# after_verdict_skip = ["constance"]   # seats skipped on the run after a verdict,
+#                                # except a repo's concordance_seat
 # [review.repos."tenishai/techne-next"]
-# merge = true                   # approved runs merge once CI is green, pinned to the sha (default false)
+# merge = true                   # runs approved by a posted APPROVED review merge once CI is green,
+#                                # pinned to the sha (default false); a reply_review or own-PR ruling never does
 #                                # It refuses when the base branch has changed, since the merge-base,
 #                                # a file the PR changes; update the branch and review again. Paths
 #                                # only: a base change to a file the PR merely depends on passes.
@@ -406,5 +458,16 @@ max_tokens = 16384
 #                                # head, and merge it if the PR's own diff is unchanged; else queue
 #                                # a review of it. Needs merge = true. docs/review-base-update.md
 # allow_forks = false           # review fork PRs; never with merge = true
+# max_rounds = 4                 # this repo's round cap; unset: [review.rounds] max
+# check_closing = true           # refuse a closing keyword that binds no issue, or a closed bound issue
+# concordance_seat = "constance" # from round 3, merge only after this seat passed at round 2+
+#                                # (docs/review-merge-checks.md)
 # [review.repos."tenishai/cabal"]
 # seats = ["prudence"]           # this repo's seats; unset: seats_default
+
+# Plans that outlive one run (issue 581, docs/work-plans.md). cabal looks this often for
+# merged pull requests, and runs notify_command, with JSON on stdin, once for each thing
+# that waits for a person.
+# [work]
+# poll_seconds = 60
+# notify_command = ["/usr/local/bin/tell-me"]

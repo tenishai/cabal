@@ -16,8 +16,10 @@ one independently and assert them identically across solo + scale modes.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import secrets
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -33,7 +35,7 @@ from cabal.core.a2a.types import Message, Task, TaskStatus, TextPart
 from cabal.core.abort import KIND_DISPATCH, AbortCoordinator, TaskAborted
 from cabal.core.auth.jwt import JWTError, verify
 from cabal.core.auth.revocations import RevocationList, refusal
-from cabal.core.broker.bookkeeping import Bookkeeper
+from cabal.core.broker.bookkeeping import Bookkeeper, IssueNotClaimed, concurrency_key_of
 from cabal.core.broker.waiting import handle_waiting
 from cabal.core.bulletin import store as bulletin_store
 from cabal.core.bulletin.store import AgentRow
@@ -44,9 +46,29 @@ from cabal.core.running import RunningTask, RunningTasks
 
 log = structlog.get_logger(__name__)
 
+#: How long cabal waits for a remote agent to answer a cancel (issue 508).
+#: daedalus waits up to 3 s for its handler to stop before it answers.
+CANCEL_REMOTE_TIMEOUT_S = 4.0
+
+
+def _no_groups(_group: str) -> list[str] | None:
+    """A router built without `[groups]`: no group names any member."""
+    return None
+
+
+#: Transport errors raised before the request left cabal: the agent never got the
+#: task, so there is nothing to cancel (issue 532).
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
 
 class DispatchError(RuntimeError):
     """Routing-layer failures: missing target, JWT invalid, transport error."""
+
+
+class NotSentError(DispatchError):
+    """A remote dispatch that never left cabal (`_NOT_SENT`): the agent didn't get
+    the task. Its failure event carries this name, so the review engine can try
+    the seat again without counting an attempt (issue 569)."""
 
 
 class AgentNotFoundError(DispatchError):
@@ -79,6 +101,25 @@ class TaskAlreadyRunning(DispatchError):
     A client's retry with the same id while the first run is going. Refused
     before anything is written; /a2a/tasks answers 409, since retrying the
     same id can't succeed until the first run ends."""
+
+
+class ConcurrencyKeyHeld(DispatchError):
+    """Another task holds this task's `cabal_concurrency_key` (issue 535).
+
+    Raised by a start before anything is written. A blocking or streaming
+    door refuses the dispatch (409 on /a2a/tasks, ERROR_CONCURRENCY_KEY_HELD
+    on JSON-RPC, UnsupportedOperation on v1); a detached one stores it as a
+    `scheduled` row instead, and the Scheduler puts a claimed row back. Every
+    caller catches it BEFORE DispatchError."""
+
+    def __init__(self, key: str, holder: str) -> None:
+        super().__init__(
+            f"concurrency key {key!r} is held by task {holder}; a task with this key "
+            "starts only once that one has ended. Send with returnImmediately (cbl dispatch "
+            "--detach) to queue behind it"
+        )
+        self.key = key
+        self.holder = holder
 
 
 class CallerJWTError(DispatchError):
@@ -209,6 +250,7 @@ class DispatchRouter:
         revocations: RevocationList | None = None,
         running: RunningTasks | None = None,
         max_wait_continuations: int = 5,
+        group_members: Callable[[str], list[str] | None] | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._bookkeeper = bookkeeper
@@ -223,6 +265,12 @@ class DispatchRouter:
         # cabal issue 405 — the dispatches running now, and the drain flag.
         self._running = running or RunningTasks()
         self._max_wait_continuations = max_wait_continuations
+        #: `[groups]` (cabal issue 423): a group's members, or None for a group
+        #: the config doesn't name. Read live (the app passes
+        #: `scheduler.group_members` over its state, so a config reload counts).
+        #: A wait on tasks (`broker/waiting.py`, cabal issue 483) uses it to see
+        #: a group task as GetTask does. None means no groups (a bare router).
+        self.group_members: Callable[[str], list[str] | None] = group_members or _no_groups
         self._local: dict[str, LocalHandler] = {}
         # Capability tags per agent — populated at startup from identity.toml.
         # Used by select_by_capabilities() for late-binding task dispatch.
@@ -232,6 +280,14 @@ class DispatchRouter:
         # cabal#39 — router-level input guardrails applied before the A2A hop.
         # None/empty = no-op (default); adding guardrails is opt-in per deployment.
         self._input_guardrails: list[Guardrail] = input_guardrails or []
+        #: Mints a fresh token for telling a remote agent to cancel (issue 508):
+        #: the hop token lasts five minutes and a task may run for hours. Set by
+        #: the app; None (a bare router in tests) reuses the hop token.
+        self.cancel_token: Callable[[DispatchContext], Awaitable[str]] | None = None
+        #: Held from a keyed start's check until its row is written (issue
+        #: 535), so two starts with one `cabal_concurrency_key` can't both pass.
+        #: One cabal process per database, as `fail_interrupted` assumes.
+        self._key_lock = asyncio.Lock()
 
     @property
     def abort_coordinator(self) -> AbortCoordinator:
@@ -252,6 +308,29 @@ class DispatchRouter:
                 "cabal is draining before a restart and isn't starting new work; "
                 "retry after it restarts"
             )
+
+    @contextlib.asynccontextmanager
+    async def _key_guard(self, task: Task, *, queued: bool = True) -> AsyncIterator[None]:
+        """Around a start's row write: for a task with a `cabal_concurrency_key`
+        (issue 535), raise ConcurrencyKeyHeld if another task holds the key, and
+        hold `_key_lock` until the row (state `submitted`, which holds the key)
+        is written. A task without a key passes straight through.
+
+        `queued` (a start through a door) also defers to a due `scheduled` row
+        with the key (`scheduler.key_holder`). The Scheduler's own start passes
+        False: the row it claimed is first of its key among the due rows."""
+        key = concurrency_key_of(task)
+        if key is None:
+            yield
+            return
+        from cabal.core.scheduler import key_holder
+
+        async with self._key_lock:
+            holder = await key_holder(self._sessionmaker, key, exclude=task.id, queued=queued)
+            if holder is not None:
+                log.info("dispatch.refused_key_held", task_id=task.id, key=key, holder=holder)
+                raise ConcurrencyKeyHeld(key, holder)
+            yield
 
     def _track(
         self, task: Task, ctx: DispatchContext, *, detached: bool = False, streaming: bool = False
@@ -292,6 +371,28 @@ class DispatchRouter:
     def unregister_local(self, name: str) -> None:
         self._local.pop(name, None)
         self._capabilities.pop(name, None)
+
+    async def reachable(self, target: AgentRow, probe_timeout: float) -> bool | None:
+        """Whether `target`'s remote endpoint answers one GET within
+        `probe_timeout` seconds (issue 531), for the Scheduler to check before
+        it starts a row. Any HTTP answer, even an error status, is up; a failure to connect (`_NOT_SENT`) is down. Any
+        other transport error counts as up, so the start goes on and fails as
+        it would have. None when not probed: an in-process handler, a
+        `local://` endpoint, or no http client."""
+        if (target.name in self._local and target.kind != "federated") or target.endpoint.startswith("local://"):
+            return None
+        if self._http_client is None:
+            return None
+        try:
+            resp = await self._http_client.get(target.endpoint.rstrip("/"), timeout=probe_timeout)
+        except _NOT_SENT as exc:
+            log.debug("router.probe_down", agent=target.name, error=repr(exc))
+            return False
+        except httpx.HTTPError as exc:
+            log.debug("router.probe_error", agent=target.name, error=repr(exc))
+            return True
+        log.debug("router.probe_up", agent=target.name, status=resp.status_code)
+        return True
 
     # --- capability registry ---------------------------------------------
 
@@ -414,12 +515,17 @@ class DispatchRouter:
         # that starts while the row is being written must still see it.
         entry = self._track(task, ctx, detached=detached)
         try:
-            # cabal#11 — register this invocation in the AbortGraph. Parent comes
-            # from cabal_parent_task (set by Mason fan-out); top-level tasks have none.
-            self._abort.register(
-                task.id, parent_id=task.metadata.get("cabal_parent_task"), kind=KIND_DISPATCH
-            )
-            await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
+            async with self._key_guard(task, queued=not scheduled):
+                # cabal#11 — register this invocation in the AbortGraph. Parent comes
+                # from cabal_parent_task (set by Mason fan-out); top-level tasks have none.
+                self._abort.register(
+                    task.id, parent_id=task.metadata.get("cabal_parent_task"), kind=KIND_DISPATCH
+                )
+                try:
+                    await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
+                except IssueNotClaimed:
+                    self._abort.complete(task.id)  # there is no task to abort
+                    raise
 
             is_session_root = "cabal_session_started" not in task.metadata
             if is_session_root:
@@ -561,7 +667,7 @@ class DispatchRouter:
                 if ctx.target.name in self._local and ctx.target.kind != "federated":
                     response = await self._dispatch_local(self._local[ctx.target.name], task)
                 else:
-                    response = await self._dispatch_remote(ctx.target, task, caller_jwt)
+                    response = await self._dispatch_remote(ctx, task, caller_jwt)
         except TaskAborted as exc:
             # Cooperative cancellation reached the dispatch boundary — surface
             # a clean canceled Task rather than a 500. A checkpoint was written
@@ -703,7 +809,10 @@ class DispatchRouter:
         # hook. It also contradicted this method's own docstring promise of
         # "Conversation/Event bookkeeping".
         task = _ensure_trace(task)
-        await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
+        # Issue 535: a held key refuses the stream before anything is written,
+        # like the structural refusals above.
+        async with self._key_guard(task):
+            await self._bookkeeper.on_dispatch_start(task, ctx.target, ctx.caller_agent)
 
         if self._input_guardrails:
             guard_ctx = GuardrailContext(
@@ -932,10 +1041,44 @@ class DispatchRouter:
             caller_is_operator=payload.get("cabal_operator") is True,
         )
 
+    async def _cancel_remote(
+        self, ctx: DispatchContext, url: str, task_id: str, caller_jwt: str
+    ) -> tuple[bool, str]:
+        """POST <url>/<task id>/cancel (daedalus's cancel route): whether the
+        agent confirmed the task stopped (it answered `canceled`), and how it
+        went, for the task's reason or the log. Never raises. The whole call,
+        connect included, is bounded by CANCEL_REMOTE_TIMEOUT_S."""
+        assert self._http_client is not None
+        try:
+            token = await self.cancel_token(ctx) if self.cancel_token is not None else caller_jwt
+            resp = await asyncio.wait_for(
+                self._http_client.post(f"{url}/{task_id}/cancel", headers={"Authorization": f"Bearer {token}"}),
+                timeout=CANCEL_REMOTE_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 -- reported, never raised
+            log.warning("dispatch.remote_cancel_failed", task_id=task_id, error=repr(exc))
+            return False, f"{ctx.target.name} could not be told to stop: {exc!r}"
+        state = None
+        if resp.status_code == 200:
+            with contextlib.suppress(ValueError, AttributeError):
+                state = (resp.json().get("status") or {}).get("state")
+        log.info("dispatch.remote_cancel", task_id=task_id, status=resp.status_code, state=state)
+        if state == "canceled":
+            return True, f"{ctx.target.name} stopped it"
+        if resp.status_code == 200:
+            return False, f"{ctx.target.name} was told to stop; it reports {state or 'no state'}"
+        return False, f"{ctx.target.name} did not confirm it stopped: HTTP {resp.status_code} {resp.text[:200]}"
+
     async def _dispatch_local(self, handler: LocalHandler, task: Task) -> Task:
         return await handler.handle_task(task)
 
-    async def _dispatch_remote(self, target: AgentRow, task: Task, caller_jwt: str) -> Task:
+    async def _dispatch_remote(self, ctx: DispatchContext, task: Task, caller_jwt: str) -> Task:
+        """POST the task to the agent, under the AbortGraph (issue 508): an
+        abort (CancelTask, a review run letting go of a seat, a drain) tells
+        the agent to cancel the task. If the agent confirms, the POST is
+        dropped and TaskAborted raised, so the task ends canceled here; if not,
+        this goes on waiting for the agent's own answer."""
+        target = ctx.target
         if target.endpoint.startswith("local://"):
             # The bulletin row says "local handler" but none is registered
             # — this is a misconfiguration, not a transport failure.
@@ -947,14 +1090,47 @@ class DispatchRouter:
         if self._http_client is None:
             raise DispatchError("remote dispatch attempted without an http client wired in")
         url = target.endpoint.rstrip("/") + self._a2a_path
-        try:
-            resp = await self._http_client.post(
+        # The POST runs as its own task and the guard waits on a shield of it, so
+        # an abort stops the wait without dropping the request: a task is ended
+        # here only once the agent confirms it stopped. Unconfirmed (no cancel
+        # route, as on a cabal peer or daedalus before 0.11.0; an error; any
+        # answer but canceled), cabal goes on waiting for the agent's own answer,
+        # so the task stays live and the review engine's took: false and overdue
+        # marks (issue 503) still report it.
+        post = asyncio.ensure_future(
+            self._http_client.post(
                 url,
                 json=task.model_dump(by_alias=True, exclude_none=True),
                 headers={"Authorization": f"Bearer {caller_jwt}"},
             )
+        )
+        try:
+            try:
+                resp = await self._abort.guard(task.id, asyncio.shield(post))
+            except TaskAborted as exc:
+                confirmed, outcome = await self._cancel_remote(ctx, url, task.id, caller_jwt)
+                if confirmed:
+                    post.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, httpx.HTTPError):
+                        await post
+                    raise TaskAborted(exc.node_id, f"{exc.reason}; {outcome}") from exc
+                log.warning("dispatch.remote_cancel_unconfirmed", task_id=task.id, outcome=outcome)
+                resp = await post
         except httpx.HTTPError as exc:
-            raise DispatchError(f"remote dispatch transport error: {exc}") from exc
+            # Issue 532: once the request may have reached the agent (anything but
+            # a failure to connect), the agent may be working on it. Tell it to stop
+            # before the task fails here, or its run goes on as an orphan that a
+            # later CancelTask can't reach (the task is already failed).
+            if isinstance(exc, _NOT_SENT):
+                raise NotSentError(f"remote dispatch transport error: {exc!r}") from exc
+            _, outcome = await self._cancel_remote(ctx, url, task.id, caller_jwt)
+            log.warning("dispatch.remote_failed_cancel_sent", task_id=task.id, error=repr(exc), outcome=outcome)
+            raise DispatchError(f"remote dispatch transport error: {exc!r}; {outcome}") from exc
+        finally:
+            # Cancelled from outside (a drain shorter than the cancel, say): the
+            # request goes with it rather than running on unwatched.
+            if not post.done():
+                post.cancel()
         if resp.status_code >= 400:
             raise DispatchError(f"remote dispatch returned HTTP {resp.status_code}: {resp.text}")
         return Task.model_validate(resp.json())

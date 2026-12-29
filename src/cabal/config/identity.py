@@ -32,6 +32,7 @@ KNOWN_TOP_LEVEL = {
     "cabal",
     "groups",
     "meter",
+    "work",
     "notify",
     "review",
     "personas",
@@ -76,6 +77,11 @@ class CabalConfig(_Open):
     # How often the Scheduler looks for scheduled dispatches that are due
     # (cabal issue 406). A task starts up to this long after its time.
     schedule_poll_seconds: float = Field(default=15.0, gt=0)
+    # A due row whose remote agent doesn't answer the Scheduler's probe waits
+    # (issue 531) for up to this long past its start time, then fails. 0 means
+    # no limit. The probe is one GET with this timeout.
+    schedule_agent_wait_seconds: int = Field(default=7 * 24 * 60 * 60, ge=0)
+    schedule_probe_timeout_seconds: float = Field(default=2.0, gt=0)
     # How many times in a row cabal continues an agent that replied "waiting
     # until <time>" (reason 705, issue 406). Past it, the task pauses as
     # input-required for the caller, so an agent can't wait forever.
@@ -92,6 +98,12 @@ class CabalConfig(_Open):
     # The longest a `POST /admin/token/mint-service` token may last, in days
     # (#403). A longer request is cut to this; the response's expires_at shows it.
     service_token_max_ttl_days: int = Field(default=365, ge=1, le=365)
+    # Agents that run one task at a time (issue 507), e.g. a coder with one fixed
+    # worktree. A detached A2A v1 SendMessage to one of them waits as `scheduled`
+    # until it has nothing running; a blocking one, or a POST /a2a/tasks (a
+    # blocking `cbl dispatch`), is refused while it's busy. Other doors don't
+    # check; see the issue 507 note in routes/a2a_v1.py.
+    serial_agents: list[str] = Field(default_factory=list)
 
 
 #: Keyword names cabal itself binds on the way to the provider. An
@@ -596,6 +608,20 @@ class GuardrailsConfig(_Open):
         return v
 
 
+class ReviewRoundsConfig(_Open):
+    """`[review.rounds]` (issue 555). Off by default: no cap, every seat runs."""
+
+    # From round max + 1 a run is refused unless its trigger is `final`. 0: no cap.
+    max: int = Field(default=0, ge=0)
+    # A fix whose every changed file matches one of these is prose: after a pre-pass
+    # stop its pre-pass seats are skipped, except a repo's concordance_seat. Empty:
+    # never narrowed this way.
+    prose_paths: list[str] = Field(default_factory=list)
+    # Seats skipped on the run after a verdict (`changes` or `approved`), except a
+    # repo's concordance_seat and a seat whose findings that run collected (issue 577).
+    after_verdict_skip: list[str] = Field(default_factory=list)
+
+
 class ReviewRepoConfig(_Open):
     """One repo the review watch loop looks at: `[review.repos."owner/name"]`."""
 
@@ -620,6 +646,16 @@ class ReviewRepoConfig(_Open):
     # reviewer's token, and its author can push to the branch, so it's opt-in and
     # never combined with the merge gate.
     allow_forks: bool = False
+    # This repo's round cap (issue 555); unset: `[review.rounds] max`.
+    max_rounds: int | None = Field(default=None, ge=0)
+    # Before a merge (issue 556): refuse a closing keyword that binds no issue, and a
+    # bound issue that is already closed.
+    check_closing: bool = True
+    # A seat that must have passed at round 2 or later before a PR at round 3 or later
+    # merges (agents REVIEW-PROCESS §4 rule 5). Empty: no such check. Seat narrowing
+    # (`prose_paths`, `after_verdict_skip`) never skips it. It must be one of the
+    # repo's seats (issue 562).
+    concordance_seat: str = ""
 
     @model_validator(mode="after")
     def _no_fork_merges(self) -> ReviewRepoConfig:
@@ -630,8 +666,51 @@ class ReviewRepoConfig(_Open):
         return self
 
 
-def _default_seat_kinds() -> dict[str, Literal["prepass", "github_review"]]:
-    return {"temperance": "prepass", "prudence": "github_review"}
+class _Strict(BaseModel):
+    """A rules-table model: an unknown key is a config error (a typo in `when`
+    would otherwise match every run)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ReviewRuleWhen(_Strict):
+    """Conditions on the ended run, all of which must hold. An unset one matches
+    anything. `state` is the run's final state (`changes`, `approved`, `merged`,
+    `unmerged`, `stopped`, `failed`)."""
+
+    state: str | None = None
+    round: int | None = Field(default=None, ge=1)
+    round_lt: int | None = Field(default=None, ge=1)
+    repo: str | None = None
+
+
+class ReviewRuleDo(_Strict):
+    """What a matching rule does: dispatch `template`, filled from the run, to
+    `dispatch` (`group:<name>` or a persona name). `key = "pr"` sets the
+    dispatch's `cabal_concurrency_key` to `<repo>#<pr>`."""
+
+    dispatch: str = Field(min_length=1)
+    template: str = Field(min_length=1)
+    key: Literal["pr"] | None = None
+
+
+class ReviewRule(_Strict):
+    """One row of `[[review.on]]` (cabal issue 456)."""
+
+    event: Literal["run.ended"]
+    when: ReviewRuleWhen = Field(default_factory=ReviewRuleWhen)
+    do: ReviewRuleDo
+
+
+SeatKind = Literal["prepass", "github_review", "reply_review"]
+
+# The seats a run gets when neither the request nor `[review] seats_default` names
+# any (issue 563): Constance's audit, Temperance's pre-pass, then Prudence's review.
+DEFAULT_SEATS: tuple[str, ...] = ("constance", "temperance", "prudence")
+
+
+def _default_seat_kinds() -> dict[str, SeatKind]:
+    return {"constance": "prepass", "temperance": "prepass", "prudence": "github_review"}
 
 
 class ReviewConfig(_Open):
@@ -645,29 +724,43 @@ class ReviewConfig(_Open):
     poll_seconds: float = Field(default=30.0, gt=0)
     max_running: int = Field(default=3, ge=1)
     # A seat with no outcome this long after its dispatch fails the step, once
-    # retried. Fates on a large diff take 20-40 minutes.
+    # retried. Fates on a large diff take 20-40 minutes. A seat that was never
+    # reached (issue 569) is retried without counting for this long, then fails.
     step_timeout_s: float = Field(default=5400.0, gt=0)
-    seats_default: list[str] = Field(default_factory=lambda: ["temperance", "prudence"])
+    seats_default: list[str] = Field(default_factory=lambda: list(DEFAULT_SEATS))
+    # What a pre-pass seat's WRONG does (issue 577). "stop": ends the run there, so later
+    # seats never see the head. "collect": every seat runs; the run then ends `changes` if
+    # a finding is about behaviour, whatever the reviewer ruled, and wording findings are
+    # only listed in its reason (docs/review-rounds.md).
+    prepass_findings: Literal["stop", "collect"] = "stop"
     # How each seat's outcome is read. "prepass": its reply carries `## Verdict`
-    # with an "N wrong" count, and any WRONG stops the run. "github_review": the
+    # with an "N wrong" count; `prepass_findings` says what a WRONG does. "github_review": the
     # outcome is the review `review_logins[seat]` posted on the PR at the run's sha,
-    # never the seat's reply or exit code.
-    seat_kinds: dict[str, Literal["prepass", "github_review"]] = Field(
+    # never the seat's reply or exit code; on a PR that login opened, GitHub refuses
+    # its approval, so a COMMENTED review with one ruling counts instead, and like a
+    # reply_review ruling it is never an approval. "reply_review": a reviewer that doesn't
+    # post; the outcome is the ruling (LGTM, Needs Minor/Major Changes) in her
+    # reply's verdict, and it never counts as an approval for the merge gate.
+    seat_kinds: dict[str, SeatKind] = Field(
         default_factory=_default_seat_kinds
     )
     review_logins: dict[str, str] = Field(default_factory=lambda: {"prudence": "prudence-tenishai"})
     # Prepares one seat's checkout. argv; each element may use {seat}, {repo}, {pr},
-    # {sha}, {notes} (a file holding the round's notes for the brief, or empty) and
-    # {prepass} (for a github_review seat, a file holding the reply of the pre-pass
-    # seat that ran before it, or empty).
+    # {sha}, {notes} (a file holding the round's notes for the brief, or empty),
+    # {prepass} (for a github_review or reply_review seat, a file holding the reply of the
+    # last pre-pass seat that reported before it, or empty) and {prepass_dir} (for the same
+    # seats, a directory holding the reply of every pre-pass seat that reported, one
+    # `<n>-<seat>.md` each, numbered in seat order, or empty; issue 563).
     # Its stdout's last line is one JSON object: {"workspace": <path>, "brief":
     # <text>, "metadata": {...}}. The brief and metadata go to the seat as they are.
-    # The {notes} and {prepass} files are removed when the command exits, so it must
-    # copy what it needs (fates-dispatch.sh puts both into the brief).
+    # The {notes}, {prepass} and {prepass_dir} files are removed when the command
+    # exits, so it must copy what it needs (fates-dispatch.sh puts them into the brief).
     prepare_command: list[str] = Field(default_factory=list)
     # Run after a step ends, argv with {workspace}. Unset: the workspace stays.
     cleanup_command: list[str] = Field(default_factory=list)
-    # Run once per finished run with the run's JSON on stdin. Unset: logged only.
+    # Run when a run ends, with the run's JSON on stdin, and once per labelling
+    # of a head whose run is final, with `event: "label_ignored"` and a `note` added
+    # (issue 505). Unset: logged only.
     notify_command: list[str] = Field(default_factory=list)
     # GitHub, for the PR head and reviews. The token is read from this variable.
     github_api: str = "https://api.github.com"
@@ -676,9 +769,12 @@ class ReviewConfig(_Open):
     # under. A run's `requested_by` is recorded, not used for dispatch.
     dispatch_sub: str = "cabal:reviews"
     # The watch loop (step 4): every `watch_poll_seconds`, each open, non-draft PR in
-    # `repos` carrying `label` gets a run at its head, and the label is removed. A
+    # `repos` carrying `label` is looked at, and the label is removed. A new head gets
+    # a run; a head whose run failed is queued again; a head whose run ended any
+    # other way gets none, and `notify_command` gets a `label_ignored` notice. A
     # repo not listed here is never watched; `cbl review start` still works for it.
     repos: dict[str, ReviewRepoConfig] = Field(default_factory=dict)
+    rounds: ReviewRoundsConfig = Field(default_factory=ReviewRoundsConfig)
     label: str = "ready-for-review"
     # The least repo role whose label starts a run (issue 431). GitHub lets triage
     # add labels; in a repo with the merge gate on, write is required whatever this says.
@@ -687,6 +783,47 @@ class ReviewConfig(_Open):
     # The merge gate: how long a `merging` run waits, from its approval, for CI to
     # go green (or a GitHub outage to end) before it ends `unmerged`.
     ci_timeout_s: float = Field(default=3600.0, gt=0)
+    # The rules table (issue 456): `[[review.on]]`, looked at when a run ends. The
+    # first row whose `event` and `when` match the run fires; none matching leaves
+    # `notify_command` alone. A rule never merges anything.
+    on: list[ReviewRule] = Field(default_factory=list)
+    # A rule that hasn't fired for a run that ended within this long is fired again
+    # by the tick (a restart between the run's end and the dispatch).
+    rules_window_s: float = Field(default=3600.0, gt=0)
+    # Dispatches tried for one run's rule before it gives up and `notify_command`
+    # is told (event `rule_failed`).
+    rules_max_attempts: int = Field(default=3, ge=1)
+    # Stop flags (issue 456): while a flag file exists, no rule dispatches. `stop_file`
+    # stops every repo; `stop_dir` holds one `<owner>__<name>` file per repo. Unset:
+    # `review-stop` and `review-stop.d` in cabal's data directory.
+    stop_file: str = ""
+    stop_dir: str = ""
+
+    @model_validator(mode="after")
+    def _round_bounds(self) -> ReviewConfig:
+        for i, rule in enumerate(self.on):
+            w = rule.when
+            if w.round is not None and w.round_lt is not None:
+                raise ValueError(f"review.on[{i}].when: round and round_lt can't both be set")
+        for name, repo in self.repos.items():
+            seats = self.seats_for(name)
+            if repo.concordance_seat and repo.concordance_seat not in seats:
+                raise ValueError(
+                    f'review.repos."{name}".concordance_seat {repo.concordance_seat!r} is not one of the '
+                    f"repo's seats ({', '.join(seats)}); every PR at round 3 or later would end unmerged"
+                )
+        return self
+
+    def seats_for(self, repo: str) -> list[str]:
+        """The seats a run of `repo` gets when the request names none: the repo's own,
+        else `seats_default`."""
+        own = self.repos.get(repo)
+        return list(own.seats) if own is not None and own.seats else list(self.seats_default)
+
+    def max_rounds(self, repo: str) -> int:
+        """The round cap for `repo` (issue 555): its own, else `[review.rounds] max`. 0: none."""
+        own = self.repos.get(repo)
+        return own.max_rounds if own is not None and own.max_rounds is not None else self.rounds.max
 
 
 class MeterAgentConfig(_Open):
@@ -715,6 +852,12 @@ class MeterConfig(_Open):
     # task's `task_budget` is carved out of it when the task makes its first call,
     # so a root that can't cover another task refuses it. Needs `task_budget`.
     root_budget: int | None = Field(default=None, gt=0)
+    # Tokens charged for a successful model call whose response carried no usage
+    # the meter could read (issue 474), while a task or root budget applies, so
+    # such calls aren't free. Counted in `meter_spend.unmeasured_calls` either way.
+    # 4096: about one long answer's input + output, uncached. Anthropic responses
+    # always carry usage, so this only bites a client that hides it.
+    unmeasured_charge: int = Field(default=4096, ge=0)
     agents: dict[str, MeterAgentConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -746,6 +889,22 @@ class NotifyConfig(_Open):
         return value
 
 
+class WorkConfig(_Open):
+    """Plans that outlive one run (cabal issue 581): `[work]`.
+
+    Every `poll_seconds` cabal looks for issues whose pull request was merged,
+    claims whose task ended unseen, and things that wait for a person. GitHub is
+    read with `[review] github_api` and `github_token_env`.
+
+    `notify_command` is an argv, run with one JSON object on stdin for each thing
+    that newly waits for a person. It is run once for each, or again at the next
+    look if it doesn't exit 0; a stop just after it ran can also run it twice.
+    """
+
+    poll_seconds: float = Field(default=60.0, gt=0)
+    notify_command: list[str] = Field(default_factory=list)
+
+
 class IdentityConfig(_Open):
     cabal: CabalConfig = Field(default_factory=CabalConfig)
     personas: dict[str, PersonaConfig] = Field(default_factory=dict)
@@ -762,6 +921,7 @@ class IdentityConfig(_Open):
     groups: dict[str, list[str]] = Field(default_factory=dict)
     meter: MeterConfig = Field(default_factory=MeterConfig)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
+    work: WorkConfig = Field(default_factory=WorkConfig)
 
 
 def load_identity(path: str | Path) -> IdentityConfig:
@@ -776,7 +936,17 @@ def load_identity(path: str | Path) -> IdentityConfig:
     for section in unknown:
         log.warning("identity.unknown_section", section=section, path=str(p))
 
-    return IdentityConfig.model_validate(raw)
+    identity = IdentityConfig.model_validate(raw)
+    # cabal issue 476: prepare_command makes a new checkout for every step, and
+    # only cleanup_command removes it. Without one, checkouts pile up unseen.
+    if identity.review.prepare_command and not identity.review.cleanup_command:
+        log.warning(
+            "identity.review_cleanup_unset",
+            path=str(p),
+            hint="[review].prepare_command is set and cleanup_command is not: "
+            "every step's workspace is kept",
+        )
+    return identity
 
 
 #: Overrides `cabal.data_dir`. The image sets it to the volume (`/data`), the same

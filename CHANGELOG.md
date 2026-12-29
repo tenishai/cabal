@@ -6,33 +6,231 @@ Pull requests and issues are in tenishai/cabal.
 
 ## [Unreleased]
 
-### Added
-
-- **Push notifications: a dispatcher can be told when its task settles, without polling `GetTask`** (#482). A v1.0 `SendMessage` may carry `configuration.taskPushNotificationConfig`, and `CreateTaskPushNotificationConfig` subscribes to a task that has not settled yet; Create on a settled task gets UnsupportedOperationError (-32004). Get, List and Delete are implemented, and the agent card says `pushNotifications: true`. Subscriptions are stored in a new `task_subscriptions` table, written in the same transaction as the task's row, so they survive a restart, and a startup sweep delivers what a restart cut off. A task counts as settled when it reaches an end state or `input-required` and every task under it has ended. The target is a cabal agent (`cabal:agent/<name>`), which gets a new task in its context once it has nothing running, or a command the operator names under `[notify.commands]` in `identity.toml` (`cabal:command/<name>`), run with `{task_id}`, `{state}` and `{subscriber}` filled in. An outside webhook is refused (-32003). To find a task's children, `conversations` gains a nullable, indexed `parent_task_id` column, which the v1 route fills for a dispatch sent from inside a running task. Migration `e8a2c5d71f40` adds the table and the column.
-- **The merge gate can update an approved branch that is behind its base** (#499). Before, when the base had changed a file the PR changes, the gate ended an approved run `unmerged`. With `update_branch = true` under `[review.repos."owner/name"]` (off by default; it needs `merge`), it instead asks GitHub once to merge the base into the PR branch, pinned to the approved head. It then checks that the PR's own diff is unchanged at the new head, waits for CI there, and merges that head, pinned to it. If the diff changed, it queues an ordinary review of the new head. A conflict, red CI, a moved head, or a base that moves again ends the run with a comment on the PR. See `docs/review-base-update.md`.
-- **A way to reach liminal's operator-only tools** (#453). `documents.refresh`, `code.refresh` and `patterns.record` need a token holding `operator` and `dispatch` scope aimed at liminal, and no cabal route minted one. `POST /auth/liminal-operator-token` (and `cbl token liminal-operator`) exchanges the operator's own token for a fifteen-minute gateway token of that shape; it can't be renewed, and `mint-service` still refuses operator scope (#403). It is aimed at the configured gateway audience (`[liminal] jwt_aud`).
-
-### Fixed
-
-- **A timed-out `github_review` seat reads the review she already posted** (#500). Her outcome was read only once her task ended, so a seat that posted her review and then ran past `step_timeout_s` was retried and, on a second timeout, failed the run although her approval was on GitHub. Before such a seat times out, and before its retry dispatches, the engine now reads the PR's reviews once: a review by `review_logins[seat]` at the run's sha is her outcome (APPROVED passes, CHANGES_REQUESTED ends the run as `changes`), and the step's outcome records `read_after: timeout` or `retry`. The still-running task is aborted. A review at another sha, or a GitHub error on this read, leaves today's retry and failure path unchanged. A first attempt still dispatches when a review at the sha already exists.
-
-### Security
-
-- **`GET /admin/secrets` pairs scope with audience** (#453). It accepted any token whose audience was `cabal-core` or the gateway's and whose scope held `operator` or `secrets-fetch`, each checked on its own, so a gateway-audience token with operator scope could read every persona's secrets. Operator scope now counts only on a `cabal-core` token; a gateway-audience token needs `secrets-fetch`.
-
 ### Upgrading
 
-- **litellm moves from 1.104.2 to 1.106.12, in the Python pin and in the LiteLLM Proxy image** (issue #481). Reinstall to pick it up. The proxy image in `docker-compose.yml` and `k8s/litellm.yaml` is now `ghcr.io/berriai/litellm:v1.106.12`, pinned by digest. 1.106.12 was published on 2026-11-20 through the release workflow LiteLLM moved to after the 1.107.0 compromise. Each of its seven wheels and its sdist on PyPI carries an attestation from `BerriAI/project-releaser`, and the pinned image digest has a keyless cosign signature from that workflow. The new `scripts/check-litellm-release.sh` runs these checks, and RELEASING.md says how to use it for the next move. It allows filelock 4, so the image gets the fix for GHSA-v4x8-3wr5-3wq8, and the `.grype.yaml` entry that skipped that advisory is removed.
-- **The delegation-edge guard's operator exemption needs the new `cabal_operator` claim** (#164). It used to exempt any caller whose `sub` started with `operator:`. A dispatch token minted by an older cabal, or by a federated peer that has not upgraded, has no such claim, so with `[guardrails] delegation_edges` on, an operator dispatch carried on one is refused until it is re-minted here. Dispatch tokens live five minutes. With edges off (the default) nothing changes.
-- **With delegation edges on, the review engine's dispatches now pass the edge guard** (#164). It dispatches as `cabal:reviews` (`[review]` config), a sub that is neither `operator:` nor `agent:`, so the guard used to refuse it; it now carries the operator claim through `review_dispatch_token`'s operator scope.
+- **litellm moves from 1.104.2 to 1.108.33, in the Python pin and in the LiteLLM Proxy image** (issue 481). Reinstall
+  to pick it up. **If you run the proxy, update it now**: LiteLLM's advisories of 2026-12-18 say versions before
+  1.108.21 let someone without a key become the proxy's admin (GHSA-pr9m-xfj5-j534), and versions before 1.108.33 let
+  anyone with a key read the proxy's secrets (GHSA-6g5v-v6mm-qqfv). The image is pinned by digest, and
+  `scripts/check-litellm-release.sh` checks that a release's files and image come from LiteLLM's own release workflow.
+
+### Added
+
+- **Tables for a plan that outlives one run** (issue 581, first part): `work_plans`, `work_issues`,
+  `work_issue_links` and `work_events`, with the rules for proposing, approving, claiming, releasing and
+  closing in `core/work.py`.
+- **`cbl work` and `/work`: propose, approve and follow a plan** (issue 581): an operator can do everything; a token
+  with the new `work-propose` scope can propose and read. See `docs/work-plans.md`.
+- **Sending a task can claim a plan's issue** (issue 581): an operator sets `cabal_work_issue` in the dispatch's
+  metadata. The claim and the task are saved together, so two dispatches can't both get the issue, and a refused claim
+  sends nothing. The issue is let go when the task settles.
+- **A merged pull request finishes its issue, and you are told once what waits for you** (issue 581): cabal asks GitHub
+  about each issue's pull request every minute. `cbl work show` says who acts next on each issue. A new `[work]` section
+  has `poll_seconds` and `notify_command`.
+- **Database migration: the schema moves from `a5c09e7d3f12` to `f3a8d1c6b742`, in two steps.** cabal applies them when it
+  starts, so back up the database first. They add those four tables, the triggers that keep `work_events` append-only, and
+  an empty column, `conversations.work_issue_id` (issue 581); no existing value changes.
+- **`[review] prepass_findings = "collect"` runs every seat even when a pre-pass seat finds something wrong**
+  (issue 577), so an author gets every finding in one run. The run ends `changes` if a finding is about
+  behaviour, whatever the reviewer ruled; wording findings are named in its reason and don't block. A seat
+  says which is which in its counts line, `2 wrong (1 behaviour, 1 wording)`, and without that every wrong
+  item blocks. The default, `"stop"`, still ends the run at the first one. See `docs/review-rounds.md`.
 
 ### Changed
 
-- **A re-minted dispatch token says whether an operator asked** (#164). It keeps `scope=["dispatch"]` and gains `cabal_operator: true` when the caller held operator scope (the REST, JSON-RPC and v1.0 doors, scheduled starts, the review engine, and the TUI's in-process client). The router passes it to guardrails as `caller_is_operator`, and the delegation-edge guard exempts on it instead of the `operator:` sub prefix. It is not a scope, so no scope check treats the token as an operator token.
+- **A run stopped by a pre-pass seat's findings no longer uses up a round** of `[review.rounds] max` or a
+  repo's `max_rounds` (issue 577). This applies with either setting, so nothing caps repeated pre-pass stops.
+
+## [0.9.0] — 2026-12-24
+
+### Added
+
+- `cbl persona reach <name>` prints what a persona can reach by delegating: every persona its
+  `may_delegate_to` edges lead to, with the path and their handlers. A persona that takes the
+  work runs under its own policy, so a persona's reach includes all of theirs. Startup logs
+  `guardrails.delegation_edges_off` when edges are off and there is more than one persona,
+  since a persona with a dispatch route can then reach every handler any persona holds
+  (issue 155).
+
+### Changed
+
+- **The README is short, and its detail moved to `docs/reference.md`.** The text moved word for word;
+  "How this was built" is in `CONTRIBUTING.md`. A link to a README section needs repointing.
+- **`cbl guide welcome` tells an agent how to install cabal from PyPI**, step by step. It used to say the
+  install came from private git repositories.
+- `docs/reference.md` describes `{prepass_dir}` and `left_out` (issue 563).
+- **A `final` run runs every seat** (issue 566). `cbl review start --final` used to skip the pre-pass seats, a repo's `concordance_seat` included; it now runs the seats any other run gets.
+- **The built-in seats are `constance, temperance, prudence`** (issue 563), in `[review] seats_default`, `create_run` and `seat_kinds` (`constance = "prepass"`). They were `temperance, prudence`, defined twice. A set that names no seats and has no Constance agent now fails its first step on the missing seat; name its seats in `seats_default`.
+- **`POST /reviews` and `cbl review start` use the repo's `seats` when none are named** (issue 566), then
+  `seats_default`. The repo's own were skipped before.
+- **A review seat gets every passing pre-pass report** (issue 563): `prepare_command` may use `{prepass_dir}`, a directory with one `<n>-<seat>.md` per passing pre-pass seat. `{prepass}` still holds the last one, so which report a reader of `{prepass}` gets still depends on seat order.
+- A run's JSON (`POST`/`GET /reviews`) carries `left_out`, the seats the repo runs by default that the run doesn't have, read from the current config; `cbl review start`, `show` and `list` print it (issue 563).
+
+### Fixed
+
+- **A review of a PR opened by the seat's own login ends properly.** GitHub won't let a login approve a pull
+  request it opened, so a `github_review` seat whose `review_logins` account also opens the PRs, as one person
+  working alone does, leaves her verdict as a COMMENTED review. cabal saw no review, ran her again and failed the
+  run with "no review by" while her review sat on the PR. Now, on a PR its own login opened, her COMMENTED review at
+  the run's sha with exactly one ruling is her outcome: LGTM passes and Needs Minor or Major Changes ends the run as
+  `changes`. It is recorded as `reply_verdict` with `own_pr`, as a `reply_review` seat's is, so the merge gate never
+  counts it as an approval. The timeout and retry paths read it too, so she isn't run twice. A comment with no
+  ruling, or one on someone else's PR, still fails as before. On such a PR the run's `round` stays 1, so a
+  `[[review.on]]` rule on `round` or `round_lt` matches it as round 1; the round cap counts runs and still holds.
+- **A seat that was never reached no longer uses up a review's attempts** (issue 569). After a restart cabal starts
+  before its agents listen, so a seat's dispatch could be refused before it left cabal, and a stop could kill a
+  `prepare_command` mid-run. Each counted as one of the seat's two attempts, so a review could fail without a reviewer
+  seeing it. Now a dispatch that never connected, a seat's task a restart cut off before it was sent, and a
+  `prepare_command` ended by SIGTERM, SIGINT or SIGHUP (directly or through a shell) or while cabal stops, put the seat
+  back to pending without counting. It is tried again 10 seconds later, and the run fails once `step_timeout_s` has
+  passed since cabal first saw the seat not reached, so an agent that never comes up still ends the run; a restart
+  starts that clock again. A seat whose task failed has the error in the run's reason, not just "task failed".
+- `cbl review stop` and `cbl review resume` say so when there is no `identity.toml`, instead of printing a traceback.
+- `concordance_seat` must be one of the repo's seats; cabal refuses to start otherwise, instead of every PR at round 3 or later ending `unmerged` (issue 562).
+- The merge gate's closing check skips HTML comments and reads a markdown link after the keyword (issue 564). A failed read in the merge checks is named for what failed: the closing issues or the earlier review runs.
+- A final run's brief no longer calls it the final round (issue 561).
+- **A PR's rounds are its own** (issue 570). Review runs were matched by `repo#pr`, so after a repository was deleted and made again, a new PR inherited the old PR's runs under the same number. The round cap refused its first review ("round 12, past the cap of 6"), and seat narrowing, the concordance check, a `reply_review` seat's round notes and `POST /reviews/retry` read the old PR's runs. Each run now records when GitHub says its PR was opened (`pr_opened_at`, in the run's JSON too), and only runs of that PR count. The label watcher takes it from the open-PR list; `POST /reviews` and `POST /reviews/retry` read it from GitHub, and if that read fails it counts every run under the number, as before, and logs `review.opened_at_unreadable`. Runs from before this version have none and count when they were made after the PR was opened.
+
+### Upgrading
+
+- **With `[review]` on, check your seats before you restart.** `seats_default` now starts with `constance`. If you
+  don't set it and have no Constance agent, a review of any repo without its own `seats` fails at its first step:
+  add `seats_default = ["temperance", "prudence"]` to keep what you had, or add her.
+- **`cbl review start` without `--seats` now runs a repo's own `seats`**, as the label already did. It used to run
+  `seats_default` whatever the repo said. The same goes for `POST /reviews`.
+- **A `concordance_seat` that isn't one of the repo's seats now stops cabal from starting.** The error names the
+  repo and its seats.
+- **`cbl review start --final` runs the pre-pass seats too**, unless `[review.rounds]` skips them, so it takes longer
+  and a pre-pass finding can stop it. Pass `--seats prudence` for the old behaviour.
+- **To give Prudence every pre-pass report**, add `"--prepass-dir", "{prepass_dir}"` to `prepare_command`. That needs
+  `fates-dispatch.sh` from tenishai/agents v0.1.5; an older one refuses the flag.
+- **A `guardrails.delegation_edges_off` warning at startup is new, and nothing has changed behind it.** It appears
+  when more than one persona is declared and `delegation_edges` is off.
+- **Database migration: the schema moves from `d4a8f1c6b2e9` to `a5c09e7d3f12`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.pr_opened_at` column (issue 570); no existing value changes.
+
+## [0.8.0] — 2026-12-23
+
+### Added
+
+- **Merge gate: closing keywords and concordance** (issue 556, docs/review-merge-checks.md). Before merging, the gate refuses a closing keyword that binds no issue and a bound issue that is already closed (`check_closing`, on by default for a repo with `merge = true`; one GraphQL query per merge). With `concordance_seat`, a PR at round 3 or later merges only if that seat passed at round 2 or later, and seat narrowing never skips it. Only a passing step counts.
+- **Review rounds: `[review.rounds]`** (issue 555, docs/review-rounds.md). `max` caps the rounds a PR gets (a per-repo `max_rounds` overrides it): `create_run` refuses a new head past the cap unless the trigger is `final` (`cbl review start --final`, review seats only) or `base_update`. The route answers 409, and the label watcher removes the label with a comment. When a run is claimed, the engine skips the pre-pass seats after a pre-pass seat stopped the last run on its findings, if every file changed since matches `prose_paths`, and skips `after_verdict_skip` seats after a verdict. Neither skips a repo's `concordance_seat` (issue 556). A review seat is never skipped. Off by default.
+- **Review rules: `[[review.on]]`** (issue 456, docs/review-rules.md). When a review run ends, the first row whose `when` (`state`, `round`, `round_lt`, `repo`) matches dispatches its `template` (filled from the run: repo, pr, pr_url, sha, round, state, run_id) to `group:<name>` or a persona, queued through the Scheduler, with `key = "pr"` setting `cabal_concurrency_key` to `<repo>#<pr>`. No matching row leaves `notify_command` as it was. A rule never merges, and an unknown key or placeholder is an error. Each run records what its rule did in `review_runs.rule_state`, before the dispatch, so a rule fires at most once; the tick re-fires rules for runs with none dispatched: a run with no record if it ended within `[review] rules_window_s`, a run with any record (held, or after a failed or interrupted attempt) however long ago, and after `rules_max_attempts` failures `notify_command` gets `event: "rule_failed"`. Stop flags (`[review] stop_file`, `stop_dir`; `cbl review stop` and `resume`) hold every rule; automation can't clear a manual one. Not in this version: conditions on findings (issue 548), `then = "merge"`, a fresh worker or stronger model on later rounds, carrying a review across a rebase, events other than `run.ended`.
+
+### Upgrading
+
+- **Database migration: the schema moves from `c7f2a9e4b318` to `d4a8f1c6b2e9`.** cabal applies it when it starts, so back up the database first. It adds a nullable `review_runs.rule_state` JSON column (#456); no existing value changes.
+- **New `[review]` keys, all optional:** `on` (the rules, none by default), `rules_window_s` (3600), `rules_max_attempts` (3), `stop_file`, `stop_dir`, and the `[review.rounds]` table (`max`, `prose_paths`, `after_verdict_skip`; off by default).
+- **New `[review.repos."o/r"]` keys:** `max_rounds`, `concordance_seat` (both off by default) and `check_closing`.
+- **`check_closing` is on by default.** Every repo with `merge = true` now has its closing lines checked before a merge, with one GraphQL call per merge on the same token. A PR whose body has a closing keyword GitHub didn't bind, or that closes an issue already closed, now ends `unmerged` instead of merging. Set `check_closing = false` for the old behaviour.
+- **`cbl review start --final`** needs this cabal's server: an older server refuses the `final` trigger.
+
+### Fixed
+
+- A pre-pass reply that writes its counts as a sentence ("0 are wrong") is read, instead of being retried as "no verdict" (#554).
+- Cancelling a recovery call or closing its stream early no longer blocks later LLM calls. Results from calls made before the circuit opened no longer affect recovery (#547).
+
+## [0.7.1] — 2026-12-12
+
+### Added
+
+- **`GET /admin/tasks/{id}/tree?all=true` lists every task in the tree** (ergon issue 109). The answer adds `descendants`: every task under the root at any depth and in any state, completed, failed and canceled ones included, each with `task_id`, `agent`, `state`, `parent_task_id` (its direct parent) and `updated_at`. `cbl tasks --tree <id> --all` prints them. Without the flag the answer and the output are unchanged. Operator-only, like the route.
+
+### Changed
+
+- **A booked task whose agent is down now waits instead of failing** (issue #531). Before it starts a due `scheduled` row (a `cabal_not_before` booking, an answered task, a wait's follow-up, a queued serial or keyed task), the Scheduler sends the agent's remote endpoint one GET. Any HTTP answer counts as up; a failure to connect counts as down, and the row stays `scheduled` until a later tick finds the agent up. A group task starts on a member that answers. Once a row is more than `[cabal] schedule_agent_wait_seconds` past its start time and its agent is still down, it fails with a reason naming the agent and the wait. A down agent's row keeps its place for its concurrency key. `GET /admin/tasks/scheduled` (`agents_down`) and `cbl tasks --scheduled` show a task waiting on a down agent and when that agent was first found down. In-process (`local://`) agents aren't probed. An agent that stops between the probe and the dispatch still fails the task, as before.
+
+### Upgrading
+
+- **No database migrations.** The Alembic head stays `c7f2a9e4b318`.
+- **`[cabal] schedule_agent_wait_seconds` (default 604800, 7 days; 0 means no limit) and `[cabal] schedule_probe_timeout_seconds` (default 2.0) are new keys** (#531). The first is how long past its start time a scheduled task waits for a down agent before it fails; the second is the timeout of the Scheduler's reachability GET. A booked task whose agent is down at its start time used to fail at once; it now waits up to the first.
+- No dependency changes: techne 0.20.0 and liminal 0.12.0, as in 0.7.0.
+
+## [0.7.0] — 2026-12-12
+
+### Added
+
+- A run is one task tree (issue #533). An operator-scope token may send `cabal_parent_task` to put a dispatch under any task cabal has recorded, and `cabal_root_budget` (a positive int) to give a root a token budget for its whole tree, on every dispatch door (POST /a2a/tasks, JSON-RPC message/send and message/stream, A2A v1.0 SendMessage). A parent cabal has no row for, or a bad budget, is refused, not dropped. From any other caller both keys are still dropped (#401).
+- A push notice task is recorded under the parent of the task it reports on (#533), so a run's later wakes stay in its tree.
+- The meter finds a task's root from the persisted `conversations.parent_task_id` chain, and refuses a call once the spend charged to a root reaches its `root_budget`, with or without `task_budget`, after the root task has ended and across a restart (#533). The config's `task_budget` and `root_budget` are unchanged.
+- A task whose model calls the meter refused ends `failed` with `cabal_reason_code` 702 (CODE_BUDGET_EXHAUSTED), whatever the agent reported, as an in-process leg does (issue #444).
+- `meter_spend.unmeasured_calls` counts successful metered calls whose response carried no usage the meter could read, and `[meter] unmeasured_charge` (default 4096 tokens) is charged for each against a task or root budget, so such calls are no longer free (issue #474). A non-2xx answer, a stream that ends in an `error` event, and `count_tokens` are not counted.
+- `GET /admin/tasks/{id}/tree` and `cbl tasks --tree <id>` (operator only) show a task's root, its `root_budget`, the metered spend charged to it and its open descendants (#533).
+- A dispatch concurrency key (issue #535). An operator-scope token may send `metadata.cabal_concurrency_key` (a string of at most 200 characters, such as `techne-next#241`) on any dispatch door; from any other caller it is dropped. At most one task with a given key is live: while another task with the key is `submitted`, `working` or `input-required`, a v1 SendMessage with returnImmediately (`cbl dispatch --detach`) is stored `scheduled` and the Scheduler starts it once the key is free, in the order the tasks were first submitted. A blocking or streaming dispatch is refused instead: 409 on POST /a2a/tasks, -32005 (`ERROR_CONCURRENCY_KEY_HELD`) on JSON-RPC message/send and message/stream, UnsupportedOperation on v1. A task asking a question (`input-required`) keeps its key until it is answered or cancelled, and once answered it starts before any task that queued behind it, including a new dispatch that arrives while its agent is busy (a due `scheduled` row with the key holds it against a new dispatch; one booked for later doesn't); completing, failing or cancelling releases it and wakes the Scheduler. A 705 continuation keeps the key. `GET /admin/tasks/scheduled` and `cbl tasks --scheduled` show each waiting task's key. Tasks without a key behave as before.
+
+### Fixed
+
+- **A concurrency key freed while the Scheduler is checking keys wakes it** (#535 follow-up). A holder that ended while a tick was reading which keys are held didn't ask for another tick, so the task queued behind it waited for the next poll (`schedule_poll_seconds`, 15 s by default). It now starts at once. The race showed as an intermittent failure of `test_a_holder_that_fails_or_is_canceled_releases_the_key[canceled]`.
+- **A remote dispatch that fails after the request may have reached the agent tells the agent to stop** (#532). On a transport error other than one raised before the request left cabal (a read timeout at `CABAL_DISPATCH_TIMEOUT_S`, a dropped connection), cabal sends the agent the cancel the abort path uses (#508) before the task fails, and the error names the cancel's outcome. Before, the task failed and the agent's run went on. A refused connection or connect timeout sends no cancel; an HTTP error status from the agent is unchanged.
+
+### Upgrading
+
+- **Database migration: the schema moves from `b4d7e2a9c615` to `c7f2a9e4b318`.** cabal applies it when it starts, so back up the database first. `a5c3e9d17b42` adds a nullable `conversations.root_budget` column (#533) and a `meter_spend.unmeasured_calls` column defaulting to 0 (#474). `c7f2a9e4b318` adds a nullable, indexed `conversations.concurrency_key` column (#535). Neither changes an existing value.
+- **`[meter] unmeasured_charge` is a new key, default 4096** (#474). It only matters with `task_budget` set or a root carrying `cabal_root_budget`; a measure-only meter charges nothing.
+- No dependency changes: `requirements-sources.txt` and the Dockerfile still pin techne 0.20.0 and liminal 0.12.0.
+
+## [0.6.1] — 2026-12-03
+
+### Added
+
+- `cbl dispatch --detach --notify <agent>|command:<name>` subscribes one push notification in the SendMessage that creates the task, so a fast task cannot settle before the subscription exists (tenishai/ergon#57). A second subscriber goes through `CreateTaskPushNotificationConfig`.
+- Groundwork for running cabal on Postgres (issue #523, the first of seven PRs). The code that assumed SQLite now takes the backend from `CABAL_DB_URL`, and a `postgres` extra (`asyncpg`, `psycopg[binary]`) supplies the drivers. Postgres is not supported yet: the rest of issue #523 is still to come, so don't point a real install at it. SQLite stays the default and behaves as before.
+- A release tag publishes the sdist and wheel to pypi.org as `tenish-cabal` by Trusted Publishing, from `release.yml` (PR #525). It needs a trusted publisher on pypi.org for this repository, `release.yml` and the `pypi` environment (RELEASING.md).
 
 ### Security
 
+- The release workflow builds the PyPI package in a `pypi-build` job with no upload token and publishes it from a `pypi` job that only downloads those files. Before, `uv build` and `twine` (unpinned packages from PyPI) ran in the job holding `id-token: write`, where they could have minted the `tenish-cabal` upload token. No release had published through that job yet.
+
+### Upgrading
+
+- **No database migrations.** Migrations `167ac846783f` and `e8a2c5d71f40` gained Postgres arguments for their partial indexes; SQLite ignores them, so an existing database is not touched and the Alembic head doesn't move.
+- No config changes. `--notify` is a `cbl` option: the push subscriptions it sends are a 0.6.0 server feature, so a 0.6.1 `cbl` works against a 0.6.0 daemon.
+
+## [0.6.0] — 2026-12-03
+
+### Upgrading
+
+- **Database migrations: the schema moves from `c6e1f4a8b2d9` to `b4d7e2a9c615`.** cabal applies them when it starts, so back up the database before you start this version. `e8a2c5d71f40` adds the `task_subscriptions` table and a nullable, indexed `conversations.parent_task_id` column (push notifications, #482). `b4d7e2a9c615` adds the `task_waits` table (task waits, #483). Both only add a table, a column and indexes, and change no existing row.
+- **`[notify.commands]` is a new `identity.toml` table** (#482). It maps a name to an argv, and a push subscription names one as `cabal:command/<name>`; a subscription can never pass an argv of its own. Each element may use `{task_id}`, `{state}` and `{subscriber}`. A notice counts as delivered only when the command exits 0, and one that doesn't is run again after the next restart, so a command should be safe to run twice. Without the table, a subscription naming a command is refused (-32602) and nothing else changes.
+- **A review `notify_command` now also runs when the watch loop ignores a label** (#505): a `ready-for-review` label on a head whose run already ended other than `failed`. Its JSON on stdin then carries `event: "label_ignored"` and a `note`; an ordinary notice has no `event` key. A script that writes a line from `state` alone will write a second line for the same run, so check `event` first.
+- **`[review].prepare_command` without `cleanup_command` now logs `identity.review_cleanup_unset`** (#476), at startup and on every reload. `prepare_command` makes a new workspace for every step and only `cleanup_command` removes it, so that config leaves a checkout behind per step. Set `cleanup_command`, or expect the warning. A cleanup that fails is now also recorded on the step's outcome (`cleanup: {ok: false, ...}`).
+- **Dispatch with operator or colleague scope needs a token aimed at `cabal-core`** (#472, PR #493). A colleague-scoped token minted for another audience, such as `cbl token mint-service --scope colleague --aud liminal`, now gets 403 (`check="audience"`) at every dispatch door. A task scheduled on such a token before the upgrade is refused when it starts, since the start re-checks the stored claims. Tokens from bootstrap and `/auth/renew` already carry `cabal-core`. liminal's `cabal` tool is unaffected: it sends each persona the dispatch token stored for that persona, which is aimed at the persona and passes as before.
+- **With `[guardrails] delegation_edges` on, the operator exemption needs the new `cabal_operator` claim** (#164, PR #494). It used to exempt any caller whose `sub` started with `operator:`. A dispatch token minted by an older cabal, or by a federated peer that has not upgraded, has no such claim, so an operator dispatch carried on one is refused until it is re-minted here. Dispatch tokens live five minutes. The review engine's dispatches (as `cabal:reviews`), which the guard used to refuse, now pass it. With edges off (the default) nothing changes.
+- **`GET /admin/secrets` takes a gateway-audience token only with `secrets-fetch` scope** (#453, PR #495). A liminal whose `LIMINAL_CABAL_TOKEN` was minted as liminal documents it (`cbl token mint-service --scope secrets-fetch`) is unaffected, whatever its version, and so is an operator token aimed at `cabal-core`. A gateway-audience token holding `operator` scope instead, which only `mint-service` before 0.5.0rc1 (#403) could mint, for up to 365 days, now gets 403. liminal gives its tools empty credentials on a failed fetch rather than an error, so the symptom is tools that lose their credentials; mint a `secrets-fetch` token for liminal before you upgrade. The new `cbl token liminal-operator` (#453) needs no liminal change: liminal from 0.3.0 reads operator from the token's `cabal_scope` when it trusts one cabal. A sovereign liminal ignores the token's scope and goes by its own grant, so there the token adds nothing.
+- **The legacy JSON-RPC `tasks/get` reads a task only on the path of the agent it ran on** (#519, PR #520). A caller reading its own task through `POST /agents/{name}` must name that agent in the path, with a token that may read there: one aimed at that agent's dispatch audience, or an operator or colleague token aimed at `cabal-core`. On another agent's path the task now answers "not found", and a token that may not read on the path gets UNAUTHORIZED. A2A v1.0 `GetTask` has worked this way since 0.5.1.
+- **CancelTask and a review abort reach a task on a remote agent only if the agent serves a cancel route** (#508, PR #521): `POST <endpoint>/a2a/tasks/<id>/cancel`. daedalus has one from 0.11.0 (this release's downstream set pins daedalus 0.11.1); a cabal peer has none. An agent without one is no worse off than before: cabal logs `dispatch.remote_cancel_unconfirmed`, the task runs on, and the review engine marks the abort `took: false`. CancelTask on such a task now returns it as it stands, after waiting up to 8 s, where it used to refuse with "the task runs outside this process".
+- **`[cabal] serial_agents` is new, opt-in and empty by default** (#507, PR #518), so nothing changes unless you set it. An agent listed there takes one task at a time: a detached SendMessage to a busy one is stored as `scheduled` and started when it is free, and a blocking one is refused (-32004 on A2A v1.0, 409 on `POST /a2a/tasks`).
+- **The image pins are unchanged**: techne 0.20.0 and liminal 0.12.0, in the Dockerfile and in `requirements-sources.txt`. Neither has a newer release.
+- **`k8s/` names `ghcr.io/tenishai/cabal:v0.6.0`.**
+
+### Added
+
+- **An agent can be marked to run one task at a time** (#507). A named dispatch to an agent that was already running a task started a second one at once, which for a coder with one fixed worktree means two runs on one branch. Agents listed in `[cabal] serial_agents` (empty by default) now take one task at a time. A detached A2A v1 SendMessage (`cbl dispatch --detach`) to one is stored as `scheduled` and started by the Scheduler once the agent has nothing running; the Scheduler is woken when one is queued and when one of their tasks ends. A blocking SendMessage to a busy one is refused with UnsupportedOperationError (-32004), and POST /a2a/tasks (a blocking `cbl dispatch`) with 409; both name the running task. The legacy JSON-RPC route, streaming, `resume_local`, the review engine and the Notifier don't check the list. A task paused in `input-required` or waiting (reason 705) isn't running, so another may start meanwhile.
+- **A waiting agent can wake on other tasks' outcomes** (#483). A reason 705 reply's `cabal_waiting` may carry `on_tasks = {ids, event, mode}`: `event` is `completed`, `failed` (failed, canceled or rejected) or `settled` (the default), and `mode` is `all` (the default) or `any`. `until` is required with it, as a ceiling: a wait without one is refused, and so is a malformed `on_tasks`, or a wait on a task that GetTask on the agent's own path, with its own `agent:<name>` token, wouldn't show it (the waiting task itself included), or a wait whose waiting task had already ended. An awaited task that has already settled is accepted, and the wait fires as soon as it is booked. The visibility check is the GetTask rule itself, shared with the route: the task must be on the agent's persona, or a group task of a group it is in, and the agent must have sent it. A refused wait leaves the task `input-required`, with the reason in `cabal_reason_message`. The waiting task ends, its follow-up is scheduled at `until`, and the wait is written to a new `task_waits` table, all in one transaction. Each wait is looked at again whenever a task settles and at startup. When its tasks' outcomes are in (or can no longer be), it fires once, by a conditional update, and the follow-up starts at once. At the ceiling it fires whatever those tasks' state. The follow-up is a new task in the same context from the same caller. It says why it woke and where each awaited task stands, and it counts against `cabal.max_wait_continuations`. A push notice for an awaited task's settle is not sent to a subscriber the follow-up already tells, once the wait has fired on that settle or with it in view. While the wait is still pending, the notice goes as usual, so an awaited task that pauses `input-required` under `event = completed` is told to its dispatcher at once, not at the ceiling. Migration `b4d7e2a9c615` adds the table.
+- **Push notifications: a dispatcher can be told when its task settles, without polling `GetTask`** (#482). A v1.0 `SendMessage` may carry `configuration.taskPushNotificationConfig`, and `CreateTaskPushNotificationConfig` subscribes to a task that has not settled yet; Create on a settled task gets UnsupportedOperationError (-32004). Get, List and Delete are implemented, and the agent card says `pushNotifications: true`. Subscriptions are stored in a new `task_subscriptions` table, written in the same transaction as the task's row, so they survive a restart, and a startup sweep delivers what a restart cut off. A task counts as settled when it reaches an end state or `input-required` and every task under it has ended. The target is a cabal agent (`cabal:agent/<name>`), which gets a new task in its context once it has nothing running, or a command the operator names under `[notify.commands]` in `identity.toml` (`cabal:command/<name>`), run with `{task_id}`, `{state}` and `{subscriber}` filled in. An outside webhook is refused (-32003). To find a task's children, `conversations` gains a nullable, indexed `parent_task_id` column, which the v1 route fills for a dispatch sent from inside a running task. Migration `e8a2c5d71f40` adds the table and the column.
+- **The merge gate can update an approved branch that is behind its base** (#499). Before, when the base had changed a file the PR changes, the gate ended an approved run `unmerged`. With `update_branch = true` under `[review.repos."owner/name"]` (off by default; it needs `merge`), it instead asks GitHub once to merge the base into the PR branch, pinned to the approved head. It then checks that the PR's own diff is unchanged at the new head, waits for CI there, and merges that head, pinned to it. If the diff changed, it queues an ordinary review of the new head. A conflict, red CI, a moved head, or a base that moves again ends the run with a comment on the PR. See `docs/review-base-update.md`.
+- **A way to reach liminal's operator-only tools** (#453). `documents.refresh`, `code.refresh` and `patterns.record` need a token holding `operator` and `dispatch` scope aimed at liminal, and no cabal route minted one. `POST /auth/liminal-operator-token` (and `cbl token liminal-operator`) exchanges the operator's own token for a fifteen-minute gateway token of that shape; it can't be renewed, and `mint-service` still refuses operator scope (#403). It is aimed at the configured gateway audience (`[liminal] jwt_aud`).
+- **A release check that a migration ships with an Upgrading entry** (#259). `scripts/check_release_migrations.py` compares the Alembic head at the previous release tag with the head now. It fails when the head moved and the section being released (the topmost dated one, or `[Unreleased]` with `--unreleased`) has no `### Upgrading` entry naming the new head. `--emit` prints a draft entry. The tag's head is parsed from `git show` and the current one is read by Alembic, so one parser bug can't pass a release twice; anything either can't read is an error (exit 2), not a pass. CI runs it on PRs titled `release: cabal ...` (`.github/workflows/release-pr.yml`), and RELEASING.md describes it.
+- **A review seat kind for a reviewer that writes her review and doesn't post it** (#514, #516). A `github_review` seat's outcome is the review `review_logins[seat]` posted at the run's sha, so with posting off the seat failed, was retried (a second full review) and failed the run. A `reply_review` seat (`seat_kinds`) reads the ruling from the seat's reply instead, in the forms `## Verdict: LGTM`, `**Verdict: LGTM**`, `**Verdict:** LGTM`, or a `## Verdict` heading whose section holds `**LGTM**`. LGTM passes the seat, Needs Minor Changes or Needs Major Changes ends the run as `changes`, and no ruling, or two different ones, is a failure retried once. The outcome is stored as `reply_verdict`, not `verdict`, so the merge gate, which merges only on `verdict == "APPROVED"`, never merges on an unposted LGTM. Its round notes come from the seat's rulings on the PR's earlier heads, since there is no posted review to count. The default `seat_kinds` are unchanged.
+
+### Fixed
+
+- **CancelTask, and an abort, reach a task sent to a remote agent** (#508). CancelTask used to refuse a task dispatched over HTTP ("the task runs outside this process; cancel it there"), and the remote POST was not under the abort graph, so a cancel, or a review run letting go of a seat, left the agent running it. The POST now runs under the abort guard. When an abort fires, cabal stops waiting, POSTs `<endpoint>/a2a/tasks/<id>/cancel` with a token minted then for the same caller (the hop token lasts five minutes), and, once the agent answers that the task is `canceled`, drops the POST and ends the task `canceled` here. Any other answer (a 404 from an agent with no cancel route, an error, a task still running) is logged as `dispatch.remote_cancel_unconfirmed`, and cabal goes on waiting for the agent's own answer: the task stays live, so CancelTask returns it as it stands and the review engine still marks the abort `took: false` (#503). The agent has 4 s to answer the cancel, connect included, and CancelTask waits up to 8 s. Only an agent with a cancel route can confirm: daedalus has one from 0.11.0 (tenishai/daedalus PR 301); a cabal peer has none. A dispatch that is itself cancelled, for example by a drain, now drops its POST rather than leaving it running.
+- **A push config naming an unknown agent is refused when it is made** (#483). `cabal:agent/<name>` was accepted for any name, and a notice to an agent that isn't registered could never be sent. It is now checked against the registered agents, as the router resolves a target, and refused with -32602, as an unknown `cabal:command/<name>` already was.
+- **A relabel on a head whose review failed queues it again** (#505). The watch loop used to log `review.watch_known`, remove the label and start nothing for any head that already had a run, so a run that failed because of the review set (a seat cut off, wedged, or handed a brief it couldn't read) could be retried only by pushing an empty commit. Now a `ready-for-review` label on a head whose run ended `failed` queues that run again at the next round: it goes back to `queued` with `round` one higher and its steps `pending`, and each step keeps what it did in the failed round under `outcome.earlier`. (repo, pr, sha) is still unique, so a retry is the same run row, not a second one. A label on a head whose run ended any other way (`approved`, `changes`, `stopped`, `merged`, ...) still queues nothing. It now logs `review.watch_final` and, once the label is off, runs `notify_command` with the run's JSON plus `event: "label_ignored"` and a `note` saying why. A run still open logs `review.watch_known` as before. Two relabels of one head in one poll queue it once. `cbl review retry <repo> <pr>` (`POST /reviews/retry`, operator only) does the same for the PR's newest run without the label: 404 if the PR has no run, 409 if that run is still open, got a verdict, or moved while being retried. A `notify_command` script that writes a line from `state` alone will now write a second line for a `label_ignored` notice, so check `event` first.
+- **A timed-out `github_review` seat reads the review she already posted** (#500). Her outcome was read only once her task ended, so a seat that posted her review and then ran past `step_timeout_s` was retried and, on a second timeout, failed the run although her approval was on GitHub. Before such a seat times out, and before its retry dispatches, the engine now reads the PR's reviews once: a review by `review_logins[seat]` at the run's sha is her outcome (APPROVED passes, CHANGES_REQUESTED ends the run as `changes`), and the step's outcome records `read_after: timeout` or `retry`. The still-running task is aborted. A review at another sha, or a GitHub error on this read, leaves today's retry and failure path unchanged. A first attempt still dispatches when a review at the sha already exists.
+- **The review engine aborts a seat task it has let go of, checks that the abort took, and flags a task that runs far past `step_timeout_s`** (#503). A prepass task whose step timed out, or whose run stopped (head moved) or was canceled, kept running, and every later task on that seat queued behind it. Each tick, the engine now aborts a live task (`submitted`, `working` or `scheduled`) named by a step that isn't running or whose run has ended, and a timed-out attempt it aborted earlier and still holds in memory whose run has since ended. It records the abort in the step's outcome (`aborts`). A task still live a minute after its abort is logged (`review.abort_not_taken`) and marked `took: false`. A task the engine dispatched that is still live twice `step_timeout_s` after its dispatch is logged (`review.task_overdue`) and, if a step names it, listed in that step's `outcome.overdue`. The engine holds the attempts it aborted in memory only, so after an engine restart a live task that no step names, such as a timed-out attempt, is flagged overdue but not aborted. `cbl review list` and `cbl review show` print both marks under the step. The abort is the abort-graph signal. Since #508 it also reaches a seat cabal dispatches to over HTTP, such as a daedalus daemon, which is sent a cancel; a task whose agent does not confirm it stopped stays live, and the marks report it.
+- **A review config that makes checkouts and never removes them now says so** (#476). `[review].prepare_command` makes a new workspace for every step, and only `cleanup_command` removes it. If the first is set and the second isn't, loading `identity.toml` (at startup and on reload) logs `identity.review_cleanup_unset`. When a cleanup command fails, the engine still logs `review.cleanup_failed`, and now also records `cleanup: {ok: false, rc, error, workspace}` on the outcome of the step that holds the workspace, so `cbl review show` shows the leaked checkout. A failure while a step is being retried or failed is still only logged.
+
+### Changed
+
+- **The README is written for the PyPI page** (#513). It has an Install section for the `tenish-cabal` package, and its relative links and images are absolute GitHub URLs, which PyPI can resolve. PyPI takes the page from the uploaded package, so it changes only when a release carrying this README is uploaded there.
+
+### Security
+
+- **The legacy JSON-RPC `tasks/get` follows the A2A v1 read rule** (#519). On `POST /agents/{name}` it accepted a cabal-signed token of any audience and checked only that the token's `sub` sent the task, wherever the task ran. A dispatch token cabal minted for a federated peer, which carries the caller's `sub` and goes to that peer, could therefore read that caller's tasks on every other agent here, given an id. It now goes through `task_reader` (the #296 rule: the agent's dispatch audience, or operator or colleague scope on a `cabal-core` token), and the task must be on the agent in the path, as for v1 `GetTask`. A token that may not read on the path gets UNAUTHORIZED; a task that isn't the caller's, or isn't on that agent, now answers "not found" rather than "access denied", so the answer never says it exists.
 - **Operator and colleague scope count for dispatch only on a token with aud `cabal-core`** (#472). A colleague-scoped token minted for another service, such as `cbl token mint-service --scope colleague --aud liminal`, could start a task on any persona's path. It now gets a 403 (`check="audience"`) at every door and on a scheduled start, matching the read rule from #296. Tokens from bootstrap, `/auth/renew` and kobo's colleague passes already carry `cabal-core` and are unaffected.
+- **The delegation-edge guard exempts an operator by a claim, not by a `sub` prefix** (#164). It exempted any caller whose `sub` started with `operator:`, a string, not the scope that grants operator authority. A re-minted dispatch token now keeps `scope=["dispatch"]` and gains `cabal_operator: true` when the caller held operator scope (the REST, JSON-RPC and v1.0 doors, scheduled starts, the review engine, and the TUI's in-process client). The router passes it to guardrails as `caller_is_operator`, and the delegation-edge guard exempts on it instead of the `operator:` sub prefix. It is not a scope, so no scope check treats the token as an operator token.
+- **`GET /admin/secrets` pairs scope with audience** (#453). It accepted any token whose audience was `cabal-core` or the gateway's and whose scope held `operator` or `secrets-fetch`, each checked on its own, so a gateway-audience token with operator scope could read every persona's secrets. Operator scope now counts only on a `cabal-core` token; a gateway-audience token needs `secrets-fetch`. The same pairing (`is_operator_token`) now decides who counts as the operator in the legacy `tasks/get`, the v1.0 owner filter and the TUI's in-process client.
 
 ## [0.5.2] — 2026-11-28
 

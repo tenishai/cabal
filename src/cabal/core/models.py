@@ -11,7 +11,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -21,6 +23,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -90,6 +93,7 @@ class Agent(Base):
             "idx_agents_name_active",
             "name",
             sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
         ),
         Index("idx_agents_status", "status"),
     )
@@ -140,6 +144,17 @@ class Conversation(Base):
     # child under it have ended (`core/subscriptions.py`). Not a foreign key: the
     # parent may be a task this cabal didn't record (an in-process fan-out leg).
     parent_task_id: Mapped[str | None] = mapped_column(String)
+    # cabal issue 533 — an operator's token budget for this root task's whole
+    # tree (`cabal_root_budget`): the meter refuses a model call once the
+    # `meter_spend` rows charged to this root reach it. Set only on a root.
+    root_budget: Mapped[int | None] = mapped_column(Integer)
+    # cabal issue 535 — an operator's `cabal_concurrency_key`: at most one task
+    # with a given key is `submitted`, `working` or `input-required` at a time.
+    # A detached dispatch whose key is held waits as a `scheduled` row.
+    concurrency_key: Mapped[str | None] = mapped_column(String)
+    # cabal issue 581 — the plan issue (`work_issues`) this task was sent to do.
+    # It stays after the claim ends, for the issue's spend and history.
+    work_issue_id: Mapped[str | None] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )
@@ -159,6 +174,7 @@ class Conversation(Base):
             "idx_conversations_escalation",
             "cabal_escalated_from",
             sqlite_where=text("cabal_escalated_from IS NOT NULL"),
+            postgresql_where=text("cabal_escalated_from IS NOT NULL"),
         ),
         Index("idx_conversations_state", "state"),
         Index("idx_conversations_schedule", "state", "not_before"),
@@ -166,6 +182,20 @@ class Conversation(Base):
             "idx_conversations_parent",
             "parent_task_id",
             sqlite_where=text("parent_task_id IS NOT NULL"),
+            postgresql_where=text("parent_task_id IS NOT NULL"),
+        ),
+        Index(
+            "idx_conversations_concurrency_key",
+            "concurrency_key",
+            "state",
+            sqlite_where=text("concurrency_key IS NOT NULL"),
+            postgresql_where=text("concurrency_key IS NOT NULL"),
+        ),
+        Index(
+            "idx_conversations_work_issue",
+            "work_issue_id",
+            sqlite_where=text("work_issue_id IS NOT NULL"),
+            postgresql_where=text("work_issue_id IS NOT NULL"),
         ),
     )
 
@@ -223,6 +253,55 @@ class TaskSubscription(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+
+
+# ---------- task_waits (cabal issue 483) ------------------------------------
+
+
+class TaskWait(Base):
+    """A 705 wait on other tasks' outcomes (`cabal_waiting.on_tasks`).
+
+    `waiting_task_id` is the agent's task that stopped to wait; it reads
+    `completed` with `cabal_continued_by` naming `follow_up_task_id`, a
+    `scheduled` task at `until` (the ceiling). The wait and both rows are
+    written in one transaction (`core/waits.py`).
+
+    `state` is `pending` until the wait fires, then `fired`. It fires once, by
+    a conditional update: on an outcome (`woke_by` `event`, and the follow-up's
+    `not_before` is moved to now) or at the ceiling, when the Scheduler starts
+    the follow-up (`woke_by` `ceiling`). It is `closed` when the follow-up
+    ended without starting (canceled, or refused at its start). `task_ids` is
+    the awaited ids, each moved to its continuation when an awaited task
+    continues itself (705 with `until`). `seen_json` maps each awaited task
+    that settled while the wait was pending to its settle key. Once the wait
+    has fired, a push notice for a settle recorded here is suppressed
+    (`subscriptions.settle`); while it is pending, none is.
+    """
+
+    __tablename__ = "task_waits"
+    __table_args__ = (Index("ix_task_waits_state", "state"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    waiting_task_id: Mapped[str] = mapped_column(
+        String, ForeignKey("conversations.task_id", ondelete="CASCADE"), nullable=False
+    )
+    follow_up_task_id: Mapped[str] = mapped_column(
+        String, ForeignKey("conversations.task_id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    agent: Mapped[str] = mapped_column(String, nullable=False)
+    task_ids: Mapped[list] = mapped_column(JSON, nullable=False)
+    event: Mapped[str] = mapped_column(String, nullable=False)
+    mode: Mapped[str] = mapped_column(String, nullable=False)
+    until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    condition: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False, default="pending")
+    woke_by: Mapped[str | None] = mapped_column(String)
+    reason: Mapped[str | None] = mapped_column(Text)
+    seen_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    fired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 # ---------- events -----------------------------------------------------------
@@ -412,8 +491,9 @@ class TokenRevocation(Base):
 
 class ReviewRun(Base):
     """One review of one pull request head: (repo, pr, sha) is unique, so a
-    head is reviewed at most once. `seats` is the ordered list of reviewers
-    (e.g. ["temperance", "prudence"]); `steps` holds one row per seat.
+    head has one run. Only a failed run is queued again, as the same row at
+    the next round (issue 505). `seats` is the ordered list of reviewers
+    (e.g. ["constance", "temperance", "prudence"]); `steps` holds one row per seat.
 
     `version` is bumped on every write. A writer that read version N updates
     `WHERE version = N`, so two writers can't both move the same run (the
@@ -439,6 +519,14 @@ class ReviewRun(Base):
     requested_by: Mapped[str | None] = mapped_column(String)
     trigger: Mapped[str] = mapped_column(String, nullable=False, default="cli")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # Issue 456: what `[[review.on]]` did for this run's end (core/review_rules.py):
+    # the row, the planned task id, attempts, held/gave-up marks. Written without
+    # bumping `version` or `updated_at`: it is a record beside the run, not a move.
+    rule_state: Mapped[dict | None] = mapped_column(JSON)
+    # Issue 570: when GitHub says the PR was opened. A repository deleted and made again
+    # reuses PR numbers, so `repo#pr` alone would count an old PR's runs as this one's
+    # rounds. NULL when it wasn't known (rows from before, or GitHub unreadable).
+    pr_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=_utcnow_default()
     )
@@ -469,7 +557,8 @@ class ReviewStep(Base):
     sha: Mapped[str | None] = mapped_column(String)
     task_id: Mapped[str | None] = mapped_column(String)
     workspace: Mapped[str | None] = mapped_column(String)
-    # pending, running, passed, stopped, failed, skipped
+    # pending, running, passed, found, stopped, failed, skipped. found: a pre-pass seat that
+    # reported something wrong while the run went on (issue 577)
     state: Mapped[str] = mapped_column(String, nullable=False, default="pending")
     outcome: Mapped[dict | None] = mapped_column(JSON)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -503,6 +592,10 @@ class MeterSpend(Base):
     root_id: Mapped[str | None] = mapped_column(String)
     calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     refused_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    #: Successful calls whose response carried no usage the meter could read (issue 474).
+    unmeasured_calls: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cache_write_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -515,3 +608,128 @@ class MeterSpend(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+
+
+# ---------- work plans (cabal issue 581) -------------------------------------
+
+
+class WorkPlan(Base):
+    """A goal broken into issues, kept after the run that made it ends.
+
+    `core/work.py` is the only writer of the four `work_*` tables. A plan's
+    text never changes once written: a revision is a new plan that abandons
+    this one. `digest` covers the text a person reads when approving.
+
+    `paused_reason` stops new claims while set. It is set when
+    `outage_streak` tasks in a row never reached a working agent.
+    """
+
+    __tablename__ = "work_plans"
+    __table_args__ = (Index("ix_work_plans_state", "state"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    goal: Mapped[str] = mapped_column(Text, nullable=False)
+    # proposed, approved, done, abandoned
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    digest: Mapped[str] = mapped_column(String, nullable=False)
+    proposed_by: Mapped[str] = mapped_column(String, nullable=False)
+    approved_by: Mapped[str | None] = mapped_column(String)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    paused_reason: Mapped[str | None] = mapped_column(Text)
+    outage_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WorkIssue(Base):
+    """One piece of a plan. `task_id` is the task that holds the claim, set
+    only while `state` is `claimed`; no other task can release it.
+
+    `done_kind` says what makes it done: `pr_merged` (its pull request `pr` in
+    `repo`) or `check` (the exact command `done_check` exits 0).
+    """
+
+    __tablename__ = "work_issues"
+    __table_args__ = (
+        UniqueConstraint("plan_id", "position", name="uq_work_issues_position"),
+        Index("ix_work_issues_state", "state"),
+        Index("ix_work_issues_task", "task_id", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    plan_id: Mapped[str] = mapped_column(String, ForeignKey("work_plans.id"), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    brief: Mapped[str] = mapped_column(Text, nullable=False)
+    # [{"id": "AC-1", "text": ..., "verify": ...}]
+    acceptance: Mapped[list] = mapped_column(JSON, nullable=False)
+    non_goals: Mapped[list] = mapped_column(JSON, nullable=False)
+    files: Mapped[list] = mapped_column(JSON, nullable=False)
+    done_kind: Mapped[str] = mapped_column(String, nullable=False)
+    done_check: Mapped[str | None] = mapped_column(Text)
+    repo: Mapped[str | None] = mapped_column(String)
+    # open, claimed, in_review, blocked, done, dropped
+    state: Mapped[str] = mapped_column(String, nullable=False)
+    owner: Mapped[str | None] = mapped_column(String)
+    task_id: Mapped[str | None] = mapped_column(String)
+    branch: Mapped[str | None] = mapped_column(String)
+    pr: Mapped[int | None] = mapped_column(Integer)
+    failed_tries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Set together, and only while `state` is `blocked`.
+    blocked_reason: Mapped[str | None] = mapped_column(Text)
+    blocked_on: Mapped[str | None] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WorkIssueLink(Base):
+    """`issue_id` can't start until `needs_id` is done. `waived` is set when a
+    person unblocks an issue whose prerequisite was dropped."""
+
+    __tablename__ = "work_issue_links"
+    __table_args__ = (Index("ix_work_issue_links_needs", "needs_id"),)
+
+    issue_id: Mapped[str] = mapped_column(String, ForeignKey("work_issues.id"), primary_key=True)
+    needs_id: Mapped[str] = mapped_column(String, ForeignKey("work_issues.id"), primary_key=True)
+    waived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class WorkEvent(Base):
+    """The permanent record of a plan. `changes` holds every column value the
+    event wrote, so the current rows can be rebuilt from these alone
+    (`work.replay`). The database refuses an update or a delete here.
+    """
+
+    __tablename__ = "work_events"
+    __table_args__ = (Index("ix_work_events_plan", "plan_id", "id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    plan_id: Mapped[str] = mapped_column(String, ForeignKey("work_plans.id"), nullable=False)
+    issue_id: Mapped[str | None] = mapped_column(String, ForeignKey("work_issues.id"))
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    actor: Mapped[str] = mapped_column(String, nullable=False)
+    changes: Mapped[dict] = mapped_column(JSON, nullable=False)
+    detail: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+#: Makes `work_events` append-only, per backend. The migration carries its own
+#: copy, since a migration must not change when this does; a test compares them.
+WORK_EVENTS_GUARD: dict[str, tuple[str, ...]] = {
+    "sqlite": (
+        "CREATE TRIGGER work_events_no_update BEFORE UPDATE ON work_events "
+        "BEGIN SELECT RAISE(ABORT, 'work_events is append-only'); END",
+        "CREATE TRIGGER work_events_no_delete BEFORE DELETE ON work_events "
+        "BEGIN SELECT RAISE(ABORT, 'work_events is append-only'); END",
+    ),
+    "postgresql": (
+        "CREATE FUNCTION work_events_append_only() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN RAISE EXCEPTION 'work_events is append-only'; END $$",
+        "CREATE TRIGGER work_events_no_change BEFORE UPDATE OR DELETE OR TRUNCATE ON work_events "
+        "FOR EACH STATEMENT EXECUTE FUNCTION work_events_append_only()",
+    ),
+}
+for _dialect, _statements in WORK_EVENTS_GUARD.items():
+    for _statement in _statements:
+        event.listen(WorkEvent.__table__, "after_create", DDL(_statement).execute_if(dialect=_dialect))

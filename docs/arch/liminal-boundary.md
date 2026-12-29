@@ -1,10 +1,10 @@
 ---
 card: arch-card:cabal-liminal-boundary
-updated: 2026-11-23
+updated: 2026-12-29
 anchor: src/cabal/core/tools/mcp_proxy.py sha=4623908dbaddc1f2ba1688ddad9834fa73f1d5a1
 anchor: src/cabal/core/persona_factory.py sha=466a077cf4016055624a89187423dd74bcece0ed
 anchor: src/cabal/handlers/__init__.py sha=2e5f64bd92cf389a3ccaffb7bf7c44fdeef49580
-anchor: pyproject.toml sha=af337e56ce147735b2265d30798c6d6bd63c4366
+anchor: pyproject.toml sha=eff7c0d37a1e92018065ec2234effa0634ff3d18
 ---
 # liminal-boundary — cabal ↔ liminal (MCP gateway), three directions
 

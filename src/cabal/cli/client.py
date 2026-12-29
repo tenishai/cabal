@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -584,6 +585,7 @@ def dispatch_detached(
     message_text: str,
     context_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    notify_url: str | None = None,
 ) -> dict[str, Any]:
     """SendMessage with returnImmediately (#277): returns the v1.0 Task, in
     `submitted`, once the daemon has authorised it and recorded it. The persona
@@ -598,6 +600,9 @@ def dispatch_detached(
     if context_id:
         message["contextId"] = context_id
     params: dict[str, Any] = {"message": message, "configuration": {"returnImmediately": True}}
+    if notify_url:
+        # One subscriber, stored in the task's own transaction (cabal issue 482).
+        params["configuration"]["taskPushNotificationConfig"] = {"url": notify_url}
     if metadata:
         # The request's metadata, which SendMessage makes the task's (routes/a2a_v1.py).
         params["metadata"] = metadata
@@ -643,6 +648,17 @@ def scheduled_tasks(*, token: str) -> dict[str, Any]:
     return resp.json()
 
 
+def task_tree(*, token: str, task_id: str, all_tasks: bool = False) -> dict[str, Any]:
+    """GET /admin/tasks/{id}/tree (cabal issue 533); `all` asks for every
+    descendant, settled ones too (ergon issue 109)."""
+    params = {"all": "true"} if all_tasks else None
+    with make_client() as c:
+        resp = c.get(f"/admin/tasks/{task_id}/tree", params=params, headers={"Authorization": f"Bearer {token}"})
+    resp.raise_for_status()
+    body: dict[str, Any] = resp.json()
+    return body
+
+
 def _admin_json(method: str, path: str, *, token: str, **kw: Any) -> dict[str, Any]:
     with make_client() as c:
         resp = c.request(method, path, headers={"Authorization": f"Bearer {token}"}, **kw)
@@ -652,12 +668,15 @@ def _admin_json(method: str, path: str, *, token: str, **kw: Any) -> dict[str, A
 
 
 def review_start(
-    *, token: str, repo: str, pr: int, sha: str, seats: list[str] | None = None
+    *, token: str, repo: str, pr: int, sha: str, seats: list[str] | None = None, final: bool = False
 ) -> dict[str, Any]:
-    """POST /reviews (cabal issue 399): queue a review of one PR head."""
+    """POST /reviews (cabal issue 399): queue a review of one PR head. `final` queues a
+    review past the round cap, with every seat (issues 555, 566)."""
     payload: dict[str, Any] = {"repo": repo, "pr": pr, "sha": sha}
     if seats:
         payload["seats"] = seats
+    if final:
+        payload["trigger"] = "final"
     return _admin_json("POST", "/reviews", token=token, json=payload)
 
 
@@ -675,6 +694,37 @@ def review_show(*, token: str, run_id: str) -> dict[str, Any]:
 def review_cancel(*, token: str, run_id: str, reason: str | None = None) -> dict[str, Any]:
     payload = {"reason": reason} if reason else None
     return _admin_json("POST", f"/reviews/{run_id}/cancel", token=token, json=payload)
+
+
+def review_retry(*, token: str, repo: str, pr: int) -> dict[str, Any]:
+    """POST /reviews/retry (cabal issue 505): queue the PR's newest run again
+    if it failed."""
+    return _admin_json("POST", "/reviews/retry", token=token, json={"repo": repo, "pr": pr})
+
+
+def work_propose(*, token: str, plan: dict[str, Any]) -> dict[str, Any]:
+    """POST /work/plans (cabal issue 581): store a plan as proposed."""
+    return _admin_json("POST", "/work/plans", token=token, json=plan)
+
+
+def work_plans(*, token: str, state: str | None = None, limit: int = 50) -> dict[str, Any]:
+    params: dict[str, Any] = {"limit": limit}
+    if state:
+        params["state"] = state
+    return _admin_json("GET", "/work/plans", token=token, params=params)
+
+
+def work_plan(*, token: str, plan_id: str) -> dict[str, Any]:
+    return _admin_json("GET", f"/work/plans/{quote(plan_id, safe='')}", token=token)
+
+
+def work_history(*, token: str, plan_id: str) -> dict[str, Any]:
+    return _admin_json("GET", f"/work/plans/{quote(plan_id, safe='')}/events", token=token)
+
+
+def work_act(*, token: str, kind: str, id: str, action: str, body: dict[str, Any]) -> dict[str, Any]:
+    """POST one action on a plan (`kind` plans) or an issue (`kind` issues)."""
+    return _admin_json("POST", f"/work/{kind}/{quote(id, safe='')}/{action}", token=token, json=body)
 
 
 def get_task(*, token: str, target: str, task_id: str) -> dict[str, Any]:
