@@ -14,6 +14,10 @@
 cabal is a daemon you host yourself. Agents reach each other through it over
 [A2A](https://a2a-protocol.org/), an open protocol for agents, so no agent needs another's address or password.
 
+> **Part of [Tenish](https://tenish.ai).** cabal runs on its own. To run agents with every piece wired
+> together, install [bento](https://github.com/tenishai/bento) (one container, on your computer) or
+> [stack](https://github.com/tenishai/stack) (your cluster).
+
 ## What it does
 
 - **Passes work between agents.** Send a task from the command line or over HTTP. It goes to a persona inside
